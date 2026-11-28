@@ -90,18 +90,17 @@ class OCRiaConfig:
     max_tokens: int = DEFAULT_OCRIA_MAX_TOKENS
     temperature: float = 0.0
     prompt: str = OCRIA_TABLE_NO_CHART_PROMPT
-    #: When False, ``OCRIA_BASE_URL`` / ``OCRIA_API_KEY`` env vars are ignored
-    #: (used by ``--strict-local`` so ambient remote URLs cannot leak crops).
+    #: When False, ``OCRIA_BASE_URL`` env var is ignored (used by ``--strict-local``
+    #: and for the second reader so an ambient OCRia base URL cannot redirect it).
     allow_env_base_url: bool = True
 
     def __post_init__(self) -> None:
         if not self.model:
             self.model = os.environ.get(OCRIA_MODEL_ENV, "").strip() or DEFAULT_OCRIA_MODEL
-        if self.allow_env_base_url:
-            if not self.base_url:
-                self.base_url = os.environ.get(OCRIA_BASE_URL_ENV, "").strip()
-            if not self.api_key:
-                self.api_key = os.environ.get(OCRIA_API_KEY_ENV, "").strip()
+        if self.allow_env_base_url and not self.base_url:
+            self.base_url = os.environ.get(OCRIA_BASE_URL_ENV, "").strip()
+        if self.base_url and not self.api_key:
+            self.api_key = os.environ.get(OCRIA_API_KEY_ENV, "").strip()
 
 
 def _normalize_openai_chat_url(base_url: str) -> str:
@@ -164,6 +163,7 @@ class OCRiaEngine:
         max_tokens: int | None = None,
         temperature: float | None = None,
         prompt: str | None = None,
+        allow_env_base_url: bool = True,
     ) -> None:
         if config is None:
             config = OCRiaConfig(
@@ -175,6 +175,7 @@ class OCRiaEngine:
                 max_tokens=DEFAULT_OCRIA_MAX_TOKENS if max_tokens is None else max_tokens,
                 temperature=0.0 if temperature is None else temperature,
                 prompt=OCRIA_TABLE_NO_CHART_PROMPT if prompt is None else prompt,
+                allow_env_base_url=allow_env_base_url,
             )
         self.config = config
 

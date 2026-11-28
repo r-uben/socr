@@ -628,7 +628,9 @@ class TableCropExtractor:
         GH-166: a failed crop/read (non-timeout) now returns a TYPED SENTINEL --
         a ``CropTable`` with empty markdown and a ``_failed`` reason
         (``render_failed`` / ``read_error`` / ``empty_response`` /
-        ``backend_degraded``) -- rather than no entry at all. The orchestrator
+        ``backend_degraded`` / reader-supplied reasons such as
+        ``two_reader_disagree(...)`` or ``two_reader_unverified:...``) -- rather
+        than no entry at all. The orchestrator
         turns each into a ``dualpass_crop_failed`` audit event, which is a
         distrust kind, so a reread that verified nothing cannot leave the
         incumbent table looking verified. It previously dropped that table

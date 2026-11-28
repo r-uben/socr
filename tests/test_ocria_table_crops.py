@@ -943,3 +943,43 @@ def test_cli_ocria_table_crops_flag_wires_into_build_config(
     assert cfg.dual_pass_tables is True
     assert cfg.ocria_model == "llamaindex/ocria-1:bf16"
     assert cfg.ocria_second_reader_model == "lighton-ocr-2"
+
+    # Contradictory --ocria-table-crops + --no-dual-pass-tables must fail loudly.
+    bad = CliRunner().invoke(
+        cli_mod.cli,
+        ["process", str(pdf), "--ocria-table-crops", "--no-dual-pass-tables"],
+    )
+    assert bad.exit_code != 0
+    assert "cannot be combined" in bad.output
+
+
+def test_ocria_allow_env_base_url_kwarg_and_second_reader_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``OCRiaEngine(allow_env_base_url=False)`` ignores ambient ``OCRIA_BASE_URL``
+    while still loading ``OCRIA_API_KEY`` when an explicit ``base_url`` is given."""
+    monkeypatch.setenv(OCRIA_BASE_URL_ENV, "http://ambient:8000/v1")
+    monkeypatch.setenv(OCRIA_API_KEY_ENV, "secret-token")
+
+    local_only = OCRiaEngine(allow_env_base_url=False)
+    assert local_only.backend == "ollama"
+    assert local_only.config.base_url == ""
+
+    explicit_vllm = OCRiaEngine(base_url="http://second-reader:8001/v1", allow_env_base_url=False)
+    assert explicit_vllm.backend == "vllm"
+    assert explicit_vllm.config.api_key == "secret-token"
+
+
+def test_two_reader_adapter_exposes_real_model_and_sums_timeouts() -> None:
+    """Idle canary sees a real deployed model tag, and extractor timeout sums both readers."""
+    from socr.core.config import PipelineConfig
+    from socr.core.document import DocumentHandle
+    from socr.core.state import DocumentState
+    from socr.pipeline.orchestrator import UnifiedPipeline
+
+    pipe = UnifiedPipeline(PipelineConfig(ocria_table_crops=True, dual_pass_tables=True))
+    ext = pipe._build_ocria_crop_extractor(DocumentState(DocumentHandle(Path("dummy.pdf"))))
+    assert ext is not None
+    assert ext._reader.model == DEFAULT_OCRIA_MODEL
+    assert "+" not in ext._reader.model
+    assert ext._reader.timeout == pytest.approx(600.0)

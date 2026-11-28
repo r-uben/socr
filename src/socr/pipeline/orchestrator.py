@@ -2553,6 +2553,9 @@ class UnifiedPipeline:
             "ocria_second_reader_base_url": (
                 (cfg.ocria_second_reader_base_url or None) if cfg.ocria_table_crops else None
             ),
+            "ocria_ollama_host": (
+                _resolve_ollama_host(cfg.ollama_host or None) if cfg.ocria_table_crops else None
+            ),
             # #229: ``auto_patch_tables`` rewrites table cells in the saved page.
             # Toggling it changed the .md without changing the fingerprint, so a
             # resumed run mixed patched and unpatched pages under one document
@@ -17486,7 +17489,7 @@ class UnifiedPipeline:
                 allow_env_base_url=False,
             )
         )
-        pair_timeout = max(reader_a.config.timeout, reader_b.config.timeout)
+        pair_timeout = reader_a.config.timeout + reader_b.config.timeout
         host = reader_a.resolved_ollama_host() if reader_a.backend == "ollama" else url_a
         return TableCropExtractor(
             TwoReaderCropTableReader(

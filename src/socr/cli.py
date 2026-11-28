@@ -657,6 +657,11 @@ def build_config(
     if auto_patch_tables:
         config.auto_patch_tables = True
     if ocria_table_crops is not None and _explicitly_given("ocria_table_crops"):
+        if ocria_table_crops and _explicitly_given("dual_pass_tables") and not dual_pass_tables:
+            raise click.UsageError(
+                "--ocria-table-crops cannot be combined with --no-dual-pass-tables "
+                "(OCRia table-crop verification runs inside the dual-pass crop lane)."
+            )
         config.ocria_table_crops = ocria_table_crops
         if ocria_table_crops and not _explicitly_given("dual_pass_tables"):
             config.dual_pass_tables = True

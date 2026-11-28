@@ -659,7 +659,10 @@ class TwoReaderCropTableReader:
         self.reader_b = reader_b
         self.timeout = timeout
         self.host = host
-        self.model = f"{_reader_model_name(reader_a)}+{_reader_model_name(reader_b)}"
+        # Expose reader_a's real model tag so TableCropExtractor's idle canary
+        # probes a real deployed model instead of a synthetic "a+b" label.
+        self.model = _reader_model_name(reader_a)
+        self.pair_name = f"{self.model}+{_reader_model_name(reader_b)}"
         self.last_result: CropAgreementResult | None = None
         self.last_failure_reason: str = ""
 
