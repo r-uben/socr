@@ -35,6 +35,10 @@ from socr.tables.extract import resolve_ollama_host
 logger = logging.getLogger(__name__)
 
 DEFAULT_OCRIA_MODEL = "llamaindex/ocria-1:bf16"
+#: Default local second reader paired with OCRia-1 for zero-cost two-reader crop verification.
+DEFAULT_OCRIA_SECOND_READER_MODEL = "glm-ocr"
+#: Compact table prompt tuned for GLM-OCR local table crops.
+GLM_TABLE_CROP_PROMPT = "Table Recognition:"
 #: Model-card maximum generation budget for OCRia-1 dense tables.
 DEFAULT_OCRIA_MAX_TOKENS = 24576
 #: Conservative per-call HTTP timeout for local Ollama / vLLM table crops.
@@ -46,6 +50,7 @@ DEFAULT_OCRIA_PROBE_TIMEOUT_SEC = 10.0
 #: ``http://h200-node:8000/v1``). When unset or blank, Ollama ``/api/chat`` is used.
 OCRIA_BASE_URL_ENV = "OCRIA_BASE_URL"
 OCRIA_API_KEY_ENV = "OCRIA_API_KEY"
+OCRIA_SECOND_READER_API_KEY_ENV = "OCRIA_SECOND_READER_API_KEY"
 OCRIA_MODEL_ENV = "OCRIA_MODEL"
 
 #: Table-focused transcription prompt that emits clean HTML ``<table>`` blocks
@@ -86,14 +91,21 @@ class OCRiaConfig:
     max_tokens: int = DEFAULT_OCRIA_MAX_TOKENS
     temperature: float = 0.0
     prompt: str = OCRIA_TABLE_NO_CHART_PROMPT
+    #: When False, ``OCRIA_BASE_URL`` env var is ignored (used by ``--strict-local``
+    #: and for the second reader so an ambient OCRia base URL cannot redirect it).
+    allow_env_base_url: bool = True
+    #: Environment variable name read for ``api_key`` when ``base_url`` is set and
+    #: ``api_key`` is blank. Separate env vars keep reader A's key from reaching
+    #: reader B's server.
+    api_key_env: str = OCRIA_API_KEY_ENV
 
     def __post_init__(self) -> None:
         if not self.model:
             self.model = os.environ.get(OCRIA_MODEL_ENV, "").strip() or DEFAULT_OCRIA_MODEL
-        if not self.base_url:
+        if self.allow_env_base_url and not self.base_url:
             self.base_url = os.environ.get(OCRIA_BASE_URL_ENV, "").strip()
-        if not self.api_key:
-            self.api_key = os.environ.get(OCRIA_API_KEY_ENV, "").strip()
+        if self.base_url and not self.api_key and self.api_key_env:
+            self.api_key = os.environ.get(self.api_key_env, "").strip()
 
 
 def _normalize_openai_chat_url(base_url: str) -> str:
@@ -156,6 +168,8 @@ class OCRiaEngine:
         max_tokens: int | None = None,
         temperature: float | None = None,
         prompt: str | None = None,
+        allow_env_base_url: bool = True,
+        api_key_env: str = OCRIA_API_KEY_ENV,
     ) -> None:
         if config is None:
             config = OCRiaConfig(
@@ -167,6 +181,8 @@ class OCRiaEngine:
                 max_tokens=DEFAULT_OCRIA_MAX_TOKENS if max_tokens is None else max_tokens,
                 temperature=0.0 if temperature is None else temperature,
                 prompt=OCRIA_TABLE_NO_CHART_PROMPT if prompt is None else prompt,
+                allow_env_base_url=allow_env_base_url,
+                api_key_env=api_key_env,
             )
         self.config = config
 
@@ -226,8 +242,9 @@ class OCRiaEngine:
             raise_for_status_redacted(resp)
             models = resp.json().get("models") or []
             wanted = self.config.model
+            wanted_aliases = {wanted} if ":" in wanted else {wanted, f"{wanted}:latest"}
             return any(
-                (m.get("name") or "") == wanted or (m.get("model") or "") == wanted
+                (m.get("name") or "") in wanted_aliases or (m.get("model") or "") in wanted_aliases
                 for m in models
                 if isinstance(m, dict)
             )

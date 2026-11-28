@@ -50,6 +50,9 @@ _LIVE = {
     "cost_budget",
     "detect_equations",
     "dual_pass_tables",
+    # Read unconditionally beside dual_pass_tables in _phase_agentic to decide
+    # whether the dual-pass table-crop lane is enabled.
+    "ocria_table_crops",
     # P4-R: read for every page by `_is_equation_region_lane_page`, which
     # `_is_agentic_trusted_native` consults before the free native bypass.
     "equation_region_lane",
@@ -176,6 +179,12 @@ _UNEXERCISED = {
     # the fixture so this classification does not depend on whether the machine
     # running the tests happens to have one pulled.
     "auto_patch_tables",
+    # Read and conditionally fingerprinted only when ocria_table_crops is True
+    # (inside _build_ocria_crop_extractor and _run_fingerprint's ternary).
+    "ocria_model",
+    "ocria_base_url",
+    "ocria_second_reader_model",
+    "ocria_second_reader_base_url",
     "qwen_vllm_url",
     # GH-222: read by `_probe_backend_idle`, which the cascade-halt guard calls
     # only after an attempt times out. This fixture produces no timeout, so the

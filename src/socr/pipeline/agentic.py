@@ -675,6 +675,24 @@ def promote_unchecked_table_attempt(
     return None
 
 
+#: Skip-stub reasons recorded by ``route_page`` when a paid rung is skipped BEFORE
+#: launching any provider call. Used by ``_page_had_real_paid_attempt`` so pre-call
+#: skips never masquerade as a real paid call, while timed-out or raising calls DO.
+REASON_PAID_SKIPPED_JUDGE_CIRCUIT = "paid escalation skipped (judge circuit open)"
+REASON_PAID_BLOCKED_PREFIX = "paid escalation blocked"
+REASON_BUDGET_EXCEEDED = "budget exceeded"
+
+
+def is_route_paid_skip_reason(reason: str) -> bool:
+    """True when *reason* names a pre-call paid-rung skip stub from ``route_page``."""
+    text = (reason or "").strip()
+    return (
+        text == REASON_PAID_SKIPPED_JUDGE_CIRCUIT
+        or text == REASON_BUDGET_EXCEEDED
+        or text.startswith(REASON_PAID_BLOCKED_PREFIX)
+    )
+
+
 def _error_output(page_num: int, msg: str) -> PageOutput:
     return PageOutput(
         page_num=page_num, text="", status=PageStatus.ERROR, error=msg, audit_passed=False
@@ -897,7 +915,7 @@ def route_page(
                     output=_error_output(page_num, "judge circuit open"),
                     cost_usd=0.0,
                     accepted=False,
-                    reason="paid escalation skipped (judge circuit open)",
+                    reason=REASON_PAID_SKIPPED_JUDGE_CIRCUIT,
                     provider_id=prof.id,
                     model=prof.model,
                     backend=prof.backend,
@@ -917,7 +935,7 @@ def route_page(
                     output=_error_output(page_num, "paid escalation blocked"),
                     cost_usd=0.0,
                     accepted=False,
-                    reason=f"paid escalation blocked ({paid_block_tag or 'policy'})",
+                    reason=f"{REASON_PAID_BLOCKED_PREFIX} ({paid_block_tag or 'policy'})",
                     provider_id=prof.id,
                     model=prof.model,
                     backend=prof.backend,
@@ -940,7 +958,7 @@ def route_page(
                     output=_error_output(page_num, "budget exceeded"),
                     cost_usd=0.0,
                     accepted=False,
-                    reason="budget exceeded",
+                    reason=REASON_BUDGET_EXCEEDED,
                     provider_id=prof.id,
                     model=prof.model,
                     backend=prof.backend,

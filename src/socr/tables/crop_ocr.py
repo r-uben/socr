@@ -24,6 +24,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, TypeVar
 
+import httpx
+
 from socr.core.html_tables import convert_html_tables
 from socr.tables.second_reader import (
     MINUS_CHARS,
@@ -458,23 +460,31 @@ def normalize_html_table_for_comparison(html_or_md: str) -> str:
     if _has_unclosed_html_table(cleaned):
         return cleaned
 
-    html_tables = _TABLE_BLOCK_RE.findall(cleaned)
-    if html_tables:
-        md_tables: list[str] = []
-        for raw_table in html_tables:
-            converted = convert_html_tables(raw_table).strip()
-            if converted:
-                header_rows = _html_table_header_row_indices(raw_table)
-                md_tables.append(
-                    _normalize_spanned_headers_in_table(converted, semantic_header_rows=header_rows)
-                )
-        return "\n\n".join(md_tables)
+    # Extract ALL table blocks (HTML <table> and standalone Markdown pipe tables)
+    # in document order so a stray pipe table alongside an HTML <table> is never
+    # omitted from two-reader comparison while shipping in the converted reading.
+    table_blocks: list[str] = []
+    pos = 0
+    for match in _TABLE_BLOCK_RE.finditer(cleaned):
+        prefix = cleaned[pos : match.start()]
+        for block in _extract_markdown_table_blocks(prefix):
+            table_blocks.append(
+                _normalize_spanned_headers_in_table(block, semantic_header_rows=None)
+            )
+        raw_table = match.group(0)
+        converted = convert_html_tables(raw_table).strip()
+        if converted:
+            header_rows = _html_table_header_row_indices(raw_table)
+            table_blocks.append(
+                _normalize_spanned_headers_in_table(converted, semantic_header_rows=header_rows)
+            )
+        pos = match.end()
+    tail = cleaned[pos:]
+    for block in _extract_markdown_table_blocks(tail):
+        table_blocks.append(_normalize_spanned_headers_in_table(block, semantic_header_rows=None))
 
-    md_blocks = _extract_markdown_table_blocks(cleaned)
-    if md_blocks:
-        return "\n\n".join(
-            _normalize_spanned_headers_in_table(b, semantic_header_rows=None) for b in md_blocks
-        )
+    if table_blocks:
+        return "\n\n".join(table_blocks)
 
     return cleaned.strip()
 
@@ -538,6 +548,11 @@ def verify_table_crop_two_readers(
 
     try:
         raw_a, finish_a = _invoke_reader(reader_a, path)
+    except (TimeoutError, httpx.TimeoutException):
+        # Propagate reader timeouts so TableCropExtractor emits
+        # ``dualpass_crop_timeout`` and trips the cascade guard instead of
+        # calling reader_b against a wedged backend.
+        raise
     except Exception as exc:
         return CropAgreementResult(
             agreed=False,
@@ -550,6 +565,8 @@ def verify_table_crop_two_readers(
 
     try:
         raw_b, finish_b = _invoke_reader(reader_b, path)
+    except (TimeoutError, httpx.TimeoutException):
+        raise
     except Exception as exc:
         return CropAgreementResult(
             agreed=False,
@@ -624,9 +641,23 @@ def verify_table_crop_two_readers(
         reasons = [r for r in (verdict_ab.unknown_reason, verdict_ba.unknown_reason) if r]
         unknown_reason = "; ".join(dict.fromkeys(reasons))
 
+    shipped_markdown = ""
+    if agreed:
+        candidate = _converted_reading_markdown(raw_a)
+        # Fail closed if the shipped reading contains more Markdown table blocks
+        # than ``norm_a`` actually compared (e.g. a table hidden inside a
+        # furniture tag that was stripped from comparison).
+        if len(_extract_markdown_table_blocks(candidate)) > len(
+            _extract_markdown_table_blocks(norm_a)
+        ):
+            agreed = False
+            unknown_reason = "uncompared_table_content"
+        else:
+            shipped_markdown = candidate
+
     return CropAgreementResult(
         agreed=agreed,
-        markdown=_converted_reading_markdown(raw_a) if agreed else "",
+        markdown=shipped_markdown,
         differences=tuple(combined_diffs),
         reader_a_model=model_a,
         reader_b_model=model_b,
@@ -634,3 +665,55 @@ def verify_table_crop_two_readers(
         reader_b_markdown=norm_b,
         unknown_reason=unknown_reason,
     )
+
+
+class TwoReaderCropTableReader:
+    """``TableReader`` adapter wrapping two independent crop readers (e.g. OCRia-1 + GLM-OCR).
+
+    Drops directly into :class:`socr.tables.extract.TableCropExtractor`. On
+    bidirectional agreement, returns the un-deduped converted Markdown from
+    *reader_a*. On any disagreement, truncation, unclosed markup, empty output,
+    or reader error, records the exact cause in :attr:`last_failure_reason` and
+    returns ``""`` so ``TableCropExtractor`` emits a ``dualpass_crop_failed``
+    distrust sentinel and blocks auto-patching (fail closed). Reader timeouts
+    propagate out of :meth:`read` so ``TableCropExtractor`` records
+    ``dualpass_crop_timeout`` and engages the backend cascade guard.
+    """
+
+    def __init__(
+        self,
+        reader_a: TableCropReader | Callable[[Path], str | tuple[str, str | None]],
+        reader_b: TableCropReader | Callable[[Path], str | tuple[str, str | None]],
+        *,
+        timeout: float = 120.0,
+        host: str = "",
+    ) -> None:
+        self.reader_a = reader_a
+        self.reader_b = reader_b
+        self.timeout = timeout
+        self.host = host
+        # Expose reader_a's real model tag and transport backend so
+        # TableCropExtractor's idle canary probes the matching endpoint.
+        self.model = _reader_model_name(reader_a)
+        self.backend = getattr(reader_a, "backend", "ollama")
+        self.pair_name = f"{self.model}+{_reader_model_name(reader_b)}"
+        self.last_result: CropAgreementResult | None = None
+        self.last_failure_reason: str = ""
+
+    def read(self, image_path: Path) -> str:
+        res = verify_table_crop_two_readers(
+            image_path,
+            reader_a=self.reader_a,
+            reader_b=self.reader_b,
+        )
+        self.last_result = res
+        if res.agreed and res.markdown.strip():
+            self.last_failure_reason = ""
+            return res.markdown
+        if res.unknown_reason:
+            self.last_failure_reason = f"two_reader_unverified:{res.unknown_reason}"
+        elif res.differences:
+            self.last_failure_reason = f"two_reader_disagree({len(res.differences)} diffs)"
+        else:
+            self.last_failure_reason = "two_reader_unverified"
+        return ""
