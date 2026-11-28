@@ -734,7 +734,10 @@ class TableCropExtractor:
                 if md.strip():
                     out.append(CropTable(markdown=md, source=box.source, bbox=box.bbox))
                 else:
-                    out.append(self._failed_crop(box, "empty_response"))
+                    fail_reason = (
+                        getattr(self._reader, "last_failure_reason", "") or "empty_response"
+                    )
+                    out.append(self._failed_crop(box, fail_reason))
         finally:
             doc.close()
         return out

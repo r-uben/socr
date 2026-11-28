@@ -373,6 +373,16 @@ class PipelineConfig:
     # wrong patch to a research number is worse than a missed correction. Opt in
     # with --auto-patch-tables once the crop reader is trusted on held-out data.
     auto_patch_tables: bool = False
+    # Opt-in two-reader table-crop verification (OCRia-1 + independent second
+    # local/vLLM reader such as GLM-OCR or LightOnOCR-2) inside the signal-triggered
+    # dual-pass crop lane. Automatically enables dual-pass crops unless --native-only
+    # is set; under --strict-local or pinned --max-cost-per-page 0, remote vLLM URLs
+    # (including OCRIA_BASE_URL) and :cloud tags are refused.
+    ocria_table_crops: bool = False
+    ocria_model: str = ""
+    ocria_base_url: str = ""
+    ocria_second_reader_model: str = ""
+    ocria_second_reader_base_url: str = ""
 
     # --- Agentic cost-aware routing ---
     # Agentic is the ONLY mode: per-page cheapest-first routing with judge-gated

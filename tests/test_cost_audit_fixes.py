@@ -604,3 +604,91 @@ def test_judge_model_candidates_contain_no_forbidden_qwen_8b() -> None:
         assert "qwen3-vl:8b" not in lower
         assert not re.search(r"qwen.*:8b\b", lower), f"forbidden :8b Qwen model: {model!r}"
         assert lower != "qwen3-vl:30b", "thinking qwen3-vl:30b is forbidden"
+
+
+# ---------------------------------------------------------------------------
+# 4. Timed-out or raising paid call in route_page blocks second paid call in GH-96
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("failure_kind", ["timeout", "raise"])
+def test_process_does_not_double_call_gemini_after_route_page_timeout_or_raise(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_kind: str
+) -> None:
+    """Paired regression for gitty medium finding: a Gemini call that actually
+    went out in ``route_page`` and timed out or raised (``cost_usd=0.0``) must
+    STILL count as a real paid attempt so ``_escalate_table_page`` does not fire
+    a second paid Gemini call, while keeping ``table_escalation_refused``."""
+    monkeypatch.setattr(agentic_mod, "DEFAULT_PROVIDER_TIMEOUTS", {e: 0.15 for e in EngineType})
+    pdf = _table_pdf(tmp_path / failure_kind, pages=1)
+    out_dir = tmp_path / f"out_{failure_kind}"
+    calls: list[tuple[str, int]] = []
+
+    cfg = PipelineConfig(
+        agentic=True,
+        quiet=True,
+        primary_engine=EngineType.QWEN,
+        local_engine=EngineType.QWEN,
+        enabled_engines=[EngineType.QWEN, EngineType.GEMINI],
+        escalate_ambiguous_tables=True,
+        dual_pass_tables=False,
+        table_judge_ladder=False,
+        write_manifest=False,
+    )
+    pipe = UnifiedPipeline(cfg)
+    detect = pipe.bd_detector.detect
+
+    def _force_ocr(path: Path):
+        assessment = detect(path)
+        for p in assessment.pages:
+            p.needs_ocr_enhancement = True
+        return assessment
+
+    pipe.bd_detector.detect = _force_ocr
+    pipe._available_engines_for_agentic = lambda: [PROFILE_QWEN_LOCAL, PROFILE_GEMINI]
+    pipe._resolve_judge_model = lambda *a, **k: ""
+    pipe._resolve_crop_vlm_model = lambda: None
+
+    def _fake_run(state, page_nums, native_pages, engine_type, phase, profile=None, **kw):
+        outputs = []
+        for pn in page_nums:
+            calls.append((engine_type.value, pn))
+            if engine_type == EngineType.GEMINI:
+                if failure_kind == "timeout":
+                    time.sleep(0.5)
+                    return [
+                        PageOutput(
+                            page_num=pn,
+                            text=_PERFECT_MD,
+                            status=PageStatus.SUCCESS,
+                            engine="gemini",
+                        )
+                    ]
+                raise RuntimeError("upstream 500 after request sent")
+            outputs.append(
+                PageOutput(
+                    page_num=pn,
+                    text=_SHIFTED_MD,
+                    status=PageStatus.SUCCESS,
+                    engine=engine_type.value,
+                )
+            )
+        return outputs
+
+    pipe._run_engine_on_pages = _fake_run
+
+    class _RejectQwenJudge:
+        def assess(self, output: PageOutput, provider) -> AcceptDecision:
+            return AcceptDecision(accept=False, reason="shifted rows")
+
+    pipe._build_page_judge = lambda state: _RejectQwenJudge()
+    pipe.process(pdf, output_dir=out_dir)
+
+    gemini_calls = [c for c in calls if c[0] == "gemini"]
+    assert len(gemini_calls) == 1, (
+        f"Gemini {failure_kind} in route_page must NOT trigger a second paid call in "
+        f"_escalate_table_page: {calls}"
+    )
+    sc = _sidecars(out_dir)
+    event_kinds = [e.get("kind") for e in sc[1].get("audit_events", [])]
+    assert "table_escalation_refused" in event_kinds

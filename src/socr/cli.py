@@ -95,6 +95,38 @@ def common_options(f):
         ),
     )(f)
     f = click.option(
+        "--ocria-table-crops/--no-ocria-table-crops",
+        default=None,
+        help=(
+            "Use two-reader OCRia-1 + second-reader crop verification in the dual-pass "
+            "table-crop lane (default: off)"
+        ),
+    )(f)
+    f = click.option(
+        "--ocria-model",
+        type=str,
+        default=None,
+        help="OCRia-1 model tag for table crops (default: llamaindex/ocria-1:bf16)",
+    )(f)
+    f = click.option(
+        "--ocria-base-url",
+        type=str,
+        default=None,
+        help="OpenAI-compatible vLLM base URL for OCRia-1 (refused under --strict-local)",
+    )(f)
+    f = click.option(
+        "--ocria-second-reader-model",
+        type=str,
+        default=None,
+        help="Second independent vision model paired with OCRia-1 on table crops (default: glm-ocr)",
+    )(f)
+    f = click.option(
+        "--ocria-second-reader-base-url",
+        type=str,
+        default=None,
+        help="OpenAI-compatible vLLM base URL for the second table-crop reader (refused under --strict-local)",
+    )(f)
+    f = click.option(
         "--no-native-first", is_flag=True, help="Disable native-first: run VLM on all pages"
     )(f)
     f = click.option(
@@ -451,6 +483,11 @@ def build_config(
     no_judge_hard_pages: bool = False,
     dual_pass_tables: bool | None = None,
     auto_patch_tables: bool = False,
+    ocria_table_crops: bool | None = None,
+    ocria_model: str | None = None,
+    ocria_base_url: str | None = None,
+    ocria_second_reader_model: str | None = None,
+    ocria_second_reader_base_url: str | None = None,
     no_native_first: bool = False,
     native_only: bool = False,
     recover_corrupt_math: bool | None = None,
@@ -619,6 +656,18 @@ def build_config(
         config.dual_pass_tables = dual_pass_tables
     if auto_patch_tables:
         config.auto_patch_tables = True
+    if ocria_table_crops is not None and _explicitly_given("ocria_table_crops"):
+        config.ocria_table_crops = ocria_table_crops
+        if ocria_table_crops and not _explicitly_given("dual_pass_tables"):
+            config.dual_pass_tables = True
+    if ocria_model is not None:
+        config.ocria_model = ocria_model
+    if ocria_base_url is not None:
+        config.ocria_base_url = ocria_base_url
+    if ocria_second_reader_model is not None:
+        config.ocria_second_reader_model = ocria_second_reader_model
+    if ocria_second_reader_base_url is not None:
+        config.ocria_second_reader_base_url = ocria_second_reader_base_url
     if no_native_first:
         config.native_first = False
     if native_only and no_native_first:

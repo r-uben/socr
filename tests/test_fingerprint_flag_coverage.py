@@ -111,6 +111,21 @@ def test_auto_patch_tables_is_ignored_without_dual_pass() -> None:
     )
 
 
+def test_ocria_table_crops_and_subknobs_invalidate_fingerprint() -> None:
+    """Enabling OCRia table crops or changing its reader models/URLs moves the fingerprint,
+    while subknobs are ignored when ``ocria_table_crops`` is False."""
+    assert _fingerprint(ocria_table_crops=False) != _fingerprint(ocria_table_crops=True)
+    assert _fingerprint(ocria_table_crops=True, ocria_model="model-a") != _fingerprint(
+        ocria_table_crops=True, ocria_model="model-b"
+    )
+    assert _fingerprint(
+        ocria_table_crops=True, ocria_second_reader_model="glm-ocr"
+    ) != _fingerprint(ocria_table_crops=True, ocria_second_reader_model="lighton-ocr-2")
+    assert _fingerprint(ocria_table_crops=False, ocria_model="model-a") == _fingerprint(
+        ocria_table_crops=False, ocria_model="model-b"
+    )
+
+
 def test_recover_corrupt_math_invalidates() -> None:
     """#233: the corrupt-font math lane replaces page text."""
     assert _fingerprint(recover_corrupt_math=False) != _fingerprint(recover_corrupt_math=True)

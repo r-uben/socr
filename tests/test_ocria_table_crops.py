@@ -188,6 +188,13 @@ def test_ocria_is_available_checks_ollama_tags_and_vllm_models(
     monkeypatch.setattr(
         httpx,
         "get",
+        lambda url, **kw: _FakeResponse({"models": [{"name": "glm-ocr:latest"}]}),
+    )
+    assert OCRiaEngine(model="glm-ocr").is_available() is True
+
+    monkeypatch.setattr(
+        httpx,
+        "get",
         lambda url, **kw: _FakeResponse({"models": [{"name": "other-model:latest"}]}),
     )
     assert OCRiaEngine().is_available() is False
@@ -630,3 +637,309 @@ def test_two_readers_fail_closed_on_truncation_unclosed_empty_or_error(tmp_path:
     assert res_err.agreed is False
     assert res_err.markdown == ""
     assert "reader_b_error" in res_err.unknown_reason
+
+
+# ---------------------------------------------------------------------------
+# 5. Production process() wiring: OCRia two-reader crops, chart filter & gates
+# ---------------------------------------------------------------------------
+
+_PROC_TABLE_ROWS = [
+    ("Total effect of decisions", ["42.8", "30.5", "2.6"]),
+    ("September energy package", ["43.2", "26.8", "3.7"]),
+    ("Energy price guarantee", ["24.8", "26.8", "3.7"]),
+    ("Energy bill relief scheme", ["18.4", "9.1", "5.5"]),
+]
+
+_PROC_SHIFTED_MD = (
+    "| Category | c1 | c2 | c3 |\n"
+    "| --- | --- | --- | --- |\n"
+    "| Total effect of decisions | 42.8 | 30.5 | 2.6 |\n"
+    "| September energy package |  |  |  |\n"
+    "| Energy price guarantee | 43.2 | 26.8 | 3.7 |\n"
+    "| Energy bill relief scheme | 24.8 | 26.8 | 3.7 |\n"
+)
+
+_PROC_CLEAN_HTML_A = """\
+<table>
+  <tr><th>Category</th><th>c1</th><th>c2</th><th>c3</th></tr>
+  <tr><td>Total effect of decisions</td><td>42.8</td><td>30.5</td><td>2.6</td></tr>
+  <tr><td>September energy package</td><td>43.2</td><td>26.8</td><td>3.7</td></tr>
+  <tr><td>Energy price guarantee</td><td>24.8</td><td>26.8</td><td>3.7</td></tr>
+  <tr><td>Energy bill relief scheme</td><td>18.4</td><td>9.1</td><td>5.5</td></tr>
+</table>"""
+
+_PROC_CLEAN_HTML_B_AGREE = _PROC_CLEAN_HTML_A
+_PROC_CLEAN_HTML_B_DISAGREE = _PROC_CLEAN_HTML_A.replace("42.8", "49.8")
+
+
+def _make_born_digital_table_pdf(path: Path) -> Path:
+    import fitz
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    doc = fitz.open()
+    pg = doc.new_page()
+    y = 200.0
+    for label, values in _PROC_TABLE_ROWS:
+        pg.insert_text((60.0, y), label, fontsize=9)
+        for x, val in zip((300.0, 360.0, 420.0), values, strict=True):
+            pg.insert_text((x, y), val, fontsize=9)
+        y += 18.0
+    pg.draw_line(fitz.Point(50, 190), fitz.Point(470, 190))
+    pg.draw_line(fitz.Point(50, y), fitz.Point(470, y))
+    doc.save(path)
+    doc.close()
+    return path
+
+
+def _run_process_with_ocria_crops(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    reader_b_html: str,
+    overlap_chart: bool = False,
+    strict_local: bool = False,
+    native_only: bool = False,
+    max_cost_zero_pinned: bool = False,
+    ocria_base_url: str = "",
+    ocria_second_reader_model: str = "glm-ocr",
+) -> tuple[list[tuple[str, int]], list[str], dict[int, dict], str]:
+    import json
+
+    from socr.core.config import EngineType, PipelineConfig
+    from socr.core.providers import PROFILE_GEMINI, PROFILE_QWEN_LOCAL
+    from socr.core.result import PageOutput, PageStatus
+    from socr.pipeline.agentic import AcceptDecision
+    from socr.pipeline.orchestrator import UnifiedPipeline
+    from socr.tables.locate import TableBox
+
+    pdf = _make_born_digital_table_pdf(tmp_path / "table.pdf")
+    out_dir = tmp_path / "out"
+    engine_calls: list[tuple[str, int]] = []
+    http_models_called: list[str] = []
+
+    def _fake_post(url: str, *, json: dict, timeout: float, **kw) -> _FakeResponse:
+        model = str(json.get("model") or "")
+        http_models_called.append(model)
+        html = _PROC_CLEAN_HTML_A if "ocria" in model.lower() else reader_b_html
+        return _FakeResponse({"message": {"content": html}, "done_reason": "stop"})
+
+    monkeypatch.setattr(httpx, "post", _fake_post)
+    monkeypatch.setattr(
+        "socr.tables.locate_tables",
+        lambda page: [TableBox(bbox=(50.0, 185.0, 470.0, 285.0), source="ruled")],
+    )
+    if overlap_chart:
+        monkeypatch.setattr(
+            "socr.tables.reconstruct.chart_region_bboxes",
+            lambda page: [(45.0, 180.0, 475.0, 290.0)],
+        )
+    else:
+        monkeypatch.setattr(
+            "socr.tables.reconstruct.chart_region_bboxes",
+            lambda page: [],
+        )
+
+    cfg = PipelineConfig(
+        agentic=True,
+        quiet=True,
+        primary_engine=EngineType.QWEN,
+        local_engine=EngineType.QWEN,
+        enabled_engines=[EngineType.QWEN, EngineType.GEMINI],
+        ocria_table_crops=True,
+        dual_pass_tables=True,
+        auto_patch_tables=True,
+        ocria_base_url=ocria_base_url,
+        ocria_second_reader_model=ocria_second_reader_model,
+        strict_local=strict_local,
+        native_only=native_only,
+        max_cost_per_page=0.0,
+        max_cost_per_page_pinned=max_cost_zero_pinned,
+        escalate_ambiguous_tables=True,
+        table_judge_ladder=False,
+        write_manifest=False,
+    )
+    pipe = UnifiedPipeline(cfg)
+    detect = pipe.bd_detector.detect
+
+    def _force_ocr(path: Path):
+        assessment = detect(path)
+        for p in assessment.pages:
+            p.needs_ocr_enhancement = True
+        return assessment
+
+    pipe.bd_detector.detect = _force_ocr
+    pipe._available_engines_for_agentic = lambda: (
+        [PROFILE_QWEN_LOCAL] if strict_local else [PROFILE_QWEN_LOCAL, PROFILE_GEMINI]
+    )
+    pipe._resolve_judge_model = lambda *a, **k: ""
+    pipe._resolve_crop_vlm_model = lambda: None
+
+    def _fake_run(state, page_nums, native_pages, engine_type, phase, profile=None, **kw):
+        out = []
+        for pn in page_nums:
+            engine_calls.append((engine_type.value, pn))
+            out.append(
+                PageOutput(
+                    page_num=pn,
+                    text=_PROC_SHIFTED_MD,
+                    status=PageStatus.SUCCESS,
+                    engine=engine_type.value,
+                )
+            )
+        return out
+
+    pipe._run_engine_on_pages = _fake_run
+
+    class _AcceptAllJudge:
+        def assess(self, output: PageOutput, provider) -> AcceptDecision:
+            return AcceptDecision(accept=True, reason="faithful")
+
+    pipe._build_page_judge = lambda state: _AcceptAllJudge()
+    pipe.process(pdf, output_dir=out_dir)
+
+    sidecars = {int(p.stem): json.loads(p.read_text()) for p in out_dir.rglob("pages/*.json")}
+    md_files = list(out_dir.rglob("pages/00001.md"))
+    md_text = md_files[0].read_text() if md_files else ""
+    return engine_calls, http_models_called, sidecars, md_text
+
+
+def test_process_ocria_two_reader_crop_agree_saves_paid_gemini_and_disagree_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real ``process()`` paired difference (identical page, changing only reader B's cell):
+
+    * Agree arm: OCRia-1 + GLM-OCR agree on the clean crop -> patches page text ->
+      re-judge accepts -> GH-96 sees 100% exactness and skips paid Gemini ($0 cost).
+    * Disagree arm: GLM-OCR swaps 42.8 -> 49.8 -> ``TwoReaderCropTableReader`` fails
+      closed -> emits ``dualpass_crop_failed`` (``two_reader_disagree``), leaves page
+      unpatched, and GH-96 still escalates to Gemini.
+    """
+    agree_calls, agree_http, agree_sc, agree_md = _run_process_with_ocria_crops(
+        tmp_path / "agree", monkeypatch, reader_b_html=_PROC_CLEAN_HTML_B_AGREE
+    )
+    disagree_calls, disagree_http, disagree_sc, disagree_md = _run_process_with_ocria_crops(
+        tmp_path / "disagree", monkeypatch, reader_b_html=_PROC_CLEAN_HTML_B_DISAGREE
+    )
+
+    assert len(agree_http) == 2 and any("ocria" in m for m in agree_http)
+    assert [c for c in agree_calls if c[0] == "gemini"] == [], (
+        f"agreed OCRia crop should eliminate paid Gemini call: {agree_calls}"
+    )
+    assert agree_sc[1]["page_cost_usd"] == 0.0
+    assert "18.4" in agree_md and "5.5" in agree_md
+
+    assert len(disagree_http) == 2
+    assert len([c for c in disagree_calls if c[0] == "gemini"]) == 1, (
+        f"disagreed crop must not patch away GH-96 escalation: {disagree_calls}"
+    )
+    fail_events = [
+        e for e in disagree_sc[1].get("audit_events", []) if e.get("kind") == "dualpass_crop_failed"
+    ]
+    assert fail_events, "disagreed crop must emit dualpass_crop_failed distrust event"
+    assert "two_reader_disagree" in str(fail_events[0].get("data") or "")
+    assert "49.8" not in disagree_md
+
+
+def test_process_chart_filter_drops_chart_overlapping_crop_with_diagnostic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When a candidate table box overlaps a detected chart box, ``process()`` drops it
+    before OCR (0 HTTP calls), emits ``dualpass_crop_chart_filtered``, and keeps incumbent text."""
+    _calls, http_called, sc, _md = _run_process_with_ocria_crops(
+        tmp_path / "chart_drop",
+        monkeypatch,
+        reader_b_html=_PROC_CLEAN_HTML_B_AGREE,
+        overlap_chart=True,
+    )
+    assert http_called == [], f"chart-overlapping box must not be sent to VLM: {http_called}"
+    kinds = [e.get("kind") for e in sc[1].get("audit_events", [])]
+    assert "dualpass_crop_chart_filtered" in kinds
+
+
+def test_process_ocria_crops_respects_native_only_and_strict_local_remote_gates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``--native-only`` must never call OCRia; ``--strict-local`` and pinned
+    ``--max-cost-per-page 0`` must refuse remote/vLLM URLs (including ambient
+    ``OCRIA_BASE_URL``) and ``:cloud`` models with ``ocria_crop_remote_refused``."""
+    import json
+
+    # 1. --native-only: zero HTTP calls.
+    _c1, http_native, _sc1, _md1 = _run_process_with_ocria_crops(
+        tmp_path / "native_only",
+        monkeypatch,
+        reader_b_html=_PROC_CLEAN_HTML_B_AGREE,
+        native_only=True,
+    )
+    assert http_native == []
+
+    # 2. --strict-local with ambient OCRIA_BASE_URL in env: refused, zero HTTP calls.
+    monkeypatch.setenv(OCRIA_BASE_URL_ENV, "http://remote-h200.internal:8000/v1")
+    _c2, http_strict, _sc2, _md2 = _run_process_with_ocria_crops(
+        tmp_path / "strict_remote_env",
+        monkeypatch,
+        reader_b_html=_PROC_CLEAN_HTML_B_AGREE,
+        strict_local=True,
+    )
+    assert http_strict == []
+    audit_files_2 = list((tmp_path / "strict_remote_env" / "out").rglob("audit_log.json"))
+    assert audit_files_2
+    events_2 = json.loads(audit_files_2[0].read_text()).get("events") or []
+    assert any(e.get("kind") == "ocria_crop_remote_refused" for e in events_2)
+
+    # 3. Pinned --max-cost-per-page 0 with :cloud second reader: refused, zero HTTP calls.
+    monkeypatch.delenv(OCRIA_BASE_URL_ENV, raising=False)
+    _c3, http_zero, _sc3, _md3 = _run_process_with_ocria_crops(
+        tmp_path / "zero_cap_cloud",
+        monkeypatch,
+        reader_b_html=_PROC_CLEAN_HTML_B_AGREE,
+        max_cost_zero_pinned=True,
+        ocria_second_reader_model="glm-5:cloud",
+    )
+    assert http_zero == []
+    audit_files_3 = list((tmp_path / "zero_cap_cloud" / "out").rglob("audit_log.json"))
+    assert audit_files_3
+    events_3 = json.loads(audit_files_3[0].read_text()).get("events") or []
+    assert any(e.get("kind") == "ocria_crop_remote_refused" for e in events_3)
+
+
+def test_cli_ocria_table_crops_flag_wires_into_build_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``socr process --ocria-table-crops`` must reach ``PipelineConfig`` and imply dual-pass."""
+    from click.testing import CliRunner
+
+    import socr.cli as cli_mod
+
+    seen: dict = {}
+
+    class _Stop(Exception):
+        pass
+
+    real_build = cli_mod.build_config
+
+    def _spy(**kwargs):
+        seen["cfg"] = real_build(**kwargs)
+        raise _Stop
+
+    monkeypatch.setattr(cli_mod, "build_config", _spy)
+    pdf = tmp_path / "doc.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n")
+    res = CliRunner().invoke(
+        cli_mod.cli,
+        [
+            "process",
+            str(pdf),
+            "--ocria-table-crops",
+            "--ocria-model",
+            "llamaindex/ocria-1:bf16",
+            "--ocria-second-reader-model",
+            "lighton-ocr-2",
+        ],
+    )
+    assert isinstance(res.exception, _Stop)
+    cfg = seen["cfg"]
+    assert cfg.ocria_table_crops is True
+    assert cfg.dual_pass_tables is True
+    assert cfg.ocria_model == "llamaindex/ocria-1:bf16"
+    assert cfg.ocria_second_reader_model == "lighton-ocr-2"

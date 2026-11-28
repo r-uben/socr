@@ -35,6 +35,10 @@ from socr.tables.extract import resolve_ollama_host
 logger = logging.getLogger(__name__)
 
 DEFAULT_OCRIA_MODEL = "llamaindex/ocria-1:bf16"
+#: Default local second reader paired with OCRia-1 for zero-cost two-reader crop verification.
+DEFAULT_OCRIA_SECOND_READER_MODEL = "glm-ocr"
+#: Compact table prompt tuned for GLM-OCR local table crops.
+GLM_TABLE_CROP_PROMPT = "Table Recognition:"
 #: Model-card maximum generation budget for OCRia-1 dense tables.
 DEFAULT_OCRIA_MAX_TOKENS = 24576
 #: Conservative per-call HTTP timeout for local Ollama / vLLM table crops.
@@ -86,14 +90,18 @@ class OCRiaConfig:
     max_tokens: int = DEFAULT_OCRIA_MAX_TOKENS
     temperature: float = 0.0
     prompt: str = OCRIA_TABLE_NO_CHART_PROMPT
+    #: When False, ``OCRIA_BASE_URL`` / ``OCRIA_API_KEY`` env vars are ignored
+    #: (used by ``--strict-local`` so ambient remote URLs cannot leak crops).
+    allow_env_base_url: bool = True
 
     def __post_init__(self) -> None:
         if not self.model:
             self.model = os.environ.get(OCRIA_MODEL_ENV, "").strip() or DEFAULT_OCRIA_MODEL
-        if not self.base_url:
-            self.base_url = os.environ.get(OCRIA_BASE_URL_ENV, "").strip()
-        if not self.api_key:
-            self.api_key = os.environ.get(OCRIA_API_KEY_ENV, "").strip()
+        if self.allow_env_base_url:
+            if not self.base_url:
+                self.base_url = os.environ.get(OCRIA_BASE_URL_ENV, "").strip()
+            if not self.api_key:
+                self.api_key = os.environ.get(OCRIA_API_KEY_ENV, "").strip()
 
 
 def _normalize_openai_chat_url(base_url: str) -> str:
@@ -226,8 +234,9 @@ class OCRiaEngine:
             raise_for_status_redacted(resp)
             models = resp.json().get("models") or []
             wanted = self.config.model
+            wanted_aliases = {wanted} if ":" in wanted else {wanted, f"{wanted}:latest"}
             return any(
-                (m.get("name") or "") == wanted or (m.get("model") or "") == wanted
+                (m.get("name") or "") in wanted_aliases or (m.get("model") or "") in wanted_aliases
                 for m in models
                 if isinstance(m, dict)
             )

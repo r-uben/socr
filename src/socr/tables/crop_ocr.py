@@ -634,3 +634,49 @@ def verify_table_crop_two_readers(
         reader_b_markdown=norm_b,
         unknown_reason=unknown_reason,
     )
+
+
+class TwoReaderCropTableReader:
+    """``TableReader`` adapter wrapping two independent crop readers (e.g. OCRia-1 + GLM-OCR).
+
+    Drops directly into :class:`socr.tables.extract.TableCropExtractor`. On
+    bidirectional agreement, returns the un-deduped converted Markdown from
+    *reader_a*. On any disagreement, truncation, unclosed markup, empty output,
+    or reader error, records the exact cause in :attr:`last_failure_reason` and
+    returns ``""`` so ``TableCropExtractor`` emits a ``dualpass_crop_failed``
+    distrust sentinel and blocks auto-patching (fail closed).
+    """
+
+    def __init__(
+        self,
+        reader_a: TableCropReader | Callable[[Path], str | tuple[str, str | None]],
+        reader_b: TableCropReader | Callable[[Path], str | tuple[str, str | None]],
+        *,
+        timeout: float = 120.0,
+        host: str = "",
+    ) -> None:
+        self.reader_a = reader_a
+        self.reader_b = reader_b
+        self.timeout = timeout
+        self.host = host
+        self.model = f"{_reader_model_name(reader_a)}+{_reader_model_name(reader_b)}"
+        self.last_result: CropAgreementResult | None = None
+        self.last_failure_reason: str = ""
+
+    def read(self, image_path: Path) -> str:
+        res = verify_table_crop_two_readers(
+            image_path,
+            reader_a=self.reader_a,
+            reader_b=self.reader_b,
+        )
+        self.last_result = res
+        if res.agreed and res.markdown.strip():
+            self.last_failure_reason = ""
+            return res.markdown
+        if res.unknown_reason:
+            self.last_failure_reason = f"two_reader_unverified:{res.unknown_reason}"
+        elif res.differences:
+            self.last_failure_reason = f"two_reader_disagree({len(res.differences)} diffs)"
+        else:
+            self.last_failure_reason = "two_reader_unverified"
+        return ""

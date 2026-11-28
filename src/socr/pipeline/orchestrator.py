@@ -13,6 +13,7 @@ import dataclasses
 import functools
 import logging
 import math
+import os
 import re
 import tempfile
 import threading
@@ -695,6 +696,11 @@ _RESUME_REPLAYED: dict[str, str] = {
     "dualpass_crop_failed": (
         "GH-166: emitted by the crop reread inside the page loop, which a terminal resumed "
         "page skips; in TABLE_DISTRUST_KINDS"
+    ),
+    "dualpass_crop_chart_filtered": (
+        "emitted by the crop reread when a candidate table box overlaps a detected chart/figure "
+        "region and is dropped before OCR so the page keeps its incumbent reading; replayed so "
+        "the diagnostic survives resume"
     ),
     "native_table_verifier_warn": (
         "emitted by the page-loop table verifier, which a terminal resumed page skips; "
@@ -2530,13 +2536,32 @@ class UnifiedPipeline:
                 None if judge_identity == JUDGE_IDENTITY_HEURISTIC else _page_judge_prompt_digest()
             ),
             "dual_pass_tables": cfg.dual_pass_tables,
+            "ocria_table_crops": cfg.ocria_table_crops,
+            "ocria_model": (
+                (cfg.ocria_model or os.environ.get("OCRIA_MODEL", "").strip() or None)
+                if cfg.ocria_table_crops
+                else None
+            ),
+            "ocria_base_url": (
+                (cfg.ocria_base_url or os.environ.get("OCRIA_BASE_URL", "").strip() or None)
+                if cfg.ocria_table_crops
+                else None
+            ),
+            "ocria_second_reader_model": (
+                (cfg.ocria_second_reader_model or None) if cfg.ocria_table_crops else None
+            ),
+            "ocria_second_reader_base_url": (
+                (cfg.ocria_second_reader_base_url or None) if cfg.ocria_table_crops else None
+            ),
             # #229: ``auto_patch_tables`` rewrites table cells in the saved page.
             # Toggling it changed the .md without changing the fingerprint, so a
             # resumed run mixed patched and unpatched pages under one document
             # status. It is read only by the in-loop ``_reread_page_tables`` call,
-            # which is itself behind ``dual_pass_tables``; recording it only when
-            # that lane is enabled avoids invalidation when the lane is inactive.
-            "auto_patch_tables": cfg.auto_patch_tables if cfg.dual_pass_tables else None,
+            # which is itself behind ``dual_pass_tables`` / ``ocria_table_crops``;
+            # recording it only when that lane is active avoids invalidation when off.
+            "auto_patch_tables": (
+                cfg.auto_patch_tables if (cfg.dual_pass_tables or cfg.ocria_table_crops) else None
+            ),
             # --- GH-353: table judge ladder ---
             # Flag + both rung identities + the per-call timeout, all recorded
             # only while the gate is on: it rewrites PageState.table_ladder_
@@ -8621,13 +8646,16 @@ class UnifiedPipeline:
     def _page_had_real_paid_attempt(self, ps) -> bool:
         """Whether a paid reader ACTUALLY RAN (or billed) on this page.
 
-        Narrower than :meth:`_page_had_paid_attempt`: ignores $0 skip stubs from
-        ``route_page`` (judge circuit open, budget exceeded, paid escalation
-        blocked) and ``_provider_call_never_ran`` / native ``MODEL_UNAVAILABLE``
-        non-runs, so pages where no paid call ever executed still get their
-        table-escalation lane. Unknown spend (``None``) still fails closed.
+        Narrower than :meth:`_page_had_paid_attempt`: ignores $0 pre-call skip
+        stubs from ``route_page`` keyed by explicit skip reason (judge circuit
+        open, budget exceeded, paid escalation blocked) as well as
+        ``_provider_call_never_ran`` / native ``MODEL_UNAVAILABLE`` non-runs, so
+        pages where no paid call ever went out still get their table-escalation
+        lane. Timed-out or raising paid calls DO count as real attempts so a
+        page never fires a second paid call after a timeout/raise. Unknown spend
+        (``None``) fails closed.
         """
-        from socr.pipeline.agentic import _provider_call_never_ran
+        from socr.pipeline.agentic import _provider_call_never_ran, is_route_paid_skip_reason
 
         cost = getattr(ps, "page_cost_usd", 0.0)
         if cost is None or cost > 0.0:
@@ -8640,20 +8668,10 @@ class UnifiedPipeline:
                 continue
             if att.engine == "native" and att.failure_mode == FailureMode.MODEL_UNAVAILABLE:
                 continue
-            # route_page skip stubs are ERROR + FailureMode.NONE + empty text + empty engine.
-            if (
-                att.status == PageStatus.ERROR
-                and att.failure_mode == FailureMode.NONE
-                and not (att.text or "").strip()
-                and not (att.engine or "").strip()
-            ):
+            reason = getattr(att, "judge_reason", "") or getattr(att, "skip_reason", "") or ""
+            if is_route_paid_skip_reason(reason):
                 continue
-            if (
-                getattr(att, "cost_usd", 0.0) > 0.0
-                or att.status == PageStatus.SUCCESS
-                or att.engine == prof.engine.value
-            ):
-                return True
+            return True
         return False
 
     def _page_had_paid_attempt(self, ps) -> bool:
@@ -12911,16 +12929,22 @@ class UnifiedPipeline:
         # a missing model or construction error must not be retried on every page.
         _table_extractor = None
         _table_extractor_initialized = False
-        _dual_pass_tables_enabled = bool(self.config.dual_pass_tables)
+        _dual_pass_tables_enabled = (
+            bool(self.config.dual_pass_tables or self.config.ocria_table_crops)
+            and not self.config.native_only
+        )
 
         def _get_table_extractor():
             nonlocal _table_extractor, _table_extractor_initialized
             if _table_extractor_initialized:
                 return _table_extractor
             _table_extractor_initialized = True
-            if not _dual_pass_tables_enabled:
+            if not _dual_pass_tables_enabled or self.config.native_only:
                 return None
             try:
+                if self.config.ocria_table_crops:
+                    _table_extractor = self._build_ocria_crop_extractor(state)
+                    return _table_extractor
                 from socr.tables.extract import TableCropExtractor, make_table_reader
 
                 _table_model = self._resolve_crop_vlm_model()
@@ -13879,11 +13903,41 @@ class UnifiedPipeline:
                         if _table_extractor is not None:
                             _accepted_text = bo.text
                             try:
+                                from socr.core.audit_log import AuditEvent as _CropFilterEvent
                                 from socr.core.pdf import open_pdf
                                 from socr.tables import locate_tables
+                                from socr.tables.crop_ocr import filter_chart_overlapping_boxes
+                                from socr.tables.reconstruct import chart_region_bboxes
 
                                 with open_pdf(state.handle.path) as _doc:
-                                    _boxes = locate_tables(_doc[page_num - 1])
+                                    _fitz_page = _doc[page_num - 1]
+                                    _located_boxes = locate_tables(_fitz_page)
+                                    _chart_boxes = [
+                                        tuple(b) for b in chart_region_bboxes(_fitz_page)
+                                    ]
+                                _boxes = filter_chart_overlapping_boxes(
+                                    _located_boxes, _chart_boxes
+                                )
+                                _kept_box_ids = {id(b) for b in _boxes}
+                                for _dropped_box in _located_boxes:
+                                    if id(_dropped_box) not in _kept_box_ids:
+                                        state.events.append(
+                                            _CropFilterEvent(
+                                                page_num=page_num,
+                                                kind="dualpass_crop_chart_filtered",
+                                                engine=bo.engine or "",
+                                                detail=(
+                                                    f"dropped candidate table crop "
+                                                    f"({_dropped_box.source}) overlapping a "
+                                                    "detected chart/figure region; page keeps "
+                                                    "its incumbent reading"
+                                                ),
+                                                data={
+                                                    "source": _dropped_box.source,
+                                                    "bbox": list(_dropped_box.bbox),
+                                                },
+                                            )
+                                        )
                                 if _boxes:
                                     _raw_crops = _table_extractor.extract(
                                         state.handle.path,
@@ -17354,6 +17408,94 @@ class UnifiedPipeline:
 
         self._caption_engine_identity_cache = identity
         return identity
+
+    def _build_ocria_crop_extractor(self, state: DocumentState):
+        """Build a two-reader ``TableCropExtractor`` (OCRia-1 + second reader).
+
+        Enforces policy gates before constructing either reader:
+          * ``native_only`` -> returns ``None`` (never calls any model).
+          * ``strict_local`` or explicit ``--max-cost-per-page 0`` -> refuses
+            any remote/vLLM URL (including ambient ``OCRIA_BASE_URL`` env) and
+            any ``:cloud`` model tag, recording ``ocria_crop_remote_refused``
+            instead of silently sending crops off-box.
+        """
+        if self.config.native_only or not self.config.ocria_table_crops:
+            return None
+
+        from socr.core.audit_log import AuditEvent
+        from socr.core.providers import is_cloud_model, zero_cap_pinned_forbids_cloud
+        from socr.engines.ocria import (
+            DEFAULT_OCRIA_MODEL,
+            DEFAULT_OCRIA_SECOND_READER_MODEL,
+            GLM_TABLE_CROP_PROMPT,
+            OCRIA_BASE_URL_ENV,
+            OCRIA_MODEL_ENV,
+            OCRIA_TABLE_NO_CHART_PROMPT,
+            OCRiaConfig,
+            OCRiaEngine,
+        )
+        from socr.tables.crop_ocr import TwoReaderCropTableReader
+        from socr.tables.extract import TableCropExtractor
+
+        model_a = (
+            self.config.ocria_model or os.environ.get(OCRIA_MODEL_ENV, "")
+        ).strip() or DEFAULT_OCRIA_MODEL
+        url_a = (self.config.ocria_base_url or os.environ.get(OCRIA_BASE_URL_ENV, "")).strip()
+        model_b = self.config.ocria_second_reader_model.strip() or DEFAULT_OCRIA_SECOND_READER_MODEL
+        url_b = self.config.ocria_second_reader_base_url.strip()
+
+        forbid_remote = bool(self.config.strict_local or zero_cap_pinned_forbids_cloud(self.config))
+        if forbid_remote and (url_a or url_b or is_cloud_model(model_a) or is_cloud_model(model_b)):
+            policy = "--strict-local" if self.config.strict_local else "--max-cost-per-page 0"
+            detail = (
+                f"refused OCRia table-crop remote/cloud config under {policy} "
+                f"(model_a={model_a!r}, url_a_set={bool(url_a)}, "
+                f"model_b={model_b!r}, url_b_set={bool(url_b)})"
+            )
+            logger.warning("agentic: %s", detail)
+            state.events.append(
+                AuditEvent(
+                    page_num=0,
+                    kind="ocria_crop_remote_refused",
+                    engine="ocria",
+                    detail=detail,
+                )
+            )
+            return None
+
+        ollama_host = self.config.ollama_host or None
+        prompt_b = (
+            GLM_TABLE_CROP_PROMPT
+            if model_b.lower().startswith("glm")
+            else OCRIA_TABLE_NO_CHART_PROMPT
+        )
+        reader_a = OCRiaEngine(
+            OCRiaConfig(
+                model=model_a,
+                ollama_host=ollama_host,
+                base_url=url_a,
+                allow_env_base_url=not forbid_remote,
+            )
+        )
+        reader_b = OCRiaEngine(
+            OCRiaConfig(
+                model=model_b,
+                ollama_host=ollama_host,
+                base_url=url_b,
+                prompt=prompt_b,
+                allow_env_base_url=False,
+            )
+        )
+        pair_timeout = max(reader_a.config.timeout, reader_b.config.timeout)
+        host = reader_a.resolved_ollama_host() if reader_a.backend == "ollama" else url_a
+        return TableCropExtractor(
+            TwoReaderCropTableReader(
+                reader_a=reader_a,
+                reader_b=reader_b,
+                timeout=pair_timeout,
+                host=host,
+            )
+        )
 
     def _resolve_crop_vlm_model(self) -> str | None:
         """Vision model for bounded table-crop reread (dual-pass / crop fallback).
