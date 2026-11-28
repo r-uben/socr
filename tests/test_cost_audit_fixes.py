@@ -692,3 +692,36 @@ def test_process_does_not_double_call_gemini_after_route_page_timeout_or_raise(
     sc = _sidecars(out_dir)
     event_kinds = [e.get("kind") for e in sc[1].get("audit_events", [])]
     assert "table_escalation_refused" in event_kinds
+
+
+@pytest.mark.parametrize(
+    "reason,expected_real_attempt",
+    [
+        (agentic_mod.REASON_PAID_SKIPPED_JUDGE_CIRCUIT, False),
+        (agentic_mod.REASON_BUDGET_EXCEEDED, False),
+        (f"{agentic_mod.REASON_PAID_BLOCKED_PREFIX} (max_paid_pages=1)", False),
+        ("provider timed out after 120s", True),
+        ("provider raised RuntimeError: 500", True),
+        ("", True),
+    ],
+)
+def test_page_had_real_paid_attempt_classifies_all_route_skip_reasons(
+    tmp_path: Path, reason: str, expected_real_attempt: bool
+) -> None:
+    """Pins all three ``is_route_paid_skip_reason`` arms against real $0 failures (#1423)."""
+    pdf = _table_pdf(tmp_path / "reasons", pages=1)
+    state = DocumentState(DocumentHandle(pdf))
+    ps = state.pages[1]
+    ps.page_cost_usd = 0.0
+    ps.attempts.append(
+        PageOutput(
+            page_num=1,
+            text="",
+            status=PageStatus.ERROR,
+            engine="",
+            provider_id=PROFILE_GEMINI.id,
+            judge_reason=reason,
+        )
+    )
+    pipe = UnifiedPipeline(PipelineConfig(quiet=True))
+    assert pipe._page_had_real_paid_attempt(ps) is expected_real_attempt

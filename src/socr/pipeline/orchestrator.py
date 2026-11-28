@@ -697,11 +697,6 @@ _RESUME_REPLAYED: dict[str, str] = {
         "GH-166: emitted by the crop reread inside the page loop, which a terminal resumed "
         "page skips; in TABLE_DISTRUST_KINDS"
     ),
-    "dualpass_crop_chart_filtered": (
-        "emitted by the crop reread when a candidate table box overlaps a detected chart/figure "
-        "region and is dropped before OCR so the page keeps its incumbent reading; replayed so "
-        "the diagnostic survives resume"
-    ),
     "native_table_verifier_warn": (
         "emitted by the page-loop table verifier, which a terminal resumed page skips; "
         "in TABLE_DISTRUST_KINDS"
@@ -2420,6 +2415,38 @@ class UnifiedPipeline:
             if cfg.judge_backend == "heuristic"
             else (self._resolve_judge_model() or JUDGE_IDENTITY_HEURISTIC)
         )
+        _ocria_fp_model: str | None = None
+        _ocria_fp_base_url: str | None = None
+        _ocria_fp_second_model: str | None = None
+        _ocria_fp_second_prompt: str | None = None
+        _ocria_fp_second_base_url: str | None = None
+        _ocria_fp_ollama_host: str | None = None
+        if cfg.ocria_table_crops:
+            from socr.core.providers import zero_cap_pinned_forbids_cloud
+            from socr.engines.ocria import (
+                DEFAULT_OCRIA_MODEL,
+                DEFAULT_OCRIA_SECOND_READER_MODEL,
+                OCRIA_BASE_URL_ENV,
+                OCRIA_MODEL_ENV,
+            )
+
+            _ocria_forbid_remote = bool(cfg.strict_local or zero_cap_pinned_forbids_cloud(cfg))
+            _ocria_fp_model = (
+                cfg.ocria_model or os.environ.get(OCRIA_MODEL_ENV, "")
+            ).strip() or DEFAULT_OCRIA_MODEL
+            _ocria_fp_base_url = (
+                cfg.ocria_base_url.strip()
+                or ("" if _ocria_forbid_remote else os.environ.get(OCRIA_BASE_URL_ENV, "").strip())
+                or None
+            )
+            _ocria_fp_second_model = (
+                cfg.ocria_second_reader_model.strip() or DEFAULT_OCRIA_SECOND_READER_MODEL
+            )
+            _ocria_fp_second_prompt = (
+                "glm" if _ocria_fp_second_model.lower().startswith("glm") else "ocria"
+            )
+            _ocria_fp_second_base_url = cfg.ocria_second_reader_base_url.strip() or None
+            _ocria_fp_ollama_host = _resolve_ollama_host(cfg.ollama_host or None)
         extra: dict[str, object] = {
             # --- routing / engine selection (all contributing engines) ---
             "primary_engine": engine_type.value,
@@ -2537,25 +2564,12 @@ class UnifiedPipeline:
             ),
             "dual_pass_tables": cfg.dual_pass_tables,
             "ocria_table_crops": cfg.ocria_table_crops,
-            "ocria_model": (
-                (cfg.ocria_model or os.environ.get("OCRIA_MODEL", "").strip() or None)
-                if cfg.ocria_table_crops
-                else None
-            ),
-            "ocria_base_url": (
-                (cfg.ocria_base_url or os.environ.get("OCRIA_BASE_URL", "").strip() or None)
-                if cfg.ocria_table_crops
-                else None
-            ),
-            "ocria_second_reader_model": (
-                (cfg.ocria_second_reader_model or None) if cfg.ocria_table_crops else None
-            ),
-            "ocria_second_reader_base_url": (
-                (cfg.ocria_second_reader_base_url or None) if cfg.ocria_table_crops else None
-            ),
-            "ocria_ollama_host": (
-                _resolve_ollama_host(cfg.ollama_host or None) if cfg.ocria_table_crops else None
-            ),
+            "ocria_model": _ocria_fp_model,
+            "ocria_base_url": _ocria_fp_base_url,
+            "ocria_second_reader_model": _ocria_fp_second_model,
+            "ocria_second_reader_prompt": _ocria_fp_second_prompt,
+            "ocria_second_reader_base_url": _ocria_fp_second_base_url,
+            "ocria_ollama_host": _ocria_fp_ollama_host,
             # #229: ``auto_patch_tables`` rewrites table cells in the saved page.
             # Toggling it changed the .md without changing the fingerprint, so a
             # resumed run mixed patched and unpatched pages under one document
@@ -13906,41 +13920,11 @@ class UnifiedPipeline:
                         if _table_extractor is not None:
                             _accepted_text = bo.text
                             try:
-                                from socr.core.audit_log import AuditEvent as _CropFilterEvent
                                 from socr.core.pdf import open_pdf
                                 from socr.tables import locate_tables
-                                from socr.tables.crop_ocr import filter_chart_overlapping_boxes
-                                from socr.tables.reconstruct import chart_region_bboxes
 
                                 with open_pdf(state.handle.path) as _doc:
-                                    _fitz_page = _doc[page_num - 1]
-                                    _located_boxes = locate_tables(_fitz_page)
-                                    _chart_boxes = [
-                                        tuple(b) for b in chart_region_bboxes(_fitz_page)
-                                    ]
-                                _boxes = filter_chart_overlapping_boxes(
-                                    _located_boxes, _chart_boxes
-                                )
-                                _kept_box_ids = {id(b) for b in _boxes}
-                                for _dropped_box in _located_boxes:
-                                    if id(_dropped_box) not in _kept_box_ids:
-                                        state.events.append(
-                                            _CropFilterEvent(
-                                                page_num=page_num,
-                                                kind="dualpass_crop_chart_filtered",
-                                                engine=bo.engine or "",
-                                                detail=(
-                                                    f"dropped candidate table crop "
-                                                    f"({_dropped_box.source}) overlapping a "
-                                                    "detected chart/figure region; page keeps "
-                                                    "its incumbent reading"
-                                                ),
-                                                data={
-                                                    "source": _dropped_box.source,
-                                                    "bbox": list(_dropped_box.bbox),
-                                                },
-                                            )
-                                        )
+                                    _boxes = locate_tables(_doc[page_num - 1])
                                 if _boxes:
                                     _raw_crops = _table_extractor.extract(
                                         state.handle.path,
@@ -17412,15 +17396,30 @@ class UnifiedPipeline:
         self._caption_engine_identity_cache = identity
         return identity
 
+    @staticmethod
+    def _is_loopback_base_url(url: str) -> bool:
+        """True when *url* targets a loopback address (local server or SSH tunnel)."""
+        from urllib.parse import urlsplit
+
+        trimmed = (url or "").strip()
+        if not trimmed:
+            return False
+        parsed = urlsplit(trimmed if "://" in trimmed else f"http://{trimmed}")
+        return (parsed.hostname or "").lower() in {"localhost", "127.0.0.1", "::1"}
+
     def _build_ocria_crop_extractor(self, state: DocumentState):
         """Build a two-reader ``TableCropExtractor`` (OCRia-1 + second reader).
 
         Enforces policy gates before constructing either reader:
           * ``native_only`` -> returns ``None`` (never calls any model).
-          * ``strict_local`` or explicit ``--max-cost-per-page 0`` -> refuses
-            any remote/vLLM URL (including ambient ``OCRIA_BASE_URL`` env) and
-            any ``:cloud`` model tag, recording ``ocria_crop_remote_refused``
-            instead of silently sending crops off-box.
+          * ``strict_local`` or explicit ``--max-cost-per-page 0`` ->
+            - ignores ambient ``OCRIA_BASE_URL`` env (runs locally on Ollama
+              rather than failing or sending crops off-box);
+            - permits explicit loopback vLLM URLs (``localhost`` / ``127.0.0.1``
+              / ``::1``, e.g. local vLLM or SSH tunnels, matching
+              ``qwen_vllm_url`` / ``judge_vllm_url``);
+            - refuses explicit non-loopback URLs and any ``:cloud`` model tag,
+              recording ``ocria_crop_remote_refused`` and returning ``None``.
         """
         if self.config.native_only or not self.config.ocria_table_crops:
             return None
@@ -17431,8 +17430,10 @@ class UnifiedPipeline:
             DEFAULT_OCRIA_MODEL,
             DEFAULT_OCRIA_SECOND_READER_MODEL,
             GLM_TABLE_CROP_PROMPT,
+            OCRIA_API_KEY_ENV,
             OCRIA_BASE_URL_ENV,
             OCRIA_MODEL_ENV,
+            OCRIA_SECOND_READER_API_KEY_ENV,
             OCRIA_TABLE_NO_CHART_PROMPT,
             OCRiaConfig,
             OCRiaEngine,
@@ -17440,20 +17441,33 @@ class UnifiedPipeline:
         from socr.tables.crop_ocr import TwoReaderCropTableReader
         from socr.tables.extract import TableCropExtractor
 
+        forbid_remote = bool(self.config.strict_local or zero_cap_pinned_forbids_cloud(self.config))
         model_a = (
             self.config.ocria_model or os.environ.get(OCRIA_MODEL_ENV, "")
         ).strip() or DEFAULT_OCRIA_MODEL
-        url_a = (self.config.ocria_base_url or os.environ.get(OCRIA_BASE_URL_ENV, "")).strip()
+        explicit_url_a = self.config.ocria_base_url.strip()
+        if explicit_url_a:
+            url_a = explicit_url_a
+        elif forbid_remote:
+            # Ignore ambient OCRIA_BASE_URL under strict_local / pinned-$0 so a
+            # leftover shell env var neither leaks crops off-box nor disables
+            # the local Ollama crop lane.
+            url_a = ""
+        else:
+            url_a = os.environ.get(OCRIA_BASE_URL_ENV, "").strip()
         model_b = self.config.ocria_second_reader_model.strip() or DEFAULT_OCRIA_SECOND_READER_MODEL
         url_b = self.config.ocria_second_reader_base_url.strip()
 
-        forbid_remote = bool(self.config.strict_local or zero_cap_pinned_forbids_cloud(self.config))
-        if forbid_remote and (url_a or url_b or is_cloud_model(model_a) or is_cloud_model(model_b)):
+        remote_url_a = bool(url_a) and not self._is_loopback_base_url(url_a)
+        remote_url_b = bool(url_b) and not self._is_loopback_base_url(url_b)
+        if forbid_remote and (
+            remote_url_a or remote_url_b or is_cloud_model(model_a) or is_cloud_model(model_b)
+        ):
             policy = "--strict-local" if self.config.strict_local else "--max-cost-per-page 0"
             detail = (
                 f"refused OCRia table-crop remote/cloud config under {policy} "
-                f"(model_a={model_a!r}, url_a_set={bool(url_a)}, "
-                f"model_b={model_b!r}, url_b_set={bool(url_b)})"
+                f"(model_a={model_a!r}, remote_url_a={remote_url_a}, "
+                f"model_b={model_b!r}, remote_url_b={remote_url_b})"
             )
             logger.warning("agentic: %s", detail)
             state.events.append(
@@ -17478,6 +17492,7 @@ class UnifiedPipeline:
                 ollama_host=ollama_host,
                 base_url=url_a,
                 allow_env_base_url=not forbid_remote,
+                api_key_env=OCRIA_API_KEY_ENV,
             )
         )
         reader_b = OCRiaEngine(
@@ -17487,6 +17502,7 @@ class UnifiedPipeline:
                 base_url=url_b,
                 prompt=prompt_b,
                 allow_env_base_url=False,
+                api_key_env=OCRIA_SECOND_READER_API_KEY_ENV,
             )
         )
         pair_timeout = reader_a.config.timeout + reader_b.config.timeout

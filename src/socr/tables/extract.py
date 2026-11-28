@@ -579,20 +579,66 @@ def make_table_reader(
     return OllamaTableReader(model=model, host=resolve_ollama_host(ollama_host), timeout=timeout)
 
 
-def _probe_reader_idle(reader: object) -> bool:
-    """Liveness ping for whichever server *reader* talks to (GH-222/GH-221).
-
-    ``VllmTableReader`` and ``OllamaTableReader`` both expose ``.host``, but the
-    two servers answer different endpoints, so the endpoint has to follow the
-    reader type rather than the host string. ``.model`` is passed through too
-    (GH-221) so the functional canary asks about the SAME model this reader
-    was reading crops with, rather than falling back to the generic default.
-    """
-    host = getattr(reader, "host", None) or DEFAULT_OLLAMA_HOST
+def _probe_single_reader(reader: object, *, fallback_host: str = DEFAULT_OLLAMA_HOST) -> bool:
+    backend = getattr(reader, "backend", "")
+    is_openai = isinstance(reader, VllmTableReader) or backend in OPENAI_COMPATIBLE_BACKENDS
     model = getattr(reader, "model", None)
-    if isinstance(reader, VllmTableReader):
+    cfg = getattr(reader, "config", None)
+    if is_openai:
+        host = (
+            (getattr(cfg, "base_url", "") if cfg is not None else "")
+            or getattr(reader, "base_url", "")
+            or getattr(reader, "host", "")
+            or fallback_host
+        )
         return probe_openai_server_idle(host, model=model)
+    resolved_fn = getattr(reader, "resolved_ollama_host", None)
+    host = (
+        (resolved_fn() if callable(resolved_fn) else "")
+        or getattr(reader, "host", None)
+        or fallback_host
+    )
     return probe_ollama_idle(host, model=model)
+
+
+def _probe_reader_idle(reader: object) -> bool:
+    """Liveness ping for whichever server(s) *reader* talks to (GH-222/GH-221).
+
+    ``VllmTableReader``, ``OllamaTableReader``, and ``TwoReaderCropTableReader``
+    all expose ``.host``/``.backend``/``.model``, so the canary endpoint follows
+    the reader's transport rather than assuming Ollama ``/api/tags``. For a
+    two-reader adapter, both underlying readers are probed when they target
+    distinct endpoints or models.
+    """
+    fallback_host = getattr(reader, "host", None) or DEFAULT_OLLAMA_HOST
+    reader_a = getattr(reader, "reader_a", None)
+    reader_b = getattr(reader, "reader_b", None)
+    if reader_a is not None and reader_b is not None:
+        idle_a = _probe_single_reader(reader_a, fallback_host=fallback_host)
+        key_a = (
+            getattr(reader_a, "backend", "ollama"),
+            getattr(getattr(reader_a, "config", None), "base_url", "")
+            or (
+                reader_a.resolved_ollama_host()
+                if callable(getattr(reader_a, "resolved_ollama_host", None))
+                else getattr(reader_a, "host", fallback_host)
+            ),
+            getattr(reader_a, "model", None),
+        )
+        key_b = (
+            getattr(reader_b, "backend", "ollama"),
+            getattr(getattr(reader_b, "config", None), "base_url", "")
+            or (
+                reader_b.resolved_ollama_host()
+                if callable(getattr(reader_b, "resolved_ollama_host", None))
+                else getattr(reader_b, "host", fallback_host)
+            ),
+            getattr(reader_b, "model", None),
+        )
+        if key_b != key_a:
+            return idle_a and _probe_single_reader(reader_b, fallback_host=fallback_host)
+        return idle_a
+    return _probe_single_reader(reader, fallback_host=fallback_host)
 
 
 class TableCropExtractor:
@@ -758,7 +804,7 @@ class TableCropExtractor:
         future = submit_daemon(self._reader.read, img_path)
         try:
             return future.result(timeout=deadline)
-        except concurrent.futures.TimeoutError as exc:
+        except (concurrent.futures.TimeoutError, TimeoutError, httpx.TimeoutException) as exc:
             future.cancel()
             logger.warning(
                 "dual-pass: crop VLM call timed out after %.1f s on p%d — releasing",
@@ -768,7 +814,8 @@ class TableCropExtractor:
             # GH-849: `KillableTimeoutError` IS a `concurrent.futures.TimeoutError`
             # (they are the same type on py3.11+), so a peer-side timeout raised
             # by `self._reader.read()` lands here too, not just this wrapper's
-            # own wall-clock deadline. Only cascade on a real kill.
+            # own wall-clock deadline. Only cascade on a real kill (or an
+            # in-process reader timeout such as OCRia's TotalDeadlineExceeded).
             killed = exc.killed if isinstance(exc, KillableTimeoutError) else True
             raise _CropTimeoutError(deadline, page_num, killed=killed) from exc
 

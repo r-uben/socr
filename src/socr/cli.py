@@ -112,19 +112,27 @@ def common_options(f):
         "--ocria-base-url",
         type=str,
         default=None,
-        help="OpenAI-compatible vLLM base URL for OCRia-1 (refused under --strict-local)",
+        help=(
+            "OpenAI-compatible vLLM base URL for OCRia-1 "
+            "(non-loopback URLs refused under --strict-local)"
+        ),
     )(f)
     f = click.option(
         "--ocria-second-reader-model",
         type=str,
         default=None,
-        help="Second independent vision model paired with OCRia-1 on table crops (default: glm-ocr)",
+        help=(
+            "Second independent vision model paired with OCRia-1 on table crops (default: glm-ocr)"
+        ),
     )(f)
     f = click.option(
         "--ocria-second-reader-base-url",
         type=str,
         default=None,
-        help="OpenAI-compatible vLLM base URL for the second table-crop reader (refused under --strict-local)",
+        help=(
+            "OpenAI-compatible vLLM base URL for the second table-crop reader "
+            "(non-loopback URLs refused under --strict-local)"
+        ),
     )(f)
     f = click.option(
         "--no-native-first", is_flag=True, help="Disable native-first: run VLM on all pages"
@@ -673,6 +681,22 @@ def build_config(
         config.ocria_second_reader_model = ocria_second_reader_model
     if ocria_second_reader_base_url is not None:
         config.ocria_second_reader_base_url = ocria_second_reader_base_url
+    _given_ocria_subflags = [
+        flag
+        for name, flag in (
+            ("ocria_model", "--ocria-model"),
+            ("ocria_base_url", "--ocria-base-url"),
+            ("ocria_second_reader_model", "--ocria-second-reader-model"),
+            ("ocria_second_reader_base_url", "--ocria-second-reader-base-url"),
+        )
+        if _explicitly_given(name)
+    ]
+    if _given_ocria_subflags and not config.ocria_table_crops:
+        console.print(
+            "[yellow]Warning:[/yellow] "
+            + ", ".join(_given_ocria_subflags)
+            + " ignored without --ocria-table-crops."
+        )
     if no_native_first:
         config.native_first = False
     if native_only and no_native_first:

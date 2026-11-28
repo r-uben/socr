@@ -111,10 +111,38 @@ def test_auto_patch_tables_is_ignored_without_dual_pass() -> None:
     )
 
 
-def test_ocria_table_crops_and_subknobs_invalidate_fingerprint() -> None:
-    """Enabling OCRia table crops or changing its reader models/URLs/host moves the
-    fingerprint, while subknobs are ignored when ``ocria_table_crops`` is False."""
+def test_ocria_table_crops_and_subknobs_invalidate_fingerprint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Enabling OCRia table crops or changing its resolved reader models/URLs/host/prompt
+    moves the fingerprint, while subknobs are ignored when ``ocria_table_crops`` is False."""
+    from socr.engines.ocria import (
+        DEFAULT_OCRIA_MODEL,
+        DEFAULT_OCRIA_SECOND_READER_MODEL,
+        OCRIA_BASE_URL_ENV,
+        OCRIA_MODEL_ENV,
+    )
+
+    monkeypatch.delenv(OCRIA_MODEL_ENV, raising=False)
+    monkeypatch.delenv(OCRIA_BASE_URL_ENV, raising=False)
+    monkeypatch.delenv("OLLAMA_HOST", raising=False)
+
     assert _fingerprint(ocria_table_crops=False) != _fingerprint(ocria_table_crops=True)
+    # Resolved defaults: blank config matches explicit default tag and records prompt choice.
+    extra_default = _fingerprint_extra(ocria_table_crops=True)
+    assert extra_default["ocria_model"] == DEFAULT_OCRIA_MODEL
+    assert extra_default["ocria_second_reader_model"] == DEFAULT_OCRIA_SECOND_READER_MODEL
+    assert extra_default["ocria_second_reader_prompt"] == "glm"
+    assert _fingerprint(ocria_table_crops=True) == _fingerprint(
+        ocria_table_crops=True,
+        ocria_model=DEFAULT_OCRIA_MODEL,
+        ocria_second_reader_model=DEFAULT_OCRIA_SECOND_READER_MODEL,
+    )
+    extra_non_glm = _fingerprint_extra(
+        ocria_table_crops=True, ocria_second_reader_model="lighton-ocr-2"
+    )
+    assert extra_non_glm["ocria_second_reader_prompt"] == "ocria"
+
     assert _fingerprint(ocria_table_crops=True, ocria_model="model-a") != _fingerprint(
         ocria_table_crops=True, ocria_model="model-b"
     )
@@ -130,6 +158,21 @@ def test_ocria_table_crops_and_subknobs_invalidate_fingerprint() -> None:
     assert _fingerprint(
         ocria_table_crops=True, ollama_host="http://ollama-a:11434"
     ) != _fingerprint(ocria_table_crops=True, ollama_host="http://ollama-b:11434")
+
+    # OLLAMA_HOST env var (with cfg.ollama_host=None) must move the fingerprint too.
+    fp_local_env = _fingerprint(ocria_table_crops=True)
+    monkeypatch.setenv("OLLAMA_HOST", "http://remote-ollama:11434")
+    fp_remote_env = _fingerprint(ocria_table_crops=True)
+    assert fp_local_env != fp_remote_env
+    monkeypatch.delenv("OLLAMA_HOST", raising=False)
+
+    # Ambient OCRIA_BASE_URL is ignored under strict_local so it must not move fingerprint.
+    fp_strict_clean = _fingerprint(ocria_table_crops=True, strict_local=True)
+    monkeypatch.setenv(OCRIA_BASE_URL_ENV, "http://ambient-remote:8000/v1")
+    fp_strict_with_env = _fingerprint(ocria_table_crops=True, strict_local=True)
+    assert fp_strict_clean == fp_strict_with_env
+    monkeypatch.delenv(OCRIA_BASE_URL_ENV, raising=False)
+
     assert _fingerprint(ocria_table_crops=False, ocria_model="model-a") == _fingerprint(
         ocria_table_crops=False, ocria_model="model-b"
     )

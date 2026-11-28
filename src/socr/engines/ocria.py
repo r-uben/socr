@@ -50,6 +50,7 @@ DEFAULT_OCRIA_PROBE_TIMEOUT_SEC = 10.0
 #: ``http://h200-node:8000/v1``). When unset or blank, Ollama ``/api/chat`` is used.
 OCRIA_BASE_URL_ENV = "OCRIA_BASE_URL"
 OCRIA_API_KEY_ENV = "OCRIA_API_KEY"
+OCRIA_SECOND_READER_API_KEY_ENV = "OCRIA_SECOND_READER_API_KEY"
 OCRIA_MODEL_ENV = "OCRIA_MODEL"
 
 #: Table-focused transcription prompt that emits clean HTML ``<table>`` blocks
@@ -93,14 +94,18 @@ class OCRiaConfig:
     #: When False, ``OCRIA_BASE_URL`` env var is ignored (used by ``--strict-local``
     #: and for the second reader so an ambient OCRia base URL cannot redirect it).
     allow_env_base_url: bool = True
+    #: Environment variable name read for ``api_key`` when ``base_url`` is set and
+    #: ``api_key`` is blank. Separate env vars keep reader A's key from reaching
+    #: reader B's server.
+    api_key_env: str = OCRIA_API_KEY_ENV
 
     def __post_init__(self) -> None:
         if not self.model:
             self.model = os.environ.get(OCRIA_MODEL_ENV, "").strip() or DEFAULT_OCRIA_MODEL
         if self.allow_env_base_url and not self.base_url:
             self.base_url = os.environ.get(OCRIA_BASE_URL_ENV, "").strip()
-        if self.base_url and not self.api_key:
-            self.api_key = os.environ.get(OCRIA_API_KEY_ENV, "").strip()
+        if self.base_url and not self.api_key and self.api_key_env:
+            self.api_key = os.environ.get(self.api_key_env, "").strip()
 
 
 def _normalize_openai_chat_url(base_url: str) -> str:
@@ -164,6 +169,7 @@ class OCRiaEngine:
         temperature: float | None = None,
         prompt: str | None = None,
         allow_env_base_url: bool = True,
+        api_key_env: str = OCRIA_API_KEY_ENV,
     ) -> None:
         if config is None:
             config = OCRiaConfig(
@@ -176,6 +182,7 @@ class OCRiaEngine:
                 temperature=0.0 if temperature is None else temperature,
                 prompt=OCRIA_TABLE_NO_CHART_PROMPT if prompt is None else prompt,
                 allow_env_base_url=allow_env_base_url,
+                api_key_env=api_key_env,
             )
         self.config = config
 

@@ -169,9 +169,6 @@ EXPECTED_RESUME_KINDS = frozenset(
         "dualpass_flagged",
         "dualpass_crop_timeout",
         "dualpass_crop_failed",
-        # Emitted by the dual-pass crop reread when a candidate table box overlaps
-        # a detected chart/figure region and is dropped before OCR.
-        "dualpass_crop_chart_filtered",
         "native_table_verifier_warn",
         "native_table_verifier_hard_fail",
         "table_value_drift_unadjudicated",
@@ -257,5 +254,4 @@ def test_the_hard_coded_set_has_the_expected_size() -> None:
     # 80 with #1385's two uncaptioned-chart kinds.
     # 99 with P0 data-integrity replay of skipped page-loop TABLE_DISTRUST_KINDS,
     # table_escalation_accepted, and recent page-loop/second-reader kinds.
-    # 100 with dualpass_crop_chart_filtered (dropped chart-overlapping table crop).
-    assert len(EXPECTED_RESUME_KINDS) == 100
+    assert len(EXPECTED_RESUME_KINDS) == 99
