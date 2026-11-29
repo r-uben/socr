@@ -54,6 +54,7 @@ from socr.core.marks import (
 )
 from socr.core.pass_trace import TraceEntry, TraceResult
 from socr.core.result import FailureMode, PageOutput, PageStatus
+from socr.core.native_numeric_defects import has_unresolved_native_numeric_defect
 
 logger = logging.getLogger(__name__)
 
@@ -1374,7 +1375,11 @@ def prior_ocr_layer_agreement(output: PageOutput, p: Any) -> bool:
 
     if not (_flag(p, "prior_ocr_layer_suspect") and prior_ocr_layer_found(p)):
         return False
-    if _flag(p, "prior_ocr_layer_scan_failed") or _flag(p, "invisible_text_scan_failed"):
+    if (
+        _flag(p, "prior_ocr_layer_scan_failed")
+        or _flag(p, "invisible_text_scan_failed")
+        or has_unresolved_native_numeric_defect(p)
+    ):
         return False
     if not _is_model_reading(output):
         return False
@@ -1541,6 +1546,7 @@ EVENT_KINDS_AFTER_NUMBERS_DROPPED = (
     # #1294: recorded right after #1218's.
     WORDS_MISSING_KIND,
     "native_garbled_math_retained",
+    "native_numeric_defect_retained",
     "table_not_reconstructed_retained",
     "figure_words_unread_retained",
     "text_coverage_unknown_retained",
@@ -1690,7 +1696,11 @@ def _layer_is_damaged(p: Any) -> bool:
     # A page the detector refused as born-digital may carry its own characters (an eaten
     # digit, a garbage ratio) or an earlier OCR run's; it is compared so a dispute is
     # NAMED, and the refusal is the damage finding either way.
-    return not _flag(p, "is_born_digital") or any(_flag(p, f) for f in _DAMAGED_LAYER_FLAGS)
+    return (
+        not _flag(p, "is_born_digital")
+        or any(_flag(p, f) for f in _DAMAGED_LAYER_FLAGS)
+        or has_unresolved_native_numeric_defect(p)
+    )
 
 
 def _layer_is_shape_refused(p: Any) -> bool:
@@ -1702,6 +1712,7 @@ def _layer_is_shape_refused(p: Any) -> bool:
         not _flag(p, "is_born_digital")
         and _flag(p, "layer_refused_for_shape_alone")
         and not any(_flag(p, f) for f in _DAMAGED_LAYER_FLAGS)
+        and not has_unresolved_native_numeric_defect(p)
     )
 
 
@@ -2377,6 +2388,7 @@ _SILENT_SUCCESS_ORDER: tuple[tuple[Check, str], ...] = (
     (Check.TEXT_LAYER_WORDS, SCOPE_PAGE),
     # #1306: last again, for the same reason.
     (Check.CONTROL_BYTES, SCOPE_PAGE),
+    (Check.NATIVE_NUMERIC_DEFECT, SCOPE_PAGE),
     # #1409: last again. Only an ORDER: no run derives this clause (it is not in
     # ``silent_success_clauses`` nor in the pass trace); ``socr-refinalize-second-reader`` adds it.
     (Check.SECOND_READER_NUMBERS, SCOPE_PAGE),
@@ -2406,6 +2418,36 @@ def in_fresh_run_order(clauses):
     return [clause for _i, clause in sorted(enumerate(clauses), key=key)]
 
 
+def output_ships_native_numeric_layer(output: PageOutput, p: Any) -> bool:
+    """Whether the actual output contains native text affected by a numeric defect.
+
+    Floor and splice provenance matters: an OCR engine label can survive replacement of
+    its body with the page's native prose. A bare failure marker carries no such prose.
+    """
+    from socr.core.manifest import (
+        _is_prose_recovery_body,
+        engine_ships_native_text,
+        is_page_failed_marker,
+    )
+    from socr.core.marks import is_canonical_mark
+
+    text = output.text or ""
+    lines = text.splitlines()
+    while lines and (not lines[0].strip() or is_canonical_mark(lines[0].strip(), output.page_num)):
+        lines.pop(0)
+    body = "\n".join(lines).strip()
+    if not body or is_page_failed_marker(body):
+        return False
+    return bool(
+        engine_ships_native_text(output.engine)
+        or (
+            getattr(output, "scanned_prose_recovered", False)
+            and _is_prose_recovery_body(text, output.page_num)
+        )
+        or _flag(p, "native_text_spliced")
+    )
+
+
 def silent_success_clauses(
     output: PageOutput, p: Any, event_kinds: frozenset[str] = frozenset()
 ) -> tuple[VerdictClause, ...]:
@@ -2422,12 +2464,29 @@ def silent_success_clauses(
     drops = text_layer_drops_clause(output, p)
     words = text_layer_words_clause(output, p)
     control = control_bytes_clause(output, p)
+    numeric_defect = None
+    if output_ships_native_numeric_layer(output, p) and has_unresolved_native_numeric_defect(p):
+        findings = getattr(p, "native_numeric_defects", ()) or ()
+        demonstrated = isinstance(findings, (list, tuple)) and any(
+            (d.get("disposition") if isinstance(d, dict) else getattr(d, "disposition", None))
+            == "unresolved"
+            for d in findings
+        )
+        numeric_defect = VerdictClause(
+            Check.NATIVE_NUMERIC_DEFECT,
+            CheckResult.FAIL if demonstrated else CheckResult.UNKNOWN,
+            SCOPE_PAGE,
+            "the retained native text has an unresolved numeric defect"
+            if demonstrated
+            else "the native numeric defect scan failed",
+        )
     clauses = (
         *_clauses_ahead_of_text_layer_numbers(output, p, event_kinds),
         *((numbers,) if numbers is not None else ()),
         *((drops,) if drops is not None else ()),
         *((words,) if words is not None else ()),
         *((control,) if control is not None else ()),
+        *((numeric_defect,) if numeric_defect is not None else ()),
     )
     # #1251: LAST, and only on a page the other checks leave SUCCESS: a page that already carries
     # a clause is already demoted and marked, and a second line would say nothing new.
@@ -3206,6 +3265,8 @@ def _status_is_explained(
     """
     if _MODE_CLAUSES.get(output.failure_mode) is not None:
         return True
+    if output.failure_mode is FailureMode.NATIVE_NUMERIC_DEFECT:
+        return any(c.check is Check.NATIVE_NUMERIC_DEFECT for c in clauses)
     # #1187: the one demotion whose mode deliberately has no ``_MODE_CLAUSES`` row, because
     # its lane's state survives a resume and so the real clause is re-derived every pass (see
     # the note where the row would be). The status is explained when that clause is present --

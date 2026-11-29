@@ -66,7 +66,9 @@ _FLOOR_REASONS = ("prior_ocr_layer_unread", "invisible_scan_unread")
 #: Events the replaced floor wrote, which a fresh run of the masked ending does not.
 _FLOOR_EVENT_KINDS = frozenset({"page_failed", "invisible_scan_unread"})
 #: Events a fresh run of the masked ending writes for the page.
-_ENDING_EVENT_KINDS = frozenset({"native_fallback", "prior_ocr_layer_retained"})
+_ENDING_EVENT_KINDS = frozenset(
+    {"native_fallback", "prior_ocr_layer_retained", "native_numeric_defect_retained"}
+)
 
 #: The image stems each floor renders, and the state field each one is read from.
 _PNG_FIELDS = (
@@ -420,6 +422,16 @@ def _updated_sidecar(sidecar: dict, record) -> dict:
             "data": {},
         }
     )
+    if record.verdict is not None and any(
+        clause.check.value == "native_numeric_defect" for clause in record.verdict.clauses
+    ):
+        from socr.core.native_numeric_events import native_numeric_retained_event
+
+        event = native_numeric_retained_event(
+            int(sidecar["page_num"]), sidecar, record.output.engine
+        ).to_dict()
+        event.pop("page_num")
+        events.append(event)
     out["audit_events"] = events
     # Which code wrote these bytes, and what the run itself had shipped.
     out["refinalized_from"] = {
@@ -617,7 +629,10 @@ def refinalize_document(
         events = [
             e
             for e in audit.get("events") or ()
-            if not (e.get("page_num") in changed and e.get("kind") in _FLOOR_EVENT_KINDS)
+            if not (
+                e.get("page_num") in changed
+                and e.get("kind") in _FLOOR_EVENT_KINDS | {"native_numeric_defect_retained"}
+            )
         ]
         for _path, data in sidecars:
             for e in data["audit_events"]:

@@ -40,6 +40,7 @@ from socr.core.born_digital import BornDigitalDetector, DocumentAssessment
 from socr.core.config import EngineType, PipelineConfig
 from socr.core.daemon_call import submit_daemon
 from socr.core.document import DocumentHandle
+from socr.core.native_numeric_defects import has_unresolved_native_numeric_defect
 from socr.core.manifest import (
     FinalizedPageRecord,
     PAGE_TIMING_EXCLUSIVE_KEYS,
@@ -47,6 +48,7 @@ from socr.core.manifest import (
     PageEnding,
     PagePrimaryReason,
     figure_words_unread_suspect,
+    engine_ships_native_text,
     garbled_math_suspect,
     text_coverage_unknown_suspect,
     text_ink_unread_suspect,
@@ -4356,6 +4358,7 @@ class UnifiedPipeline:
             # math the layer garbled, the A/B found the hybrid unreadable and a whole-page
             # read correct (Pastel p4/p5/p10), so the whole page goes to OCR.
             and not garbled_math_suspect(ps)
+            and not has_unresolved_native_numeric_defect(ps)
             and not ps.native_rotated_text_shredded
             and not self._page_has_tables(page_num, ps)
         )
@@ -19198,6 +19201,12 @@ class UnifiedPipeline:
             payload["text_ink_fully_accounted"] = True
         if ps is not None and getattr(ps, "text_hidden_layer_ink_accounted", False):
             payload["text_hidden_layer_ink_accounted"] = True
+        if ps is not None and getattr(ps, "native_numeric_defects", None):
+            payload["native_numeric_defects"] = list(ps.native_numeric_defects)
+        if ps is not None and getattr(ps, "native_numeric_defect_scan_failed", False):
+            payload["native_numeric_defect_scan_failed"] = True
+        if ps is not None and getattr(ps, "native_text_spliced", False):
+            payload["native_text_spliced"] = True
         # #1294: the words check records a PASS as well as a FAIL. Sparse: absent where the
         # check did not apply (no own layer, a failed marker, a table socr withheld).
         if winning_out is not None and ps is not None:
@@ -19951,6 +19960,54 @@ class UnifiedPipeline:
             # fails: the fresh flag is not in the run fingerprint, and the restore below
             # would otherwise overwrite it with the cached ``needs_ocr_enhancement``.
             ps_fresh = state.pages.get(page_num)
+            if ps_fresh is not None:
+                # The PDF analysis runs again before resume; it is authoritative in
+                # both directions, including a detector that now succeeds. Sparse
+                # sidecars omit the empty report and a false scan-failed flag.
+                findings = meta.get("native_numeric_defects", [])
+                failed = meta.get("native_numeric_defect_scan_failed", False)
+                if (
+                    not isinstance(findings, list)
+                    or type(failed) is not bool
+                    or findings != ps_fresh.native_numeric_defects
+                    or failed != ps_fresh.native_numeric_defect_scan_failed
+                ):
+                    return None
+                if has_unresolved_native_numeric_defect(ps_fresh):
+                    from socr.core.pass_trace import TraceResult, trace_from_dicts
+                    from socr.core.verdict import (
+                        PRIOR_OCR_AGREEMENT_REASON,
+                        output_ships_native_numeric_layer,
+                    )
+
+                    try:
+                        cached_output = PageOutput.from_dict(winning)
+                    except (KeyError, TypeError, ValueError):
+                        return None
+                    if meta.get("native_text_spliced") is True or output_ships_native_numeric_layer(
+                        cached_output, ps_fresh
+                    ):
+                        return None
+                    # The PASS trace and sparse prior-OCR agreement key are the
+                    # authority for an OCR verdict certified by this layer. Older
+                    # SUCCESS sidecars with no readable trace are unsafe too.
+                    checks = trace_from_dicts(meta.get("checks"))
+                    if meta.get("prior_ocr_layer_agreement") is True or (
+                        not checks and winning.get("status") == PageStatus.SUCCESS.value
+                    ):
+                        return None
+                    if checks and any(
+                        check.result is TraceResult.PASS
+                        and (
+                            check.check in {"text_layer_numbers", "prior_ocr_layer_agreement"}
+                            or (
+                                check.check == "prior_ocr_layer"
+                                and check.reason == PRIOR_OCR_AGREEMENT_REASON
+                            )
+                        )
+                        for check in checks
+                    ):
+                        return None
             if (
                 ps_fresh is not None
                 and minus_as_digit_suspect(ps_fresh)
@@ -20657,6 +20714,7 @@ class UnifiedPipeline:
         )
         try:
             ps.needs_ocr_enhancement = bool(meta.get("needs_ocr_enhancement", False))
+            ps.native_text_spliced = meta.get("native_text_spliced") is True
             ps.native_table_structure_failed = bool(
                 meta.get("native_table_structure_failed", False)
             )
@@ -22219,6 +22277,14 @@ class UnifiedPipeline:
             and (p.best_output.engine or "").startswith(("native", "chart_asset"))
         ]
 
+        numeric_records = {
+            r.output.page_num: r
+            for r in pre_records
+            if r.verdict is not None
+            and any(c.check.value == "native_numeric_defect" for c in r.verdict.clauses)
+        }
+        native_numeric_retained_pages = sorted(numeric_records)
+
         # GH-994: same retained-native condition for a flattened table. The page ships its
         # native text WARNING, so the document must not report SUCCESS over it.
         flattened_table_pages = [
@@ -22415,6 +22481,7 @@ class UnifiedPipeline:
         pages_ok = pages_ok and not words_missing_pages
         pages_ok = pages_ok and not control_bytes_pages
         pages_ok = pages_ok and not garbled_math_retained_pages
+        pages_ok = pages_ok and not native_numeric_retained_pages
         pages_ok = pages_ok and not flattened_table_pages
         pages_ok = pages_ok and not figure_unread_pages
         pages_ok = pages_ok and not text_coverage_pages
@@ -22759,6 +22826,7 @@ class UnifiedPipeline:
             or words_missing_pages
             or control_bytes_pages
             or garbled_math_retained_pages
+            or native_numeric_retained_pages
             or flattened_table_pages
             or figure_unread_pages
             or text_coverage_pages
@@ -23017,6 +23085,19 @@ class UnifiedPipeline:
                             else "OCR unavailable or every rung failed"
                         )
                         + "); the text ships WARNING, its mathematics unverified",
+                    )
+                )
+            for n in native_numeric_retained_pages:
+                from socr.core.native_numeric_events import native_numeric_retained_event
+
+                state.events[:] = [
+                    event
+                    for event in state.events
+                    if not (event.page_num == n and event.kind == "native_numeric_defect_retained")
+                ]
+                state.events.append(
+                    native_numeric_retained_event(
+                        n, state.pages[n], numeric_records[n].output.engine
                     )
                 )
             for n in flattened_table_pages:
@@ -23414,6 +23495,11 @@ class UnifiedPipeline:
                         f"  [yellow]{len(garbled_math_retained_pages)} page(s) shipped native "
                         "text whose mathematics the text layer garbled (no OCR read "
                         f"replaced it): {garbled_math_retained_pages}[/yellow]"
+                    )
+                if native_numeric_retained_pages:
+                    console.print(
+                        f"  [yellow]{len(native_numeric_retained_pages)} page(s) retained native text "
+                        f"with unresolved numeric defects or a failed scan: {native_numeric_retained_pages}[/yellow]"
                     )
                 if flattened_table_pages:
                     console.print(
@@ -26306,6 +26392,12 @@ class UnifiedPipeline:
                         po.text = _block
                     # #1381: the block carries a slice of the page's own layer.
                     state.pages[page_num].layer_text_spliced = True
+                    if (
+                        not _latex_attached
+                        and region_native_text.strip()
+                        and region_native_text.strip() in _block
+                    ):
+                        state.pages[page_num].native_text_spliced = True
 
                 # Provenance: emit audit event.
                 if _latex_attached:

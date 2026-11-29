@@ -260,7 +260,7 @@ def build_equation_sidecar(
         beneath the image reference, preceded by ``EQUATION_SIDECAR_HEADER``.
       * If not ``validation_ok``: emit ``EQUATION_SIDECAR_FAILED_HEADER`` +
         the native linearised text (so the failure is transparent).
-      * The native text is NEVER omitted or replaced by the LaTeX.
+      * The native text is retained when LaTeX is not attached.
 
     Parameters
     ----------
@@ -268,8 +268,7 @@ def build_equation_sidecar(
         Path to the crop PNG.  If None, we emit a placeholder comment instead
         of an image reference (crop failed to save in GH-36a).
     native_text:
-        The native linearised text for this equation region.  Kept on failure
-        and always included for transparency.
+        The native linearised text for this equation region, kept on failure.
     raw_latex:
         Cleaned VLM LaTeX.  Only used when ``validation_ok=True``.
     validation_ok:

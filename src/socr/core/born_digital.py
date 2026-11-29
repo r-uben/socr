@@ -32,6 +32,7 @@ from socr.core.glyph_recovery import (
     count_minus_as_digit_hits,
 )
 from socr.core.native_paragraphs import page_paragraphs
+from socr.core.native_numeric_defects import detect_native_numeric_defects
 from socr.core.pdf import apply_glyph_recovery, open_pdf
 
 logger = logging.getLogger(__name__)
@@ -2871,6 +2872,9 @@ class PageAssessment:
     #: #913: the scan raised, so whether the page has the defect is UNKNOWN. Treated
     #: exactly as a hit (fail closed): a wrong number is worse than a missing one.
     minus_as_digit_scan_failed: bool = False
+    #: Page-local numeric defects and an unknown result when their scan fails.
+    native_numeric_defects: list[dict] = field(default_factory=list)
+    native_numeric_defect_scan_failed: bool = False
     #: #990: control characters (C0, not tab/newline/CR) directly before a digit in the
     #: repaired native text. A sign or glyph the extractor could not decode, so a negative
     #: number can read as positive. Same treatment as ``minus_as_digit_hits``.
@@ -3831,6 +3835,7 @@ class BornDigitalDetector:
         # #1203: computed HERE, before the signals body, because that body returns ten
         # times before its own #1156 check and a page rejected early recorded nothing.
         prior_ocr = self._assess_prior_ocr_layer(page)
+        numeric_defects = detect_native_numeric_defects(page)
 
         try:
             blocks = page.get_text("dict").get("blocks", [])
@@ -3845,6 +3850,18 @@ class BornDigitalDetector:
         self._prior_ocr_this_page = prior_ocr
         assessment = self._assess_page_signals(page, page_num, direction)
         assessment.dominant_text_direction = direction
+        assessment.native_numeric_defects = numeric_defects.to_dicts()
+        assessment.native_numeric_defect_scan_failed = numeric_defects.scan_failed
+        if numeric_defects.has_unresolved or numeric_defects.scan_failed:
+            assessment.layer_refused_for_shape_alone = False
+            if assessment.is_born_digital:
+                assessment.needs_ocr_enhancement = True
+            assessment.notes.append(
+                "Native numeric defect scan failed"
+                if numeric_defects.scan_failed
+                else "Unresolved native numeric defects: "
+                + ", ".join(sorted(numeric_defects.codes))
+            )
         # #1203: stamped for EVERY return site, the same single-stamping-point discipline
         # the direction and the GH-520 counts use below. Idempotent on the born-digital
         # path, which read the same pair from the side channel above.
@@ -3955,6 +3972,9 @@ class BornDigitalDetector:
         """
         try:
             if prior_ocr[0] or prior_ocr[1]:
+                return False
+            numeric_defects = detect_native_numeric_defects(page)
+            if numeric_defects.has_unresolved or numeric_defects.scan_failed:
                 return False
             # A scan is a raster that fills the page and a layer baked over it (GH-35-FU): the
             # layer is an earlier OCR's, whatever its shape.

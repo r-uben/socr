@@ -77,6 +77,7 @@ from socr.core.result import (
     PageStatus,
 )
 from socr.core.native_paragraphs import NativeVocabulary, reflow_native_prose
+from socr.core.native_numeric_defects import has_unresolved_native_numeric_defect
 from socr.core.verdict import PRIOR_OCR_MODEL_REASON, PRIOR_OCR_NATIVE_REASON
 from socr.core.pass_trace import TraceEntry
 from socr.core.verdict import (
@@ -5423,6 +5424,22 @@ def _select_page_output_tagged(
             # only status and failure mode change. ``audit_passed`` is the winner-selection
             # flag and stays as it was.
             winner = p.best_output
+            # A numeric defect concerns the native reading, not the selection of its
+            # bytes. Keep modifications such as in-place equation crops intact.
+            if (
+                has_unresolved_native_numeric_defect(p)
+                and winning_engine.startswith(_NATIVE_TEXT_LANES)
+                and winner.status is PageStatus.SUCCESS
+            ):
+                winner = replace(
+                    winner,
+                    status=PageStatus.WARNING,
+                    failure_mode=(
+                        FailureMode.NATIVE_NUMERIC_DEFECT
+                        if winner.failure_mode is FailureMode.NONE
+                        else winner.failure_mode
+                    ),
+                )
             if (
                 table_not_reconstructed_suspect(p)
                 and winning_engine.startswith(_NATIVE_TEXT_LANES)
@@ -6215,6 +6232,7 @@ def _select_page_output_tagged(
         # #960: garbled math ships demoted whether or not a recovery attempt ran (a
         # providerless run, or a ladder that never started, leaves no attempts).
         garbled_math = garbled_math_suspect(p)
+        numeric_defect = has_unresolved_native_numeric_defect(p)
         # #1050: a structure-class page skips the passing-best_output
         # short-circuit (native is distrusted for the GRID) and lands here.
         # Coverage flags must demote this synthetic SUCCESS the same way.
@@ -6224,6 +6242,7 @@ def _select_page_output_tagged(
             or grid_rejected
             or table_flattened
             or garbled_math
+            or numeric_defect
             or coverage_unread
         )
         # #1004: the model read was never judged (page judge timeout) and the native layer
@@ -6317,6 +6336,8 @@ def _select_page_output_tagged(
                         else (
                             FailureMode.NATIVE_GARBLED_MATH
                             if garbled_math
+                            else FailureMode.NATIVE_NUMERIC_DEFECT
+                            if numeric_defect
                             else (
                                 FailureMode.TABLE_NOT_RECONSTRUCTED
                                 if table_flattened
@@ -7109,6 +7130,7 @@ _VERDICT_DERIVED_MODES: frozenset[FailureMode] = frozenset(
         FailureMode.CONTROL_BYTES_REPLACED,
         FailureMode.NUMBERS_DISAGREE_WITH_SECOND_READER,
         FailureMode.SECOND_READER_UNUSABLE,
+        FailureMode.NATIVE_NUMERIC_DEFECT,
     }
 )
 
@@ -7212,6 +7234,7 @@ def _verdict_demotion_mode(clauses, kind: str = "") -> FailureMode:
         Check.TEXT_LAYER_WORDS: FailureMode.WORDS_MISSING_FROM_PAGE,
         # #1306: FAIL is the only result the clause emits.
         Check.CONTROL_BYTES: FailureMode.CONTROL_BYTES_REPLACED,
+        Check.NATIVE_NUMERIC_DEFECT: FailureMode.NATIVE_NUMERIC_DEFECT,
     }
     #: #1187: the one place two silent-success classes share a CHECK and must not share a
     #: mode. The chart lane's clause is page-scoped and means "a picture shipped without its
