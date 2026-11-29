@@ -141,14 +141,14 @@ def native_vocabulary(texts: list[str]) -> NativeVocabulary:
     return NativeVocabulary(words=words, compounds=frozenset(compounds))
 
 
-def page_paragraphs(page) -> NativeParagraphs:
+def page_paragraphs(page, *, projection=None) -> NativeParagraphs:
     """The page's paragraphs, from its geometry; ``()`` when the page cannot be measured."""
     import fitz
 
     from socr.core.born_digital import _median_word_space_width
 
     try:
-        frags = _page_fragments(page, fitz)
+        frags = _page_fragments(page, fitz, projection=projection)
         ws = _median_word_space_width(page.get_text("words"))
     except Exception as exc:  # noqa: BLE001 - geometry is advisory; printed lines stand
         logger.debug("native paragraphs: page not measurable (%s: %s)", type(exc).__name__, exc)
@@ -158,38 +158,41 @@ def page_paragraphs(page) -> NativeParagraphs:
     return _segment(_printed_lines(frags), ws)
 
 
-def _page_fragments(page, fitz) -> list[_Frag]:
+def _page_fragments(page, fitz, *, projection=None) -> list[_Frag]:
     from socr.core.born_digital import (
         block_is_page_furniture,
         clean_native_text,
         dominant_text_direction,
     )
+    from socr.core.native_decimal_repair import native_text_lines
 
     blocks = page.get_text("dict", flags=fitz.TEXTFLAGS_TEXT).get("blocks", [])
     dominant = dominant_text_direction(blocks)
     out: list[_Frag] = []
-    block_idx = -1
+    accepted_blocks = set()
+    text_block_index = 0
     for block in blocks:
-        if block.get("type", 0) != 0 or block_is_page_furniture(block, dominant):
+        if block.get("type", 0) != 0:
             continue
-        block_idx += 1
-        for line in block.get("lines", []):
-            spans = [s for s in line["spans"] if s["text"].strip()]
-            if not spans:
-                continue
-            main = max(spans, key=lambda s: len(s["text"]))
-            text = clean_native_text("".join(s["text"] for s in line["spans"]))[0].strip()
-            if not text:
-                continue
-            x0, _y0, x1, _y1 = line["bbox"]
+        if not block_is_page_furniture(block, dominant):
+            accepted_blocks.add(text_block_index)
+        text_block_index += 1
+    for text, bbox, block_idx, size, font, baseline, _line_idx in native_text_lines(
+        page, projection=projection
+    ):
+        if block_idx not in accepted_blocks:
+            continue
+        text = clean_native_text(text)[0].strip()
+        if text:
+            x0, _y0, x1, _y1 = bbox
             out.append(
                 _Frag(
                     block=block_idx,
                     x0=float(x0),
                     x1=float(x1),
-                    base=float(main["origin"][1]),
-                    size=float(main["size"]),
-                    font=str(main.get("font", "")),
+                    base=baseline,
+                    size=size,
+                    font=font,
                     text=text,
                 )
             )
