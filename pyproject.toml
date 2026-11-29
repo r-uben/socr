@@ -102,6 +102,7 @@ socr-refinalize-prior-ocr = "socr.refinalize.prior_ocr:main"
 socr-refinalize-unshipped-figures = "socr.refinalize.unshipped_figures:main"
 socr-refinalize-boilerplate = "socr.refinalize.boilerplate:main"
 socr-refinalize-second-reader = "socr.refinalize.second_reader:main"
+socr-refinalize-tables = "socr.refinalize.tables:main"
 
 [build-system]
 requires = ["hatchling>=1.27"]

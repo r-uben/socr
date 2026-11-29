@@ -55,6 +55,14 @@ from socr.tables.source_evidence import LABEL_UNVERIFIED_KIND
 #
 # Same rule as excluding ``dualpass_patched``: a resolved disagreement is not
 # distrust. It only arrives later in the pipeline.
+#: Audit event emitted when two independent vision readers agree bidirectionally
+#: on a page's tables (e.g. via ``socr-refinalize-tables``). Because both readers
+#: read the page pixels directly and agree on every row's values and structure,
+#: a chronologically later ``table_two_reader_verified`` event resolves prior
+#: table-distrust events on that page, including prior single-reader/PDF-layer
+#: binding distrust.
+TABLE_TWO_READER_VERIFIED_KIND: str = "table_two_reader_verified"
+
 RESOLVING_KINDS: frozenset[str] = frozenset(
     {
         "table_escalation_accepted",
@@ -74,16 +82,20 @@ RESOLVING_KINDS: frozenset[str] = frozenset(
         # summary, if ever wanted, needs its own distinct kind and its own
         # test, not a piggyback on optional ``table_id``.
         "table_ladder_accepted",
+        TABLE_TWO_READER_VERIFIED_KIND,
     }
 )
 
 # Resolving kinds that keep the legacy whole-page-clear behavior when they
 # carry no ``table_id`` (see ``build_tables_trust``). Deliberately a strict
 # allowlist, not "every kind not otherwise scoped": ``table_escalation_accepted``
-# is the only kind with a real emit site that never carries ``table_id`` and
-# was always page-wide by design. New resolving kinds default to no table_id
-# meaning no-op, not whole-page -- opt IN to whole-page semantics here.
-WHOLE_PAGE_RESOLVING_KINDS: frozenset[str] = frozenset({"table_escalation_accepted"})
+# is the only live-run kind with a real emit site that never carries ``table_id``
+# and was always page-wide by design; ``table_two_reader_verified`` verifies all
+# tables on the page via bidirectional two-reader consensus. New resolving kinds
+# default to no table_id meaning no-op, not whole-page -- opt IN explicitly here.
+WHOLE_PAGE_RESOLVING_KINDS: frozenset[str] = frozenset(
+    {"table_escalation_accepted", TABLE_TWO_READER_VERIFIED_KIND}
+)
 
 TABLE_DISTRUST_KINDS: frozenset[str] = frozenset(
     {
@@ -604,12 +616,15 @@ def build_tables_trust(
     # same table or page.
     resolved_page_last_idx: dict[int, int] = {}
     resolved_table_last_idx: dict[tuple[int, str], int] = {}
+    two_reader_verified_last_idx: dict[int, int] = {}
     for idx, event in enumerate(events):
         kind = getattr(event, "kind", "")
         if kind not in RESOLVING_KINDS:
             continue
         page_num = getattr(event, "page_num", 0)
         table_id = (getattr(event, "data", None) or {}).get("table_id")
+        if kind == TABLE_TWO_READER_VERIFIED_KIND:
+            two_reader_verified_last_idx[page_num] = idx
         if table_id is not None:
             resolved_table_last_idx[(page_num, str(table_id))] = idx
         elif kind in WHOLE_PAGE_RESOLVING_KINDS:
@@ -632,11 +647,15 @@ def build_tables_trust(
         table_id = data.get("table_id")
 
         if non_resolvable:
+            if idx < two_reader_verified_last_idx.get(page_num, -1):
+                continue
             if table_id is not None and (kind, page_num, str(table_id)) in boundary_resolved:
                 continue
-            # A non-resolvable kind is NEVER cleared by resolved_pages/
-            # resolved_tables (a generic ACCEPTED proves nothing about a
-            # SPECIFIC excluded word) -- only by the word-keyed check above.
+            # A non-resolvable kind is NEVER cleared by generic resolved_pages/
+            # resolved_tables (a single-reader ACCEPTED proves nothing about a
+            # SPECIFIC excluded word or row-label binding) -- only by the
+            # word-keyed check or an explicit chronologically later
+            # ``table_two_reader_verified`` event from two independent vision readers.
         elif kind == LABEL_UNVERIFIED_KIND and label_unverified_pages is not None:
             # #659 round 4 (Astra P1): when the caller supplies the current
             # final set, LABEL_UNVERIFIED_KIND's resolution is decided
