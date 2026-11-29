@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import re
 from types import SimpleNamespace
@@ -8,6 +9,7 @@ import fitz
 import pytest
 
 from socr.core.native_decimal_repair import (
+    NativePageProjection,
     _repair_line,
     _native_projection,
     _reorder_columns,
@@ -25,7 +27,9 @@ from socr.core.native_paragraphs import (
 )
 from socr.core.born_digital import BornDigitalDetector
 
-PDF_DIR = Path("/Volumes/Main/Library/Databases/socr/inputs/fed/pdfs")
+PDF_DIR = Path(
+    os.environ.get("SOCR_FED_PDF_DIR", "/Volumes/Main/Library/Databases/socr/inputs/fed/pdfs")
+)
 
 
 def _chars(text, widths):
@@ -283,6 +287,26 @@ def test_excluded_year_sentence_is_not_reported_as_unresolved(monkeypatch):
 
     monkeypatch.setattr(repair_module, "_raw_lines", lambda _page, _fitz: raw_blocks)
     assert native_decimal_candidates(Page()) == ()
+
+
+def test_multiple_unresolved_dots_report_the_line_once(monkeypatch):
+    import socr.core.native_decimal_repair as repair_module
+
+    text = "3 .2 and 4 .5"
+    chars = _chars(text, [2.8 if char == " " else (0.0 if char == "." else 6.0) for char in text])
+    for dot_index, char in enumerate(chars):
+        if char["c"] == ".":
+            right_digit = chars[dot_index + 1]
+            box = right_digit["bbox"]
+            right_digit["bbox"] = (box[0] + 3.0, box[1], box[2] + 3.0, box[3])
+    raw_blocks = [{"type": 0, "lines": [_line(chars)]}]
+
+    class Page:
+        def get_text(self, _kind, flags=None):
+            return {"blocks": raw_blocks}
+
+    monkeypatch.setattr(repair_module, "_raw_lines", lambda _page, _fitz: raw_blocks)
+    assert native_decimal_candidates(Page()) == (text,)
 
 
 def test_separate_table_cell_gap_is_not_repaired():
@@ -687,6 +711,54 @@ def test_assessment_year_sentence_calls_raw_lines_at_most_once(monkeypatch):
     page.insert_text((50, 50), "A dated sentence: 2024. 1 percent remains the same.")
     BornDigitalDetector()._assess_page(page, 1)
     assert calls <= 1
+
+
+def test_projection_cache_refreshes_for_table_hint_and_page_identity(monkeypatch):
+    import socr.core.born_digital as born_digital_module
+
+    calls = []
+
+    def build(page, *, has_tables=None):
+        projection = NativePageProjection([], False, {}, False)
+        calls.append((page, has_tables, projection))
+        return projection
+
+    monkeypatch.setattr(born_digital_module, "native_page_projection", build)
+    detector = BornDigitalDetector()
+    first_page = SimpleNamespace()
+    first = detector._native_projection_for(first_page, has_tables=False)
+    second = detector._native_projection_for(first_page, has_tables=True)
+    next_page = SimpleNamespace()
+    third = detector._native_projection_for(next_page, has_tables=True)
+
+    assert first is not second
+    assert second is not third
+    assert [(page, hint) for page, hint, _projection in calls] == [
+        (first_page, False),
+        (first_page, True),
+        (next_page, True),
+    ]
+    assert detector._native_projection_page_ref is next_page
+
+
+def test_assessment_falls_back_to_source_text_when_projection_fails(monkeypatch):
+    import socr.core.born_digital as born_digital_module
+
+    def fail_projection(_page, *, has_tables=None):
+        raise RuntimeError("projection unavailable")
+
+    monkeypatch.setattr(born_digital_module, "native_page_projection", fail_projection)
+    doc = fitz.open()
+    page = doc.new_page()
+    source_text = "Source text survives projection failure with enough words to clear the native text minimum."
+    page.insert_text((50, 50), source_text)
+    detector = BornDigitalDetector()
+
+    assessment = detector._assess_page(page, 1)
+
+    assert source_text in assessment.native_text
+    assert detector._native_projection_page_ref is None
+    assert detector._native_projection_this_page is None
 
 
 def test_linked_2024_page_keeps_reordered_text_and_uri():

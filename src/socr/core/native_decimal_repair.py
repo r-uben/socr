@@ -182,7 +182,7 @@ def _repair_line_with_candidates(line, inhibited_line, word_spaces, sentence_dot
             and proven_post_decimal
         ):
             remove.update(spaces)
-        else:
+        elif text not in unresolved:
             unresolved.append(text)
 
     repaired = "".join(c.get("c", "") for j, c in enumerate(chars) if j not in remove)

@@ -3759,19 +3759,56 @@ class BornDigitalDetector:
 
     def _native_projection_text(self, page: fitz.Page) -> str:
         """Use the projection already built for this assessment, when available."""
-        projection = self._native_projection_for(page)
+        try:
+            projection = self._native_projection_for(page)
+        except Exception:
+            logger.debug("native text projection failed; using source text", exc_info=True)
+            return page.get_text("text")
+        if projection is None:
+            return page.get_text("text")
         return native_page_text(page, projection=projection)
 
     def _native_projection_for(
         self, page: fitz.Page, *, has_tables: bool | None = None
-    ) -> NativePageProjection:
+    ) -> NativePageProjection | None:
         """Return this page's cached projection or build it once for direct calls."""
         projection = getattr(self, "_native_projection_this_page", None)
-        if getattr(self, "_native_projection_page_id", None) != id(page):
+        same_page = getattr(self, "_native_projection_page_ref", None) is page
+        same_table_hint = (
+            has_tables is None or getattr(self, "_native_projection_has_tables", None) == has_tables
+        )
+        if same_page and same_table_hint:
+            if getattr(self, "_native_projection_failed", False):
+                return None
+            return projection
+        self._native_projection_page_ref = page
+        self._native_projection_has_tables = has_tables
+        self._native_projection_this_page = None
+        self._native_projection_failed = False
+        try:
             projection = native_page_projection(page, has_tables=has_tables)
             self._native_projection_this_page = projection
-            self._native_projection_page_id = id(page)
+        except Exception:
+            self._native_projection_failed = True
+            raise
         return projection
+
+    def _safe_native_projection_for(
+        self, page: fitz.Page, *, has_tables: bool | None = None
+    ) -> NativePageProjection | None:
+        """Return a projection when available; extraction can fall back to source text."""
+        try:
+            return self._native_projection_for(page, has_tables=has_tables)
+        except Exception:
+            logger.debug("native text projection failed; using source text", exc_info=True)
+            return None
+
+    def _clear_native_projection_cache(self) -> None:
+        """Drop page references once an assessment finishes or before one starts."""
+        self._native_projection_this_page = None
+        self._native_projection_page_ref = None
+        self._native_projection_has_tables = None
+        self._native_projection_failed = False
 
     def _native_projection_with_links(
         self, page: fitz.Page, links: list, projection: NativePageProjection
@@ -3876,6 +3913,14 @@ class BornDigitalDetector:
             return None
 
     def _assess_page(self, page: fitz.Page, page_num: int) -> PageAssessment:
+        """Assess a page and always release the per-page projection cache."""
+        self._clear_native_projection_cache()
+        try:
+            return self._assess_page_impl(page, page_num)
+        finally:
+            self._clear_native_projection_cache()
+
+    def _assess_page_impl(self, page: fitz.Page, page_num: int) -> PageAssessment:
         """Assess a page and stamp its dominant text direction onto the result.
 
         ``_assess_page_signals`` has multiple early returns (encoding failures,
@@ -3900,8 +3945,6 @@ class BornDigitalDetector:
         self._last_extraction_failed_ordinals = []
         self._last_extraction_table_count = 0
         self._last_extraction_region_identities = []
-        self._native_projection_this_page: NativePageProjection | None = None
-        self._native_projection_page_id = id(page)
         # GH-520 (cubic P2 on #570): find_tables() runs ONCE per page. Stamping
         # the new fields from a second call left `has_tables` and
         # `detected_table_count` produced by two invocations whose agreement
@@ -3910,9 +3953,7 @@ class BornDigitalDetector:
         # detection pass on the hot path of every page in the corpus.
         self._detected_regions_this_page = self._detect_table_regions(page)
         try:
-            self._native_projection_this_page = native_page_projection(
-                page, has_tables=bool(self._detected_regions_this_page[0])
-            )
+            self._native_projection_for(page, has_tables=bool(self._detected_regions_this_page[0]))
         except Exception:
             logger.debug("native text projection failed; keeping the source layer", exc_info=True)
         # #1203: computed HERE, before the signals body, because that body returns ten
@@ -4568,9 +4609,23 @@ class BornDigitalDetector:
         # rows -- ``has_tables`` is False) but the pre-PP-6 heuristic still
         # recognises it as tabular. Guarded on ``not has_tables`` so a page
         # that DID route to table handling never double-reports (criterion 3).
-        possible_table_structure_not_reconstructed = (
-            not has_tables and self._detect_columnar_numbers(page, raw_text=raw_text)
-        )
+        cached_columnar_text = getattr(page, "_socr_columnar_detection_text", None)
+        try:
+            page._socr_columnar_detection_text = raw_text
+        except Exception:
+            pass
+        try:
+            possible_table_structure_not_reconstructed = (
+                not has_tables and self._detect_columnar_numbers(page)
+            )
+        finally:
+            try:
+                if cached_columnar_text is None:
+                    del page._socr_columnar_detection_text
+                else:
+                    page._socr_columnar_detection_text = cached_columnar_text
+            except Exception:
+                pass
         if possible_table_structure_not_reconstructed:
             notes.append(
                 "born-digital: page has the shape of a borderless label|value table "
@@ -4896,7 +4951,7 @@ class BornDigitalDetector:
             return False
 
     @staticmethod
-    def _detect_columnar_numbers(page: fitz.Page, *, raw_text: str | None = None) -> bool:
+    def _detect_columnar_numbers(page: fitz.Page) -> bool:
         """GH-64: the pre-PP-6 single-token-line-ratio heuristic, restored.
 
         AUDIT-ONLY. Never call this for routing -- ``_detect_tables`` above is
@@ -4914,7 +4969,13 @@ class BornDigitalDetector:
         lines are single-token AND there are at least 15 such lines, the page
         is almost certainly tabular.
         """
-        lines = (raw_text if raw_text is not None else native_page_text(page)).splitlines()
+        try:
+            raw_text = getattr(page, "_socr_columnar_detection_text", None)
+            if raw_text is None:
+                raw_text = native_page_text(page)
+        except Exception:
+            raw_text = page.get_text("text")
+        lines = raw_text.splitlines()
         nonempty = [ln.strip() for ln in lines if ln.strip()]
         if not nonempty:
             return False
@@ -5099,13 +5160,13 @@ class BornDigitalDetector:
         try:
             tables_result = page.find_tables()
         except Exception:
-            projection = self._native_projection_for(page, has_tables=True)
-            if projection.reordered:
+            projection = self._safe_native_projection_for(page, has_tables=True)
+            if projection is not None and projection.reordered:
                 return self._native_projection_with_links(page, _links, projection)
             return _apply_links_to_flat_text(
                 self._native_projection_text(page).strip(), _links, _flat_words_early
             )
-        projection = self._native_projection_for(
+        projection = self._safe_native_projection_for(
             page, has_tables=bool(getattr(tables_result, "tables", []))
         )
 
@@ -5218,10 +5279,12 @@ class BornDigitalDetector:
             # byte-identical to before this ticket) unless it finds a run
             # whose geometry proves it is one, per
             # ALIGNED_RUN_GAP_MAX_WORD_SPACES.
-            if projection.reordered:
+            if projection is not None and projection.reordered:
                 return self._native_projection_with_links(page, _links, projection)
             try:
-                assembled = _assemble_prose_with_aligned_runs(page, line_repairs=projection.repairs)
+                assembled = _assemble_prose_with_aligned_runs(
+                    page, line_repairs=projection.repairs if projection is not None else None
+                )
             except Exception:
                 assembled = None
             if assembled is not None:
@@ -5262,7 +5325,7 @@ class BornDigitalDetector:
         the table paths unchanged.
         """
         _links = _uri_links(page)
-        projection = self._native_projection_for(page, has_tables=True)
+        projection = self._safe_native_projection_for(page, has_tables=True)
         try:
             _flat_words_early = page.get_text("words")
         except Exception:
@@ -5335,7 +5398,9 @@ class BornDigitalDetector:
                     # exactly where a DOI lives, so it must not lose them.
                     spans = _spans_with_repair(
                         line.get("spans", []) or [],
-                        projection.repairs.get((block_index, line_index)),
+                        projection.repairs.get((block_index, line_index))
+                        if projection is not None
+                        else None,
                     )
                     text = _line_text(spans, _links)
                     if text.strip():
@@ -5455,7 +5520,12 @@ class BornDigitalDetector:
 
             for line_index, line in indexed_lines:
                 spans = line.get("spans", [])
-                spans = _spans_with_repair(spans, projection.repairs.get((block_index, line_index)))
+                spans = _spans_with_repair(
+                    spans,
+                    projection.repairs.get((block_index, line_index))
+                    if projection is not None
+                    else None,
+                )
                 line_text = _line_text(spans, _links)
                 if line_text.strip():
                     output_parts.append(line_text.strip())
