@@ -2,27 +2,36 @@
 
     socr-refinalize-tables <out_dir> --readings-dir <dir> [--apply]
 
-Applies strict bidirectional two-reader consensus (OCRia-1, LightOnOCR-2, Qwen3-VL,
-Gemini, and/or the existing shipped page reading) ONLY to pages that shipped with
-withheld or unverified tables, without re-OCRing clean pages.
+Applies strict bidirectional two-reader consensus across independent vision readers
+(OCRia-1, LightOnOCR-2, Qwen3-VL, Gemini, and/or an independent vision reading already
+shipped on the page) ONLY to pages that shipped with withheld or unverified tables,
+without re-OCRing clean pages.
 
 Safety invariants (fail closed):
   * DRY-RUN BY DEFAULT: without ``--apply``, verifies and reports counts without
     writing any file.
-  * Live bidirectional verification: every candidate reading is re-checked in code
-    for truncation (``finish_reason == "length"``), unclosed markup, checksum match,
-    and 100% bidirectional numeric agreement (``compare_readings`` in both directions)
-    before anything is accepted. Single-model readings are never accepted.
-  * Chart-table hallucination guard: when OCRia-1 emits extra synthetic chart tables
-    on a chart/figure page while an independent partner emits only the real tables,
-    the non-hallucinating partner's text ships (never OCRia-1's extra chart tables).
-  * Zero silent loss of non-table defects: non-table verdict clauses (``figure_text``,
-    ``chart_region``, ``text_layer_words``, ``native_glyphs``, etc.) and chart/figure
-    image links are preserved verbatim through ``core.manifest.apply_verdict_marks``.
+  * Strict identity & independence: every reading must carry a non-empty
+    ``input_checksum`` matching the document, match ``doc`` and ``page``, not be
+    truncated (``finish_reason == "length"``), and have closed markup. Every pair must
+    come from two distinct, independent vision models (verified by model ID and family;
+    non-vision engines such as ``native``, ``native+math``, ``marker``, and unidentified
+    ``vllm`` are ineligible).
+  * Strict bidirectional table agreement + table-count floor: both readers must agree
+    bidirectionally on ALL tables (no subset-table dropping) and carry at least as many
+    tables as the page originally had (never shipping a tableless page as verified).
+  * Non-table preservation: whole-page replacement fails closed unless old prose,
+    footnote numbers, and LaTeX math outside tables are preserved in the replacement;
+    non-table verdict clauses (``page_judge``, ``figure_text``, ``chart_region``,
+    ``prior_ocr_layer``, ``text_layer_*``, ``reading_dispute``, ``native_glyphs``, etc.)
+    and non-table failure modes are preserved verbatim.
+  * ``--native-only`` runs are skipped untouched.
+  * ``NON_RESOLVABLE_DISTRUST_KINDS`` (such as row-label binding doubts) are never
+    cleared by value-only two-reader agreement; ``label_unverified_pages`` and
+    ``ditto_unresolved_pages`` are passed to ``build_tables_trust`` from final sidecars.
   * Crash-safe atomic write order: validates fragments, document ``.md``, and
     ``manifest.json`` before writing a single byte; writes fragments, document ``.md``,
-    cache + manifest, ``audit_log.json``, ``tables_trust.json``, provenance log,
-    sidecars (commit point), then ``metadata.json`` table counts and status.
+    cache + manifest, ``audit_log.json`` + ``tables_trust.json`` (without reordering
+    existing events), provenance log, sidecars (commit point), then ``metadata.json``.
   * Idempotent: pages already carrying ``table_two_reader_verified`` are skipped.
 """
 
@@ -40,8 +49,7 @@ from typing import Any
 from socr.core.html_tables import convert_html_tables
 from socr.core.marks import (
     DISPUTED_TABLE_MARK_RE,
-    PAGE_UNCHECKED_MARK_RE,
-    UNACCEPTED_OUTPUT_MARK_RE,
+    SOCR_MARKER_RE,
     UNVERIFIED_TABLE_MARK_RE,
     Check,
     CheckResult,
@@ -59,6 +67,7 @@ from socr.core.page_files import (
 from socr.core.page_files import (
     socr_version as _socr_version,
 )
+from socr.core.result import FailureMode, PageOutput, PageStatus
 from socr.core.table_counts import (
     carries_withheld_marker,
     count_page_tables,
@@ -84,12 +93,12 @@ from socr.refinalize import (
     write_text as _write_text,
 )
 from socr.tables.crop_ocr import (
-    _extract_markdown_table_blocks,
-    _has_unclosed_markup,
-    _unfenced_if_closed,
+    extract_markdown_table_blocks,
+    has_unclosed_markup,
     normalize_html_table_for_comparison,
+    unfenced_if_closed,
 )
-from socr.tables.second_reader import Agreement, compare_readings
+from socr.tables.second_reader import Agreement, compare_readings, row_numbers
 
 LOG_NAME = "refinalized_tables.json"
 TOOL = "socr-refinalize-tables"
@@ -102,38 +111,103 @@ READER_SUBDIRS: dict[str, str] = {
     "gemini": "out_gemini",
 }
 
-#: Verdict checks settled by two independent vision readers agreeing bidirectionally
-#: on the page's tables. Every OTHER check (``figure_text``, ``chart_region``,
-#: ``text_layer_words``, ``native_glyphs``, etc.) is preserved untouched.
+#: Strictly table-specific verdict checks that bidirectional two-reader table
+#: verification settles. Page-wide checks (``page_judge``, ``prior_ocr_layer``,
+#: ``text_layer_numbers``, ``text_layer_drops``, ``reading_dispute``, ``unknown``,
+#: ``figure_text``, ``chart_region``, ``text_layer_words``, ``native_glyphs``, etc.)
+#: are NEVER cleared by table verification.
 _TABLE_VERIFIED_CHECKS: frozenset[Check] = frozenset(
     {
         Check.SOURCE_EVIDENCE,
         Check.TABLE_STRUCTURE,
         Check.NATIVE_TABLE_VERIFIER,
         Check.TABLE_LABEL,
-        Check.READING_DISPUTE,
-        Check.TEXT_LAYER_NUMBERS,
-        Check.TEXT_LAYER_DROPS,
-        Check.PRIOR_OCR_LAYER,
-        Check.PAGE_JUDGE,
-        Check.UNKNOWN_CHECK,
     }
 )
 
+#: Failure modes that strictly represent table withholding / table verification failure.
+#: Any other failure mode on a page (e.g. ``hallucination``, ``low_word_count``,
+#: ``native_garbled_math``, ``figure_words_unread``, etc.) is carried forward untouched.
+_TABLE_FAILURE_MODES: frozenset[FailureMode] = frozenset(
+    {
+        FailureMode.NONE,
+        FailureMode.WITNESS_DISAGREES,
+        FailureMode.TABLE_UNVERIFIED_WITNESS,
+        FailureMode.NATIVE_TABLE_STRUCTURE_FAILED,
+        FailureMode.TABLE_EMISSION_INVALID,
+        FailureMode.MODEL_OUTPUT_FLAGGED,
+        FailureMode.TABLE_NOT_RECONSTRUCTED,
+        FailureMode.STRUCTURE_CLASS_NO_MODEL_ATTEMPT,
+        FailureMode.STRUCTURE_CLASS_LADDER_EXHAUSTED,
+        FailureMode.MODEL_TABLE_OVER_FAILED_FLOOR,
+        FailureMode.TABLE_REJECTED,
+        FailureMode.TABLE_UNVERIFIED,
+        FailureMode.TABLE_WITHHELD,
+        FailureMode.HEADER_BINDING_UNVERIFIED,
+    }
+)
+
+#: Allowlist of pure vision-OCR engine names eligible to act as one side of an
+#: ``existing+*`` two-reader pair. Generic host ``vllm`` is accepted ONLY when
+#: ``provider_model`` or ``provider_id`` identifies a concrete vision model.
+_PURE_VISION_ENGINES: frozenset[str] = frozenset(
+    {
+        "qwen",
+        "gemini",
+        "mistral",
+        "gemma",
+        "glm",
+        "deepseek",
+        "deepseek-vllm",
+        "ocria",
+        "lighton",
+    }
+)
+
+#: Known model-family tokens used to reject same-family pairings (e.g. local Qwen3-VL
+#: agreeing with HPC Qwen3-VL, or Gemini Flash agreeing with Gemini 4).
+_MODEL_FAMILY_TOKENS: tuple[str, ...] = (
+    "qwen",
+    "gemini",
+    "ocria",
+    "lighton",
+    "deepseek",
+    "mistral",
+    "gemma",
+    "glm",
+    "claude",
+    "gpt",
+    "openai",
+)
+
+#: Minimum multiset coverage of 4+-letter non-table prose/footnote words required before
+#: a whole-page VLM reading may replace an existing page that already carries prose.
+_MIN_NON_TABLE_WORD_COVERAGE: float = 0.90
+#: Minimum alphabetic word count below which non-table text (without numbers/math) is
+#: treated as a pure placeholder/header page rather than substantive prose.
+_MIN_PROSE_WORDS_FOR_COVERAGE: int = 5
+
 _IMAGE_REF_RE = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
-_FURNITURE_WRAPPER_RE = re.compile(
+_FURNITURE_BLOCK_RE = re.compile(
+    r"<(page_header|page_footer|page_number|watermark)(?:\s[^>]*)?>.*?</\1>",
+    re.IGNORECASE | re.DOTALL,
+)
+_FURNITURE_TAG_RE = re.compile(
     r"</?(?:page_header|page_footer|page_number|watermark)(?:\s[^>]*)?>",
     re.IGNORECASE,
 )
 _FAILED_TABLE_IMG_RE = re.compile(r"figures/failed_table_p\d+\.png$", re.IGNORECASE)
-_GENERIC_VLM_IMAGE_ALTS: frozenset[str] = frozenset(
-    {"", "image", "img", "figure", "chart", "picture", "photo"}
+_HTML_TABLE_RE = re.compile(r"<table\b[^>]*>.*?</table>", re.IGNORECASE | re.DOTALL)
+_MATH_BLOCK_RE = re.compile(
+    r"\$\$.+?\$\$|\\\[.+?\\\]|\\begin\{[a-zA-Z*]+\}.*?\\end\{[a-zA-Z*]+\}",
+    re.DOTALL,
 )
+_WORD_RE = re.compile(r"[A-Za-z]{4,}")
 
 
 @dataclass(frozen=True)
 class VerifiedTableMatch:
-    """Result of live bidirectional verification between two independent readings."""
+    """Result of live bidirectional verification between two independent vision readings."""
 
     tier: str
     winner_source: str
@@ -156,18 +230,58 @@ class PageRecoveryResult:
     winner_pair: str = ""
 
 
+def _model_family(identity: str) -> str:
+    """Return canonical vendor/model family token for *identity*, or normalized lowercase."""
+    low = identity.strip().lower()
+    if not low:
+        return ""
+    for tok in _MODEL_FAMILY_TOKENS:
+        if tok in low:
+            return tok
+    return low
+
+
+def _models_independent(model_a: str, model_b: str) -> bool:
+    """True only when *model_a* and *model_b* are both non-empty and from distinct families."""
+    a = model_a.strip().lower()
+    b = model_b.strip().lower()
+    if not a or not b or a == b:
+        return False
+    return _model_family(a) != _model_family(b)
+
+
+def _existing_vision_identity(sidecar: dict) -> str:
+    """Return a concrete vision-model identity for an existing shipped page, or ``""`` when
+    the page was not produced by an allowlisted vision engine (fail closed on ``native``,
+    ``native+math``, ``marker``, ``nougat``, and bare ``vllm`` without ``provider_model``)."""
+    win = sidecar.get("winning_output") or {}
+    engine = str(win.get("engine") or sidecar.get("engine") or "").strip().lower()
+    provider_model = str(win.get("provider_model") or "").strip()
+    provider_id = str(win.get("provider_id") or "").strip()
+    if engine in _PURE_VISION_ENGINES:
+        return provider_model or provider_id or engine
+    if engine == "vllm":
+        ident = provider_model or provider_id
+        low = ident.lower()
+        if ident and not any(bad in low for bad in ("native", "marker", "nougat", "pymupdf")):
+            return ident
+    return ""
+
+
 def _valid_reading(
     rec: dict | None,
     *,
     expected_checksum: str,
     expected_doc: str,
     expected_page: int,
+    min_tables: int,
 ) -> tuple[bool, str, str, str]:
     """Validate one reading JSON record. Returns ``(ok, raw_text, norm_tables, model)``.
 
     Fails closed unless the reading carries a non-empty ``input_checksum`` matching
-    *expected_checksum*, names *expected_doc* and *expected_page*, was not cut off
-    (``finish_reason == "length"``), and has closed markup with non-empty normalized text.
+    *expected_checksum*, names *expected_doc* and *expected_page*, names a non-empty
+    ``model``, was not cut off (``finish_reason == "length"``), has closed markup, and
+    contains at least *min_tables* parsed markdown/HTML tables.
     """
     if not isinstance(rec, dict):
         return False, "", "", ""
@@ -185,17 +299,22 @@ def _valid_reading(
             return False, "", "", ""
     except (TypeError, ValueError):
         return False, "", "", ""
+    model = str(rec.get("model") or "").strip()
+    if not model:
+        return False, "", "", ""
     if rec.get("finish_reason") == "length":
         return False, "", "", ""
     raw = rec.get("text")
     if not isinstance(raw, str) or not raw.strip():
         return False, "", "", ""
-    if _has_unclosed_markup(raw):
+    if has_unclosed_markup(raw):
         return False, "", "", ""
     norm = normalize_html_table_for_comparison(raw)
     if not norm.strip():
         return False, "", "", ""
-    model = str(rec.get("model") or "").strip()
+    tables = extract_markdown_table_blocks(norm)
+    if len(tables) < max(1, min_tables):
+        return False, "", "", ""
     return True, raw, norm, model
 
 
@@ -208,54 +327,30 @@ def _bi_agree(norm_a: str, norm_b: str) -> bool:
     )
 
 
-def _subset_tables_match(superset_norm: str, subset_norm: str) -> bool:
-    """True when *superset_norm* has strictly more table blocks than *subset_norm* and
-    EVERY block in *subset_norm* matches a distinct block in *superset_norm* bidirectionally."""
-    sup = _extract_markdown_table_blocks(superset_norm)
-    sub = _extract_markdown_table_blocks(subset_norm)
-    if not sub or len(sup) <= len(sub):
-        return False
-    used: set[int] = set()
-    for sb in sub:
-        found = False
-        for i, sp in enumerate(sup):
-            if i in used:
-                continue
-            if _bi_agree(sp, sb):
-                used.add(i)
-                found = True
-                break
-        if not found:
-            return False
-    return True
-
-
 def _strip_synthetic_vlm_images(text: str) -> str:
     """Remove dead placeholder image links emitted by VLM readers (e.g. ``![image](image_1.png)``,
     ``![chart: ...](image)``, ``https://i.imgur.com/placeholder.png``).
 
-    Preserves any real ``figures/...`` path untouched, and converts descriptive alt text
-    (e.g. ``chart: Real GDP``) to a plain ``[chart: Real GDP]`` note so no label is lost.
+    Real on-disk ``figures/...`` references are left untouched; synthetic VLM image tags
+    are stripped completely rather than injecting unprinted alt text as page content.
     """
 
     def _replace(match: re.Match[str]) -> str:
-        alt = match.group(1).strip()
         target = match.group(2).strip()
         if target.startswith("figures/"):
             return match.group(0)
-        if alt.lower() in _GENERIC_VLM_IMAGE_ALTS:
-            return ""
-        return f"[{alt}]"
+        return ""
 
     return _IMAGE_REF_RE.sub(_replace, text)
 
 
 def _clean_reading_for_ship(raw_text: str) -> str:
-    """Unfence, unwrap custom furniture tags (preserving inner text), strip synthetic VLM
-    image placeholders, and convert HTML tables."""
-    unfenced, open_fence = _unfenced_if_closed(raw_text)
+    """Unfence, drop page-furniture blocks (running heads/page numbers/watermarks),
+    strip synthetic VLM image placeholders, and convert HTML tables."""
+    unfenced, open_fence = unfenced_if_closed(raw_text)
     body = raw_text if open_fence else unfenced
-    body = _FURNITURE_WRAPPER_RE.sub("", body)
+    body = _FURNITURE_BLOCK_RE.sub("", body)
+    body = _FURNITURE_TAG_RE.sub("", body)
     body = _strip_synthetic_vlm_images(body)
     converted = convert_html_tables(body)
     converted = re.sub(r"\n{3,}", "\n\n", converted).strip()
@@ -263,8 +358,9 @@ def _clean_reading_for_ship(raw_text: str) -> str:
 
 
 def _strip_table_marks_from_existing(text: str, page_num: int) -> str:
-    """Strip ONLY leading table-related mark lines from an existing shipped page body,
-    leaving prose, tables, figures, and any non-table marks intact."""
+    """Strip ONLY table-specific marks from an existing shipped page body, leaving prose,
+    tables, figures, and every non-table mark (``page_judge``, ``figure_text``,
+    ``prior_ocr_layer``, ``[page unaccepted: ...]``, etc.) intact."""
     lines = text.splitlines()
     out: list[str] = []
     in_leading = True
@@ -278,22 +374,65 @@ def _strip_table_marks_from_existing(text: str, page_num: int) -> str:
                 check, _scope = parsed
                 if check in _TABLE_VERIFIED_CHECKS:
                     continue
-                # Non-table canonical mark: keep it (apply_verdict_marks deduplicates).
                 out.append(line)
                 continue
-            if (
-                UNVERIFIED_TABLE_MARK_RE.match(stripped)
-                or DISPUTED_TABLE_MARK_RE.match(stripped)
-                or PAGE_UNCHECKED_MARK_RE.match(stripped)
-                or UNACCEPTED_OUTPUT_MARK_RE.match(stripped)
-            ):
+            if UNVERIFIED_TABLE_MARK_RE.match(stripped) or DISPUTED_TABLE_MARK_RE.match(stripped):
                 continue
             in_leading = False
-        # Also remove inline per-table unverified/disputed callout lines immediately above tables.
         if UNVERIFIED_TABLE_MARK_RE.match(stripped) or DISPUTED_TABLE_MARK_RE.match(stripped):
             continue
         out.append(line)
     return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
+
+
+def _extract_non_table_text(text: str, page_num: int) -> str:
+    """Return prose, headings, footnotes, and equations outside tables, marks, and images."""
+    cleaned = _strip_table_marks_from_existing(text, page_num)
+    cleaned = _HTML_TABLE_RE.sub("", cleaned)
+    cleaned = _IMAGE_REF_RE.sub("", cleaned)
+    cleaned = SOCR_MARKER_RE.sub("", cleaned)
+    kept_lines: list[str] = []
+    for line in cleaned.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if parse_canonical_mark(s, page_num) is not None:
+            continue
+        if s.startswith("|") and s.count("|") >= 2:
+            continue
+        kept_lines.append(s)
+    return "\n".join(kept_lines)
+
+
+def _preserves_non_table_content(old_text: str, new_body: str, page_num: int) -> bool:
+    """True when *new_body* preserves non-table prose, footnote numbers, and math equations
+    present on the existing page (prevents silent wholesale content loss on replacement)."""
+    old_prose = _extract_non_table_text(old_text, page_num)
+    if not old_prose.strip():
+        return True
+
+    # 1. LaTeX math blocks outside tables must survive verbatim (modulo whitespace).
+    new_compact = re.sub(r"\s+", "", new_body)
+    for m in _MATH_BLOCK_RE.finditer(old_prose):
+        if re.sub(r"\s+", "", m.group(0)) not in new_compact:
+            return False
+
+    # 2. Every canonical number in old non-table text must survive with >= multiplicity.
+    old_nums = Counter(row_numbers(old_prose))
+    if old_nums:
+        new_nums = Counter(row_numbers(new_body))
+        for num, cnt in old_nums.items():
+            if new_nums.get(num, 0) < cnt:
+                return False
+
+    # 3. Multiset word coverage for substantive prose/footnotes (4+ letter words).
+    old_words = Counter(w.lower() for w in _WORD_RE.findall(old_prose))
+    total_words = sum(old_words.values())
+    if total_words < _MIN_PROSE_WORDS_FOR_COVERAGE:
+        return True
+    new_words = Counter(w.lower() for w in _WORD_RE.findall(new_body))
+    matched = sum(min(cnt, new_words.get(w, 0)) for w, cnt in old_words.items())
+    return (matched / total_words) >= _MIN_NON_TABLE_WORD_COVERAGE
 
 
 def _preserve_figure_links(
@@ -316,7 +455,6 @@ def _preserve_figure_links(
         if _FAILED_TABLE_IMG_RE.search(target):
             if not keep_failed_table_image:
                 continue
-            # Table is now verified; relabel the kept full-page chart reference cleanly.
             full_md = f"![Page {page_num} image]({target})"
         existing_targets.add(target)
         to_append.append(full_md)
@@ -341,45 +479,31 @@ def _preserve_figure_links(
     return new_body.rstrip() + "\n\n" + "\n\n".join(to_append)
 
 
-def _sidecar_has_chart_or_figure(sidecar: dict) -> bool:
-    if sidecar.get("figure_refs"):
-        return True
-    return any("chart" in str(e.get("kind") or "") for e in (sidecar.get("audit_events") or []))
-
-
 def _load_reader_json(
-    readings_dir: Path, reader_key: str, doc_name: str, page_num: int
+    readings_dir: Path,
+    reader_key: str,
+    doc_name: str,
+    page_num: int,
+    *,
+    rel_doc: str = "",
 ) -> dict | None:
     subdir = readings_dir / READER_SUBDIRS[reader_key]
-    for candidate in (
-        subdir / f"{doc_name}__p{page_num:05d}.json",
-        subdir / doc_name / f"{page_num:05d}.json",
-    ):
+    candidates: list[Path] = []
+    if rel_doc and rel_doc != doc_name:
+        candidates.append(subdir / rel_doc / f"{page_num:05d}.json")
+    candidates.extend(
+        [
+            subdir / f"{doc_name}__p{page_num:05d}.json",
+            subdir / doc_name / f"{page_num:05d}.json",
+        ]
+    )
+    for candidate in candidates:
         if candidate.is_file():
             try:
                 return _read_json(candidate)
             except (OSError, ValueError):
                 return None
     return None
-
-
-def _existing_eligible_with(existing_engine: str, reader_key: str) -> bool:
-    """True only when *existing_engine* is a vision engine independent of *reader_key*.
-
-    Rejects non-vision PDF text-layer engines (``native``) and same-family pairings
-    (e.g. ``qwen`` with ``qwen3vl``, ``gemini`` with ``gemini``).
-    """
-    eng = existing_engine.strip().lower()
-    if not eng or eng in {"native", "pdf", "existing", "unknown"}:
-        return False
-    family_tokens = {
-        "qwen3vl": "qwen",
-        "gemini": "gemini",
-        "ocria": "ocria",
-        "lighton": "lighton",
-    }
-    tok = family_tokens.get(reader_key)
-    return not (tok and tok in eng)
 
 
 def verify_page_from_readings(
@@ -390,197 +514,130 @@ def verify_page_from_readings(
     bucket: str,
     checksum: str,
     readings_dir: Path,
+    min_tables: int = 1,
+    rel_doc: str = "",
 ) -> VerifiedTableMatch | None:
-    """Run live bidirectional verification across available independent readers for one page."""
+    """Run live strict bidirectional verification across independent vision readers.
+
+    Only accepts pairs whose models are verified independent, whose parsed table counts
+    meet *min_tables*, and (for whole-page replacements) whose body preserves existing
+    non-table prose, numbers, and math equations.
+    """
     loaded: dict[str, tuple[str, str, str]] = {}
     for key in ("ocria", "lighton", "qwen3vl", "gemini"):
-        rec = _load_reader_json(readings_dir, key, doc_name, page_num)
+        rec = _load_reader_json(readings_dir, key, doc_name, page_num, rel_doc=rel_doc)
         ok, raw, norm, model = _valid_reading(
             rec,
             expected_checksum=checksum,
             expected_doc=doc_name,
             expected_page=page_num,
+            min_tables=min_tables,
         )
         if ok:
-            loaded[key] = (raw, norm, model or key)
+            loaded[key] = (raw, norm, model)
 
-    has_chart_or_fig = _sidecar_has_chart_or_figure(sidecar)
+    old_text = str((sidecar.get("winning_output") or {}).get("text") or "")
     has_non_resolvable_distrust = any(
         e.get("kind") in NON_RESOLVABLE_DISTRUST_KINDS for e in (sidecar.get("audit_events") or [])
     )
-    old_text = str((sidecar.get("winning_output") or {}).get("text") or "")
-    # Pages carrying row-binding / non-resolvable distrust must be replaced by two
-    # independent external vision readers, never cleared by matching the old text.
-    existing_norm = (
-        normalize_html_table_for_comparison(old_text)
-        if (
-            bucket == "unverified"
-            and not has_non_resolvable_distrust
-            and old_text.strip()
-            and not carries_withheld_marker(old_text)
+    existing_identity = _existing_vision_identity(sidecar)
+    existing_norm = ""
+    if (
+        bucket == "unverified"
+        and existing_identity
+        and not has_non_resolvable_distrust
+        and old_text.strip()
+        and not carries_withheld_marker(old_text)
+    ):
+        cand_norm = normalize_html_table_for_comparison(old_text)
+        if len(extract_markdown_table_blocks(cand_norm)) >= max(1, min_tables):
+            existing_norm = cand_norm
+
+    def _try_pair(
+        tier: str,
+        key_a: str,
+        key_b: str,
+        *,
+        ship_key: str,
+    ) -> VerifiedTableMatch | None:
+        if key_a not in loaded or key_b not in loaded:
+            return None
+        raw_a, na, ma = loaded[key_a]
+        raw_b, nb, mb = loaded[key_b]
+        if not _models_independent(ma, mb):
+            return None
+        if not _bi_agree(na, nb):
+            return None
+        raw_ship = raw_a if ship_key == key_a else raw_b
+        ship_model = ma if ship_key == key_a else mb
+        partner_model = mb if ship_key == key_a else ma
+        body = _clean_reading_for_ship(raw_ship)
+        if not _preserves_non_table_content(old_text, body, page_num):
+            return None
+        return VerifiedTableMatch(
+            tier=tier,
+            winner_source=ship_key,
+            winner_pair=f"{key_a}+{key_b}",
+            reader_a_model=ship_model,
+            reader_b_model=partner_model,
+            body_markdown=body,
         )
-        else ""
-    )
-    existing_model = str((sidecar.get("winning_output") or {}).get("engine") or "existing")
 
-    # 1. Strict OCRia-1 + LightOnOCR-2 ($0)
-    if "ocria" in loaded and "lighton" in loaded:
-        raw_a, na, ma = loaded["ocria"]
-        raw_b, nb, mb = loaded["lighton"]
-        if _bi_agree(na, nb):
-            return VerifiedTableMatch(
-                tier="1_strict_ab",
-                winner_source="ocria",
-                winner_pair="ocria+lighton",
-                reader_a_model=ma,
-                reader_b_model=mb,
-                body_markdown=_clean_reading_for_ship(raw_a),
-            )
-        # 2. OCRia-1 emitted extra synthetic chart tables on a confirmed chart/figure page;
-        #    ship LightOnOCR-2's non-hallucinating reading whose tables match OCRia-1 100%!
-        if has_chart_or_fig and _subset_tables_match(na, nb):
-            return VerifiedTableMatch(
-                tier="2_ocria_extra_chart_stripped",
-                winner_source="lighton",
-                winner_pair="ocria+lighton",
-                reader_a_model=mb,
-                reader_b_model=ma,
-                body_markdown=_clean_reading_for_ship(raw_b),
-            )
+    def _try_existing(tier: str, reader_key: str, winner_pair: str) -> VerifiedTableMatch | None:
+        if not existing_norm or reader_key not in loaded:
+            return None
+        _rk, nk, mk = loaded[reader_key]
+        if not _models_independent(existing_identity, mk):
+            return None
+        if not _bi_agree(nk, existing_norm):
+            return None
+        return VerifiedTableMatch(
+            tier=tier,
+            winner_source="existing",
+            winner_pair=winner_pair,
+            reader_a_model=existing_identity,
+            reader_b_model=mk,
+            body_markdown=_strip_table_marks_from_existing(old_text, page_num),
+            keep_existing_body=True,
+        )
 
-    # 3. Free 3rd reader Qwen3-VL-30B consensus ($0)
-    if "qwen3vl" in loaded:
-        raw_c, nc, mc = loaded["qwen3vl"]
-        if "ocria" in loaded:
-            raw_a, na, ma = loaded["ocria"]
-            if _bi_agree(na, nc):
-                return VerifiedTableMatch(
-                    tier="3a_ocria_qwen3vl_agree",
-                    winner_source="ocria",
-                    winner_pair="ocria+qwen3vl",
-                    reader_a_model=ma,
-                    reader_b_model=mc,
-                    body_markdown=_clean_reading_for_ship(raw_a),
-                )
-            if has_chart_or_fig and _subset_tables_match(na, nc):
-                return VerifiedTableMatch(
-                    tier="3c_ocria_qwen3vl_chart_stripped",
-                    winner_source="qwen3vl",
-                    winner_pair="ocria+qwen3vl",
-                    reader_a_model=mc,
-                    reader_b_model=ma,
-                    body_markdown=_clean_reading_for_ship(raw_c),
-                )
-        if "lighton" in loaded:
-            _raw_b, nb, mb = loaded["lighton"]
-            if _bi_agree(nb, nc):
-                return VerifiedTableMatch(
-                    tier="3b_lighton_qwen3vl_agree",
-                    winner_source="qwen3vl",
-                    winner_pair="lighton+qwen3vl",
-                    reader_a_model=mc,
-                    reader_b_model=mb,
-                    body_markdown=_clean_reading_for_ship(raw_c),
-                )
-        if (
-            existing_norm
-            and _existing_eligible_with(existing_model, "qwen3vl")
-            and _bi_agree(nc, existing_norm)
-        ):
-            return VerifiedTableMatch(
-                tier="3d_existing_qwen3vl_agree",
-                winner_source="existing",
-                winner_pair="existing+qwen3vl",
-                reader_a_model=existing_model,
-                reader_b_model=mc,
-                body_markdown=_strip_table_marks_from_existing(old_text, page_num),
-                keep_existing_body=True,
-            )
+    # 1. Free OCRia-1 + LightOnOCR-2 strict bidirectional agreement ($0)
+    match = _try_pair("1_strict_ab", "ocria", "lighton", ship_key="ocria")
+    if match is not None:
+        return match
 
-    # 4. Existing unverified page agrees with OCRia-1 or LightOnOCR-2 ($0)
-    if existing_norm:
-        for key in ("ocria", "lighton"):
-            if key in loaded and _existing_eligible_with(existing_model, key):
-                _rk, nk, mk = loaded[key]
-                if _bi_agree(nk, existing_norm):
-                    return VerifiedTableMatch(
-                        tier="4_existing_agrees",
-                        winner_source="existing",
-                        winner_pair=f"existing+{key}",
-                        reader_a_model=existing_model,
-                        reader_b_model=mk,
-                        body_markdown=_strip_table_marks_from_existing(old_text, page_num),
-                        keep_existing_body=True,
-                    )
+    # 2. Free 3rd reader Qwen3-VL-30B strict consensus ($0)
+    for cand in (
+        _try_pair("3a_ocria_qwen3vl_agree", "ocria", "qwen3vl", ship_key="ocria"),
+        _try_pair("3b_lighton_qwen3vl_agree", "lighton", "qwen3vl", ship_key="qwen3vl"),
+        _try_existing("3d_existing_qwen3vl_agree", "qwen3vl", "existing+qwen3vl"),
+    ):
+        if cand is not None:
+            return cand
 
-    # 5. Gemini 4 Hydrogen LOW paired with an independent reader (2-of-4 consensus)
-    if "gemini" in loaded:
-        raw_g, ng, mg = loaded["gemini"]
-        if "ocria" in loaded:
-            raw_a, na, ma = loaded["ocria"]
-            if _bi_agree(ng, na):
-                return VerifiedTableMatch(
-                    tier="5a_gemini_ocria_agree",
-                    winner_source="gemini",
-                    winner_pair="gemini+ocria",
-                    reader_a_model=mg,
-                    reader_b_model=ma,
-                    body_markdown=_clean_reading_for_ship(raw_g),
-                )
-        if "lighton" in loaded:
-            _raw_b, nb, mb = loaded["lighton"]
-            if _bi_agree(ng, nb):
-                return VerifiedTableMatch(
-                    tier="5b_gemini_lighton_agree",
-                    winner_source="gemini",
-                    winner_pair="gemini+lighton",
-                    reader_a_model=mg,
-                    reader_b_model=mb,
-                    body_markdown=_clean_reading_for_ship(raw_g),
-                )
-        if "qwen3vl" in loaded:
-            _raw_c, nc, mc = loaded["qwen3vl"]
-            if _bi_agree(ng, nc):
-                return VerifiedTableMatch(
-                    tier="5c_gemini_qwen3vl_agree",
-                    winner_source="gemini",
-                    winner_pair="gemini+qwen3vl",
-                    reader_a_model=mg,
-                    reader_b_model=mc,
-                    body_markdown=_clean_reading_for_ship(raw_g),
-                )
-        if "ocria" in loaded:
-            _raw_a, na, ma = loaded["ocria"]
-            if has_chart_or_fig and _subset_tables_match(na, ng):
-                return VerifiedTableMatch(
-                    tier="5d_gemini_matches_ocria_real_tables",
-                    winner_source="gemini",
-                    winner_pair="gemini+ocria",
-                    reader_a_model=mg,
-                    reader_b_model=ma,
-                    body_markdown=_clean_reading_for_ship(raw_g),
-                )
-        if (
-            existing_norm
-            and _existing_eligible_with(existing_model, "gemini")
-            and _bi_agree(ng, existing_norm)
-        ):
-            return VerifiedTableMatch(
-                tier="5e_gemini_existing_agree",
-                winner_source="existing",
-                winner_pair="gemini+existing",
-                reader_a_model=existing_model,
-                reader_b_model=mg,
-                body_markdown=_strip_table_marks_from_existing(old_text, page_num),
-                keep_existing_body=True,
-            )
+    # 3. Existing unverified vision page agrees with OCRia-1 or LightOnOCR-2 ($0)
+    for key in ("ocria", "lighton"):
+        cand = _try_existing("4_existing_agrees", key, f"existing+{key}")
+        if cand is not None:
+            return cand
+
+    # 4. Paid tail reader Gemini paired strictly with an independent vision reader
+    for cand in (
+        _try_pair("5a_gemini_ocria_agree", "gemini", "ocria", ship_key="gemini"),
+        _try_pair("5b_gemini_lighton_agree", "gemini", "lighton", ship_key="gemini"),
+        _try_pair("5c_gemini_qwen3vl_agree", "gemini", "qwen3vl", ship_key="gemini"),
+        _try_existing("5e_gemini_existing_agree", "gemini", "gemini+existing"),
+    ):
+        if cand is not None:
+            return cand
 
     return None
 
 
-def selects(sidecar: dict, trust_reasons: list[str]) -> str | None:
-    """Return ``"withheld"`` or ``"unverified"`` when *sidecar* is eligible for two-reader
-    table recovery, or ``None`` when already clean or already refinalized."""
+def selects(sidecar: dict, trust_reasons: list[str]) -> tuple[str, int] | None:
+    """Return ``(bucket, min_tables)`` (``bucket`` is ``"withheld"`` or ``"unverified"``)
+    when *sidecar* is eligible for two-reader table recovery, or ``None`` when clean,
+    already refinalized, or carrying only non-resolvable binding distrust on an unverified page."""
     if sidecar.get("terminal") is not True:
         return None
     raw_events = sidecar.get("audit_events") or []
@@ -596,11 +653,41 @@ def selects(sidecar: dict, trust_reasons: list[str]) -> str | None:
         trust_reasons=trust_reasons,
         withheld_events=wh_ev,
     )
+    expected_tables = max(1, (tc.withheld or 0) + (tc.shipped_text or 0))
     if (tc.withheld or 0) > 0:
-        return "withheld"
+        return "withheld", expected_tables
     if (tc.unverified_text or 0) > 0:
-        return "unverified"
+        # If every trust reason on an unverified page is non-resolvable, value-only
+        # verification cannot clear it; skip rather than emitting a no-op verify event.
+        if trust_reasons and all(r in NON_RESOLVABLE_DISTRUST_KINDS for r in trust_reasons):
+            return None
+        return "unverified", expected_tables
     return None
+
+
+def _is_native_only_document(
+    meta: dict, audit_events_doc: list[dict], sidecars: list[dict]
+) -> bool:
+    """True when the finished run was explicitly configured with ``--native-only``."""
+    if meta.get("native_only") is True:
+        return True
+    cfg = meta.get("config")
+    if isinstance(cfg, dict) and cfg.get("native_only") is True:
+        return True
+    if "--native-only" in str(meta.get("error") or ""):
+        return True
+    for ev in audit_events_doc:
+        if ev.get("kind") == "native_only_table_distrusted":
+            return True
+        if isinstance(ev.get("data"), dict) and ev["data"].get("native_only") is True:
+            return True
+    for sc in sidecars:
+        for ev in sc.get("audit_events") or []:
+            if ev.get("kind") == "native_only_table_distrusted":
+                return True
+            if isinstance(ev.get("data"), dict) and ev["data"].get("native_only") is True:
+                return True
+    return False
 
 
 def _surviving_non_table_clauses(sidecar: dict) -> tuple:
@@ -618,6 +705,29 @@ def _surviving_non_table_clauses(sidecar: dict) -> tuple:
     return tuple(kept)
 
 
+def _parse_failure_mode(raw: object) -> FailureMode:
+    try:
+        return FailureMode(str(raw or "none"))
+    except ValueError:
+        return FailureMode.NONE
+
+
+def _parse_page_status(raw: object) -> PageStatus:
+    try:
+        return PageStatus(str(raw or "warning"))
+    except ValueError:
+        return PageStatus.WARNING
+
+
+def _shipped_engine_name(match: VerifiedTableMatch, base_output: PageOutput) -> tuple[str, str]:
+    """Return ``(engine_name, provider_model)`` using valid ``EngineType`` strings."""
+    if match.keep_existing_body:
+        return base_output.engine, base_output.provider_model
+    if match.winner_source == "gemini":
+        return "gemini", match.reader_a_model
+    return "vllm", match.reader_a_model
+
+
 def _rebuild_page(
     sidecar: dict,
     match: VerifiedTableMatch,
@@ -626,15 +736,31 @@ def _rebuild_page(
 ) -> tuple[dict, str, dict]:
     """Produce ``(new_sidecar, new_text, audit_event_dict)`` through ``apply_verdict_marks``."""
     from socr.core.manifest import apply_verdict_marks
-    from socr.core.result import FailureMode, PageOutput, PageStatus
     from socr.core.state import PageState
-    from socr.core.verdict import PageVerdict, published_audit_passed
+    from socr.core.verdict import PageVerdict, VerdictClause, published_audit_passed
 
     page_num = int(sidecar["page_num"])
     old_win = sidecar.get("winning_output") or {}
     old_text = str(old_win.get("text") or "")
 
-    surviving = _surviving_non_table_clauses(sidecar)
+    surviving = list(_surviving_non_table_clauses(sidecar))
+    has_non_resolvable_distrust = any(
+        e.get("kind") in NON_RESOLVABLE_DISTRUST_KINDS for e in (sidecar.get("audit_events") or [])
+    )
+    if has_non_resolvable_distrust and not any(
+        c.check == Check.NATIVE_TABLE_VERIFIER for c in surviving
+    ):
+        surviving.append(
+            VerdictClause(
+                check=Check.NATIVE_TABLE_VERIFIER,
+                result=CheckResult.UNKNOWN,
+                scope="table",
+                reason=(
+                    "row-binding or cell-binding distrust not cleared by "
+                    "value-only two-reader check"
+                ),
+            )
+        )
     keep_failed_img = any(c.check in (Check.FIGURE_TEXT, Check.CHART_REGION) for c in surviving)
     body = match.body_markdown
     if not match.keep_existing_body:
@@ -642,32 +768,49 @@ def _rebuild_page(
             body, old_text, sidecar, keep_failed_table_image=keep_failed_img
         )
 
-    engine_name = (
-        str(old_win.get("engine") or "ocria") if match.keep_existing_body else match.winner_source
-    )
     base_output = (
         PageOutput.from_dict(old_win)
         if isinstance(old_win, dict) and old_win
         else PageOutput(page_num=page_num, text=body)
     )
+    engine_name, provider_model = _shipped_engine_name(match, base_output)
+
+    # Carry non-table failure modes / statuses untouched so table verification never
+    # restamps SUCCESS over a non-table failure.
+    old_fm = _parse_failure_mode(sidecar.get("failure_mode") or old_win.get("failure_mode"))
+    old_status = _parse_page_status(sidecar.get("status") or old_win.get("status"))
+    has_non_table_fm = old_fm not in _TABLE_FAILURE_MODES
+    cand_status: PageStatus
+    if has_non_table_fm:
+        cand_status = old_status if old_status is not PageStatus.SUCCESS else PageStatus.WARNING
+        cand_fm = old_fm
+        cand_passed = False
+    else:
+        cand_status = PageStatus.SUCCESS
+        cand_fm = FailureMode.NONE
+        cand_passed = True
+
     candidate = replace(
         base_output,
         page_num=page_num,
         text=body,
-        status=PageStatus.SUCCESS,
+        status=cand_status,
         engine=engine_name,
-        failure_mode=FailureMode.NONE,
-        audit_passed=True,
+        provider_model=provider_model,
+        failure_mode=cand_fm,
+        audit_passed=cand_passed,
         table_disputed="",
         table_unverifiable="",
         table_disputed_values=(),
-        table_label_unverified="",
+        table_label_unverified=(
+            base_output.table_label_unverified if match.keep_existing_body else ""
+        ),
     )
     dummy_state = PageState(page_num=page_num)
     if sidecar.get("unshipped_figure_kind"):
         dummy_state.unshipped_figure_kind = str(sidecar["unshipped_figure_kind"])
 
-    published_verdict = PageVerdict(page_num=page_num, clauses=surviving)
+    published_verdict = PageVerdict(page_num=page_num, clauses=tuple(surviving))
     final_output, final_verdict = apply_verdict_marks(
         candidate,
         dummy_state,
@@ -675,10 +818,14 @@ def _rebuild_page(
         published=published_verdict,
     )
     verdict_dict = final_verdict.to_dict()
-    pub_passed = published_audit_passed(
-        final_output.status.value,
-        final_output.audit_passed,
-        verdict_dict,
+    pub_passed = (
+        False
+        if has_non_table_fm
+        else published_audit_passed(
+            final_output.status.value,
+            final_output.audit_passed,
+            verdict_dict,
+        )
     )
     final_output.audit_passed = pub_passed
 
@@ -695,7 +842,6 @@ def _rebuild_page(
             "tier": match.tier,
             "winner_pair": match.winner_pair,
             "winner_source": match.winner_source,
-            "two_vision_readers": not match.keep_existing_body,
             "reader_a_model": match.reader_a_model,
             "reader_b_model": match.reader_b_model,
             "prior_bucket": bucket,
@@ -747,12 +893,36 @@ def _swap_page_in_doc_md(
     raise RuntimeError(f"{md_path}: expected 1 occurrence of page {page_num} text, found {count}")
 
 
+def _live_sidecar_sets(
+    sidecar_paths: list[Path],
+    planned_overrides: dict[int, dict] | None = None,
+) -> tuple[frozenset[int], frozenset[int]]:
+    """Derive current ``(label_unverified_pages, ditto_unresolved_pages)`` from final sidecars."""
+    overrides = planned_overrides or {}
+    label_pages: set[int] = set()
+    ditto_pages: set[int] = set()
+    for p in sidecar_paths:
+        raw_sc = _read_json(p)
+        pn = int(raw_sc.get("page_num") or int(p.stem))
+        sc = overrides.get(pn, raw_sc)
+        win = sc.get("winning_output") or {}
+        if win.get("table_label_unverified"):
+            label_pages.add(pn)
+        if win.get("table_ditto_columns"):
+            ditto_pages.add(pn)
+    return frozenset(label_pages), frozenset(ditto_pages)
+
+
 def _write_audit_and_trust(
     doc_dir: Path,
     meta: dict,
     verified_events: list[dict],
+    *,
+    label_unverified_pages: frozenset[int],
+    ditto_unresolved_pages: frozenset[int],
 ):
-    """Update ``audit_log.json`` and ``tables_trust.json`` idempotently (writes only on change)."""
+    """Update ``audit_log.json`` and ``tables_trust.json`` idempotently without reordering
+    existing events (so distrust events logged after an earlier apply stay after it)."""
     audit_path = doc_dir / "audit_log.json"
     pdf_filename = Path(str(meta.get("key") or doc_dir.name)).name
     had_audit = audit_path.is_file()
@@ -762,16 +932,14 @@ def _write_audit_and_trust(
         else {"pdf_filename": pdf_filename, "event_count": 0, "counts": {}, "events": []}
     )
     events: list[dict[str, Any]] = list(old_audit.get("events") or [])
-    verified_pages = {int(e["page_num"]) for e in verified_events}
-    events = [
-        e
+    already_present_pages = {
+        int(e.get("page_num") or 0)
         for e in events
-        if not (
-            e.get("kind") == TABLE_TWO_READER_VERIFIED_KIND
-            and int(e.get("page_num") or 0) in verified_pages
-        )
-    ]
-    events.extend(verified_events)
+        if e.get("kind") == TABLE_TWO_READER_VERIFIED_KIND
+    }
+    to_append = [e for e in verified_events if int(e["page_num"]) not in already_present_pages]
+    if to_append:
+        events.extend(to_append)
     counts: dict[str, int] = {}
     for e in events:
         k = str(e.get("kind") or "")
@@ -789,7 +957,12 @@ def _write_audit_and_trust(
         )
         for e in events
     ]
-    trust = build_tables_trust(pdf_filename, event_objs)
+    trust = build_tables_trust(
+        pdf_filename,
+        event_objs,
+        label_unverified_pages=label_unverified_pages,
+        ditto_unresolved_pages=ditto_unresolved_pages,
+    )
     trust_dict = trust.to_dict()
     trust_path = doc_dir / "tables_trust.json"
     if trust_path.is_file():
@@ -814,24 +987,31 @@ def _sync_document_metadata(
     _recount_tables(doc_dir, meta_path, meta)
 
     all_sidecars = [_read_json(p) for p in sidecar_paths]
-    all_clean = bool(all_sidecars) and all(
-        sc.get("terminal") is True
-        and sc.get("status") == "success"
-        and sc.get("audit_passed") is True
-        for sc in all_sidecars
+    expected_pages = int(meta.get("pages") or 0)
+    all_pages_present = expected_pages > 0 and len(all_sidecars) == expected_pages
+    all_clean = (
+        all_pages_present
+        and bool(all_sidecars)
+        and all(
+            sc.get("terminal") is True
+            and sc.get("status") == "success"
+            and sc.get("audit_passed") is True
+            for sc in all_sidecars
+        )
     )
     new_trust_note = trust_note(trust)
 
     def _update_meta_record(record: dict) -> bool:
         changed = False
-        err_parts = [
+        non_trust_parts = [
             part.strip()
             for part in str(record.get("error") or "").split("; ")
             if part.strip() and not part.strip().startswith(TRUST_NOTE_PREFIX)
         ]
+        err_parts = list(non_trust_parts)
         if new_trust_note:
             err_parts.append(new_trust_note)
-        if all_clean and not trust.untrusted_pages:
+        if all_clean and not trust.untrusted_pages and not non_trust_parts:
             if record.get("status") != Status.COMPLETED.value:
                 record["status"] = Status.COMPLETED.value
                 changed = True
@@ -872,6 +1052,7 @@ def refinalize_document(
     *,
     apply: bool = False,
     skipped: Counter | None = None,
+    rel_doc: str = "",
 ) -> list[PageRecoveryResult]:
     """Verify and (with ``apply=True``) write recovered tables for one finished document."""
     skipped = Counter() if skipped is None else skipped
@@ -895,6 +1076,17 @@ def refinalize_document(
         and tables_meta.get("withheld") == 0
     ):
         return []
+
+    sidecar_paths = page_sidecar_paths(pages_dir, "[0-9]*.json")
+    audit_path = doc_dir / "audit_log.json"
+    audit_events_doc = (
+        list((_read_json(audit_path) or {}).get("events") or []) if audit_path.is_file() else []
+    )
+    loaded_sidecars = [(p, _read_json(p)) for p in sidecar_paths]
+    if _is_native_only_document(meta, audit_events_doc, [sc for _p, sc in loaded_sidecars]):
+        skipped["document was run with --native-only"] += 1
+        return []
+
     checksum = str(meta.get("checksum") or "")
     trust_path = doc_dir / "tables_trust.json"
     trust_pages: dict[int, list[str]] = {}
@@ -902,19 +1094,18 @@ def refinalize_document(
         for k, v in (_read_json(trust_path).get("pages") or {}).items():
             trust_pages[int(k)] = list((v or {}).get("reasons") or [])
 
-    sidecar_paths = page_sidecar_paths(pages_dir, "[0-9]*.json")
     doc_md = md_paths[0].read_text(encoding="utf-8")
     results: list[PageRecoveryResult] = []
     planned: list[
         tuple[Path, str, dict, dict, dict]
     ] = []  # (sc_path, new_text, new_sc, ev, log_rec)
 
-    for sc_path in sidecar_paths:
-        sidecar = _read_json(sc_path)
+    for sc_path, sidecar in loaded_sidecars:
         page_num = int(sidecar.get("page_num") or int(sc_path.stem))
-        bucket = selects(sidecar, trust_pages.get(page_num, []))
-        if bucket is None:
+        sel = selects(sidecar, trust_pages.get(page_num, []))
+        if sel is None:
             continue
+        bucket, min_tables = sel
 
         page_checksum = str(sidecar.get("input_checksum") or checksum)
         match = verify_page_from_readings(
@@ -924,6 +1115,8 @@ def refinalize_document(
             bucket=bucket,
             checksum=page_checksum,
             readings_dir=readings_dir,
+            min_tables=min_tables,
+            rel_doc=rel_doc,
         )
         before_status = str(sidecar.get("status") or "")
         if match is None:
@@ -984,10 +1177,18 @@ def refinalize_document(
 
     if not planned:
         # Crash recovery: if a prior run committed sidecars and crashed before updating
-        # audit_log / tables_trust / metadata, reconcile them idempotently here.
+        # audit_log / tables_trust / metadata, reconcile them idempotently without
+        # reordering existing events.
         committed_events = _sidecar_verified_events(sidecar_paths)
         if committed_events:
-            trust = _write_audit_and_trust(doc_dir, meta, committed_events)
+            lbl_pages, ditto_pages = _live_sidecar_sets(sidecar_paths)
+            trust = _write_audit_and_trust(
+                doc_dir,
+                meta,
+                committed_events,
+                label_unverified_pages=lbl_pages,
+                ditto_unresolved_pages=ditto_pages,
+            )
             _sync_document_metadata(doc_dir, meta_path, meta, sidecar_paths, trust)
         return results
 
@@ -1009,7 +1210,6 @@ def refinalize_document(
     _write_text(md_paths[0], doc_md)
     if manifest is not None:
         from socr.core.cache import BlobStore
-        from socr.core.result import PageOutput
 
         store = BlobStore(doc_dir / "cache")
         for _sc_path, _new_text, new_sc, _ev, _lr in planned:
@@ -1017,7 +1217,15 @@ def refinalize_document(
             entry["blob_ref"] = store.put_page(PageOutput.from_dict(new_sc["winning_output"]))
         _write_json(manifest_path, manifest)
 
-    trust = _write_audit_and_trust(doc_dir, meta, [ev for _p, _t, _sc, ev, _lr in planned])
+    planned_overrides = {int(new_sc["page_num"]): new_sc for _p, _t, new_sc, _ev, _lr in planned}
+    lbl_pages, ditto_pages = _live_sidecar_sets(sidecar_paths, planned_overrides)
+    trust = _write_audit_and_trust(
+        doc_dir,
+        meta,
+        [ev for _p, _t, _sc, ev, _lr in planned],
+        label_unverified_pages=lbl_pages,
+        ditto_unresolved_pages=ditto_pages,
+    )
 
     log_path = doc_dir / LOG_NAME
     log: dict[str, Any] = _read_json(log_path) if log_path.is_file() else {"tool": TOOL}
@@ -1082,7 +1290,13 @@ def main(argv: list[str] | None = None) -> int:
 
     for doc_dir in _iter_doc_dirs(args.out_dir):
         try:
-            res = refinalize_document(doc_dir, args.readings_dir, apply=args.apply, skipped=skipped)
+            rel_doc = str(doc_dir.relative_to(args.out_dir))
+        except ValueError:
+            rel_doc = doc_dir.name
+        try:
+            res = refinalize_document(
+                doc_dir, args.readings_dir, apply=args.apply, skipped=skipped, rel_doc=rel_doc
+            )
         except Exception as exc:  # noqa: BLE001
             failed.append((doc_dir, f"{type(exc).__name__}: {exc}"))
             continue

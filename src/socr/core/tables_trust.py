@@ -56,11 +56,10 @@ from socr.tables.source_evidence import LABEL_UNVERIFIED_KIND
 # Same rule as excluding ``dualpass_patched``: a resolved disagreement is not
 # distrust. It only arrives later in the pipeline.
 #: Audit event emitted when two independent vision readers agree bidirectionally
-#: on a page's tables (e.g. via ``socr-refinalize-tables``). Because both readers
-#: read the page pixels directly and agree on every row's values and structure,
-#: a chronologically later ``table_two_reader_verified`` event resolves prior
-#: table-distrust events on that page, including prior single-reader/PDF-layer
-#: binding distrust.
+#: on a page's tables (e.g. via ``socr-refinalize-tables``). Resolves prior
+#: value/structure table-distrust events chronologically; NEVER clears
+#: ``NON_RESOLVABLE_DISTRUST_KINDS`` (such as row-label binding doubts, which
+#: value-only agreement cannot verify).
 TABLE_TWO_READER_VERIFIED_KIND: str = "table_two_reader_verified"
 
 RESOLVING_KINDS: frozenset[str] = frozenset(
@@ -616,16 +615,12 @@ def build_tables_trust(
     # same table or page.
     resolved_page_last_idx: dict[int, int] = {}
     resolved_table_last_idx: dict[tuple[int, str], int] = {}
-    two_reader_verified_last_idx: dict[int, int] = {}
     for idx, event in enumerate(events):
         kind = getattr(event, "kind", "")
         if kind not in RESOLVING_KINDS:
             continue
         page_num = getattr(event, "page_num", 0)
-        event_data = getattr(event, "data", None) or {}
-        table_id = event_data.get("table_id")
-        if kind == TABLE_TWO_READER_VERIFIED_KIND and event_data.get("two_vision_readers") is True:
-            two_reader_verified_last_idx[page_num] = idx
+        table_id = (getattr(event, "data", None) or {}).get("table_id")
         if table_id is not None:
             resolved_table_last_idx[(page_num, str(table_id))] = idx
         elif kind in WHOLE_PAGE_RESOLVING_KINDS:
@@ -648,15 +643,11 @@ def build_tables_trust(
         table_id = data.get("table_id")
 
         if non_resolvable:
-            if idx < two_reader_verified_last_idx.get(page_num, -1):
-                continue
             if table_id is not None and (kind, page_num, str(table_id)) in boundary_resolved:
                 continue
-            # A non-resolvable kind is NEVER cleared by generic resolved_pages/
-            # resolved_tables (a single-reader ACCEPTED proves nothing about a
-            # SPECIFIC excluded word or row-label binding) -- only by the
-            # word-keyed check or an explicit chronologically later
-            # ``table_two_reader_verified`` event from two independent vision readers.
+            # A non-resolvable kind is NEVER cleared by resolved_pages/
+            # resolved_tables (a generic ACCEPTED proves nothing about a
+            # SPECIFIC excluded word) -- only by the word-keyed check above.
         elif kind == LABEL_UNVERIFIED_KIND and label_unverified_pages is not None:
             # #659 round 4 (Astra P1): when the caller supplies the current
             # final set, LABEL_UNVERIFIED_KIND's resolution is decided

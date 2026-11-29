@@ -489,6 +489,12 @@ def normalize_html_table_for_comparison(html_or_md: str) -> str:
     return cleaned.strip()
 
 
+# Public helpers shared across packages (e.g. ``socr.refinalize.tables``).
+extract_markdown_table_blocks = _extract_markdown_table_blocks
+has_unclosed_markup = _has_unclosed_markup
+unfenced_if_closed = _unfenced_if_closed
+
+
 # ---------------------------------------------------------------------------
 # 3. Two-reader table crop verification
 # ---------------------------------------------------------------------------

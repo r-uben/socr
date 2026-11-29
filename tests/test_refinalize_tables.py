@@ -1,34 +1,10 @@
 """Hermetic unit and end-to-end tests for ``socr-refinalize-tables`` and
-``table_two_reader_verified`` resolution in ``tables_trust.py``.
-
-Covers:
-  1. Withheld table page (``[page 1 failed: unverifiable table — see image]`` +
-     ``table_ladder_withheld`` + non-resolvable ``table_row_binding_unverifiable``)
-     recovered cleanly when two independent vision readers agree bidirectionally:
-     promotes to ``SUCCESS``/``audit_passed=True``, updates ``pages/00001.md``,
-     ``<doc>.md``, ``cache/`` + ``manifest.json``, ``audit_log.json``,
-     ``tables_trust.json``, and ``metadata.json`` (``withheld: 1 -> 0``,
-     ``verified_text: 0 -> 1``, ``status: partial -> completed``).
-  2. P0 silent-data-loss guard: an unverified table page carrying a non-table
-     ``figure_text=UNKNOWN`` clause recovers its table and clears ``tables_trust``,
-     while PRESERVING the ``figure_text=UNKNOWN`` mark, figure image link,
-     ``WARNING`` status, ``audit_passed=False``, and ``partial`` document status.
-  3. Chart+table page where OCRia-1 hallucinates an extra chart ``<table>`` while
-     LightOnOCR-2 emits only the real table: ships LightOnOCR-2's real table only
-     (ZERO hallucinated chart numbers in output).
-  4. Fail-closed guards: disagreement, truncation (``finish_reason="length"``),
-     unclosed markup, and mismatched ``input_checksum`` leave the page untouched.
-  5. Dry-run by default (no bytes changed without ``--apply``) and idempotence
-     (second ``--apply`` changes 0 pages).
-  6. Chronological ``tables_trust.py`` resolution: ``table_two_reader_verified``
-     clears earlier ``table_row_binding_unverifiable`` without clearing a later
-     distrust event, while ``table_escalation_accepted`` still never clears
-     ``NON_RESOLVABLE_DISTRUST_KINDS``.
-"""
+``table_two_reader_verified`` resolution in ``tables_trust.py``."""
 
 from __future__ import annotations
 
 import json
+from collections import Counter
 from pathlib import Path
 
 from socr.core.audit_log import AuditEvent
@@ -39,6 +15,7 @@ from socr.core.tables_trust import (
     build_tables_trust,
 )
 from socr.refinalize.tables import LOG_NAME, main, refinalize_document
+from socr.tables.ditto import DITTO_UNRESOLVED_KIND
 
 _HTML_REAL_TABLE = """\
 ```markdown
@@ -54,8 +31,6 @@ _HTML_REAL_TABLE = """\
 ```"""
 
 _HTML_REAL_TABLE_EXPANDED = """\
--5-
-
 # Inflation Summary
 <table>
   <tr><th>Series</th><th>2000</th><th>2000</th></tr>
@@ -64,12 +39,21 @@ _HTML_REAL_TABLE_EXPANDED = """\
   <tr><td>Core PCE</td><td>1.2</td><td>-0.3</td></tr>
 </table>"""
 
-_HTML_CHART_HALLUCINATION = """\
+_HTML_SECOND_TABLE = """\
 <table>
-  <tr><th>Year</th><th>Chart Series</th></tr>
+  <tr><th>Year</th><th>Second Series</th></tr>
   <tr><td>1976</td><td>99.9</td></tr>
   <tr><td>1977</td><td>88.8</td></tr>
 </table>"""
+
+_EXISTING_UNVERIFIED_MD = (
+    "> [page 1 unchecked: source_evidence=UNKNOWN; scope=table:1; reason=unverified]\n\n"
+    "| Series | 2000 |  |\n"
+    "|---|---|---|\n"
+    "|  | Q1 | Q2 |\n"
+    "| PCE inflation | 1.6 | -0.1 |\n"
+    "| Core PCE | 1.2 | -0.3 |"
+)
 
 
 def _snapshot_tree(root: Path) -> dict[str, bytes]:
@@ -90,9 +74,14 @@ def _write_reading(
     checksum: str | None = "sha256:abc123",
     record_doc: str | None = None,
     record_page: int | None = None,
+    nested_rel: str | None = None,
 ) -> None:
     d = readings_dir / subdir
-    d.mkdir(parents=True, exist_ok=True)
+    if nested_rel:
+        target = d / nested_rel / f"{page_num:05d}.json"
+    else:
+        target = d / f"{doc_name}__p{page_num:05d}.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
     rec: dict[str, object] = {
         "png": f"{doc_name}__p{page_num:05d}.png",
         "doc": doc_name if record_doc is None else record_doc,
@@ -103,7 +92,7 @@ def _write_reading(
     }
     if checksum is not None:
         rec["input_checksum"] = checksum
-    (d / f"{doc_name}__p{page_num:05d}.json").write_text(json.dumps(rec), encoding="utf-8")
+    target.write_text(json.dumps(rec), encoding="utf-8")
 
 
 def _make_finished_doc(
@@ -119,6 +108,13 @@ def _make_finished_doc(
     figure_refs: list[dict] | None = None,
     checksum: str = "sha256:abc123",
     tables_meta: dict | None = None,
+    engine: str = "qwen",
+    provider_model: str = "",
+    provider_id: str = "",
+    meta_pages: int = 1,
+    meta_error: str | None = "untrusted tables on 1 page(s), 1 flag(s) (see tables_trust.json)",
+    extra_meta: dict | None = None,
+    extra_win: dict | None = None,
 ) -> Path:
     doc_dir = root / doc_name
     pages_dir = doc_dir / "pages"
@@ -128,24 +124,32 @@ def _make_finished_doc(
     (pages_dir / "00001.md").write_text(page_text, encoding="utf-8")
     (doc_dir / f"{doc_name}.md").write_text(f"## Page 1\n\n{page_text}\n", encoding="utf-8")
 
+    win: dict[str, object] = {
+        "page_num": 1,
+        "text": page_text,
+        "status": status,
+        "engine": engine,
+        "failure_mode": failure_mode,
+        "audit_passed": False,
+    }
+    if provider_model:
+        win["provider_model"] = provider_model
+    if provider_id:
+        win["provider_id"] = provider_id
+    if extra_win:
+        win.update(extra_win)
+
     sidecar = {
         "page_num": 1,
         "terminal": True,
         "status": status,
         "failure_mode": failure_mode,
         "audit_passed": False,
-        "engine": "qwen",
+        "engine": engine,
         "input_checksum": checksum,
         "figure_refs": figure_refs or [],
         "verdict": {"page_num": 1, "clauses": clauses},
-        "winning_output": {
-            "page_num": 1,
-            "text": page_text,
-            "status": status,
-            "engine": "qwen",
-            "failure_mode": failure_mode,
-            "audit_passed": False,
-        },
+        "winning_output": win,
         "audit_events": audit_events,
     }
     (pages_dir / "00001.json").write_text(json.dumps(sidecar, indent=2), encoding="utf-8")
@@ -191,16 +195,18 @@ def _make_finished_doc(
         ),
         encoding="utf-8",
     )
-    meta = {
+    meta: dict[str, object] = {
         "version": "1",
         "key": f"{doc_name}.pdf",
         "status": "partial",
         "checksum": checksum,
-        "pages": 1,
-        "error": "untrusted tables on 1 page(s), 1 flag(s) (see tables_trust.json)",
+        "pages": meta_pages,
+        "error": meta_error,
         "tables": tables_meta
         or {"shipped_text": 0, "verified_text": 0, "unverified_text": 0, "withheld": 1},
     }
+    if extra_meta:
+        meta.update(extra_meta)
     (doc_dir / "metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     return doc_dir
 
@@ -213,10 +219,7 @@ def test_withheld_table_recovered_promotes_page_and_doc_with_dry_run_and_idempot
         "[page 1 failed: unverifiable table — see image]\n\n"
         "![Failed table page 1](figures/failed_table_p1.png)"
     )
-    events = [
-        {"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}},
-        {"page_num": 1, "kind": "table_row_binding_unverifiable", "data": {"table_id": "t0"}},
-    ]
+    events = [{"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}}]
     doc_dir = _make_finished_doc(
         tmp_path / "out",
         doc_name,
@@ -224,16 +227,22 @@ def test_withheld_table_recovered_promotes_page_and_doc_with_dry_run_and_idempot
         status="error",
         failure_mode="table_withheld",
         clauses=[
-            {"check": "table_structure", "result": "FAIL", "scope": "page", "reason": "withheld"},
-            {"check": "prior_ocr_layer", "result": "UNKNOWN", "scope": "page", "reason": "1 read"},
+            {"check": "table_structure", "result": "FAIL", "scope": "table", "reason": "withheld"}
         ],
         audit_events=events,
-        trust_reasons=["table_ladder_withheld", "table_row_binding_unverifiable"],
+        trust_reasons=["table_ladder_withheld"],
     )
     readings = tmp_path / "readings"
-    _write_reading(readings, "out_ocria", doc_name, 1, text=_HTML_REAL_TABLE, model="ocria-1")
     _write_reading(
-        readings, "out_lighton", doc_name, 1, text=_HTML_REAL_TABLE_EXPANDED, model="lighton-2"
+        readings, "out_ocria", doc_name, 1, text=_HTML_REAL_TABLE, model="llamaindex/OCRia-1"
+    )
+    _write_reading(
+        readings,
+        "out_lighton",
+        doc_name,
+        1,
+        text=_HTML_REAL_TABLE_EXPANDED,
+        model="lightonai/LightOnOCR-2-1B",
     )
 
     # 1. Dry-run (default) verifies without mutating a single byte anywhere under doc_dir.
@@ -251,7 +260,9 @@ def test_withheld_table_recovered_promotes_page_and_doc_with_dry_run_and_idempot
     new_md = (doc_dir / "pages" / "00001.md").read_text()
     assert "| PCE inflation | 1.6 | -0.1 |" in new_md
     assert "| Core PCE | 1.2 | -0.3 |" in new_md
+    # Furniture tags AND their inner running-head text are dropped.
     assert "<page_header>" not in new_md
+    assert "-5-" not in new_md
     assert "[page 1 failed:" not in new_md
     assert "failed_table_p1.png" not in new_md
     assert "| PCE inflation | 1.6 | -0.1 |" in (doc_dir / f"{doc_name}.md").read_text()
@@ -260,6 +271,8 @@ def test_withheld_table_recovered_promotes_page_and_doc_with_dry_run_and_idempot
     assert sc["status"] == "success"
     assert sc["failure_mode"] == "none"
     assert sc["audit_passed"] is True
+    assert sc["engine"] == "vllm"
+    assert sc["winning_output"]["provider_model"] == "llamaindex/OCRia-1"
     assert any(e["kind"] == TABLE_TWO_READER_VERIFIED_KIND for e in sc["audit_events"])
 
     trust = json.loads((doc_dir / "tables_trust.json").read_text())
@@ -284,23 +297,56 @@ def test_withheld_table_recovered_promotes_page_and_doc_with_dry_run_and_idempot
     assert again == []
 
 
-def test_non_table_clauses_and_figure_links_are_never_silently_dropped(tmp_path: Path) -> None:
-    """P0 silent-data-loss guard: recovering a table on a page that also carries
-    ``figure_text=UNKNOWN`` must keep the non-table mark, chart image, ``WARNING``
-    status, ``audit_passed=False``, and ``partial`` document status."""
-    doc_name = "fed-mixed-chart-table"
-    page_text = (
-        "[page 1 failed: unverifiable table — see image]\n\n"
-        "![Failed table page 1](figures/failed_table_p1.png)"
+def test_non_table_clauses_and_failure_modes_are_never_restamped_success(tmp_path: Path) -> None:
+    """P0 silent-data-loss guard: table verification must NEVER erase page-wide clauses
+    (``page_judge``, ``prior_ocr_layer``, ``figure_text``) or non-table failure modes."""
+    # Case A: page_judge=FAIL + prior_ocr_layer=UNKNOWN on a withheld table page.
+    doc_a = _make_finished_doc(
+        tmp_path / "out_a",
+        "fed-page-judge-fail",
+        page_text="[page 1 failed: unverifiable table — see image]",
+        status="error",
+        failure_mode="table_withheld",
+        clauses=[
+            {"check": "table_structure", "result": "FAIL", "scope": "table", "reason": "withheld"},
+            {"check": "page_judge", "result": "FAIL", "scope": "page", "reason": "bad paragraph"},
+            {"check": "prior_ocr_layer", "result": "UNKNOWN", "scope": "page", "reason": "1 read"},
+        ],
+        audit_events=[{"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}}],
+        trust_reasons=["table_ladder_withheld"],
     )
-    events = [
-        {"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}},
-        {"page_num": 1, "kind": "chart_region_preserved", "data": {}},
-    ]
-    doc_dir = _make_finished_doc(
-        tmp_path / "out",
-        doc_name,
-        page_text=page_text,
+    r_a = tmp_path / "r_a"
+    _write_reading(
+        r_a, "out_ocria", "fed-page-judge-fail", 1, text=_HTML_REAL_TABLE, model="ocria-1"
+    )
+    _write_reading(
+        r_a,
+        "out_lighton",
+        "fed-page-judge-fail",
+        1,
+        text=_HTML_REAL_TABLE_EXPANDED,
+        model="lighton-2",
+    )
+    res_a = refinalize_document(doc_a, r_a, apply=True)
+    assert len(res_a) == 1 and res_a[0].outcome == "verified"
+    sc_a = json.loads((doc_a / "pages" / "00001.json").read_text())
+    assert sc_a["status"] != "success"
+    assert sc_a["audit_passed"] is False
+    kept_checks = {c["check"] for c in sc_a["verdict"]["clauses"]}
+    assert kept_checks == {"page_judge", "prior_ocr_layer"}
+    md_a = (doc_a / "pages" / "00001.md").read_text()
+    assert "page_judge=FAIL" in md_a
+    assert "prior_ocr_layer=UNKNOWN" in md_a
+    assert json.loads((doc_a / "metadata.json").read_text())["status"] == "partial"
+
+    # Case B: figure_text=UNKNOWN + synthetic VLM placeholder image stripping + clean alt text.
+    doc_b = _make_finished_doc(
+        tmp_path / "out_b",
+        "fed-mixed-chart-table",
+        page_text=(
+            "[page 1 failed: unverifiable table — see image]\n\n"
+            "![Failed table page 1](figures/failed_table_p1.png)"
+        ),
         status="error",
         failure_mode="table_withheld",
         clauses=[
@@ -310,256 +356,266 @@ def test_non_table_clauses_and_figure_links_are_never_silently_dropped(tmp_path:
                 "scope": "figure:1",
                 "reason": "uncaptioned chart shown as full-page image",
             },
-            {"check": "source_evidence", "result": "FAIL", "scope": "page", "reason": "disputed"},
+            {"check": "source_evidence", "result": "FAIL", "scope": "table", "reason": "disputed"},
         ],
-        audit_events=events,
+        audit_events=[{"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}}],
         trust_reasons=["table_ladder_withheld"],
     )
-    readings = tmp_path / "readings"
-    # OCRia-1 hallucinates an extra chart table; LightOnOCR-2 emits ONLY the real table
-    # plus synthetic dead image placeholders that must be stripped before shipping.
-    _write_reading(
-        readings,
-        "out_ocria",
-        doc_name,
-        1,
-        text=_HTML_REAL_TABLE + "\n\n" + _HTML_CHART_HALLUCINATION,
-        model="ocria-1",
-    )
-    lighton_with_placeholders = (
-        _HTML_REAL_TABLE_EXPANDED
+    r_b = tmp_path / "r_b"
+    ocria_with_dead_imgs = (
+        _HTML_REAL_TABLE
         + "\n\n![image](image_1.png)"
         + "\n\n![chart: Real GDP](https://i.imgur.com/placeholder.png)"
     )
     _write_reading(
-        readings, "out_lighton", doc_name, 1, text=lighton_with_placeholders, model="lighton-2"
+        r_b, "out_ocria", "fed-mixed-chart-table", 1, text=ocria_with_dead_imgs, model="ocria-1"
     )
+    _write_reading(
+        r_b,
+        "out_lighton",
+        "fed-mixed-chart-table",
+        1,
+        text=_HTML_REAL_TABLE_EXPANDED,
+        model="lighton-2",
+    )
+    res_b = refinalize_document(doc_b, r_b, apply=True)
+    assert len(res_b) == 1 and res_b[0].after_status == "warning"
+    md_b = (doc_b / "pages" / "00001.md").read_text()
+    assert "| PCE inflation | 1.6 | -0.1 |" in md_b
+    # Dead VLM image tags AND VLM-invented alt text are stripped completely.
+    assert "image_1.png" not in md_b
+    assert "imgur.com" not in md_b
+    assert "Real GDP" not in md_b
+    assert "figure_text=UNKNOWN" in md_b
+    assert "![Page 1 image](figures/failed_table_p1.png)" in md_b
+    assert "Failed table page" not in md_b
+    assert json.loads((doc_b / "tables_trust.json").read_text())["untrusted_pages"] == []
 
-    res = refinalize_document(doc_dir, readings, apply=True)
-    assert len(res) == 1
-    assert res[0].outcome == "verified"
-    assert res[0].tier == "2_ocria_extra_chart_stripped"
-    assert res[0].after_status == "warning"
-
-    new_md = (doc_dir / "pages" / "00001.md").read_text()
-    # Real table shipped; hallucinated chart table and dead VLM image links stripped!
-    assert "| PCE inflation | 1.6 | -0.1 |" in new_md
-    assert "99.9" not in new_md and "88.8" not in new_md
-    assert "image_1.png" not in new_md
-    assert "imgur.com" not in new_md
-    assert "[chart: Real GDP]" in new_md
-    # Non-table figure_text mark and full-page image preserved with clean non-misleading alt text!
-    assert "figure_text=UNKNOWN" in new_md
-    assert "![Page 1 image](figures/failed_table_p1.png)" in new_md
-    assert "Failed table page" not in new_md
-
-    sc = json.loads((doc_dir / "pages" / "00001.json").read_text())
-    assert sc["status"] == "warning"
-    assert sc["audit_passed"] is False
-    assert [c["check"] for c in sc["verdict"]["clauses"]] == ["figure_text"]
-
-    trust = json.loads((doc_dir / "tables_trust.json").read_text())
-    assert trust["untrusted_pages"] == []
-    assert trust["resolved_by_escalation"] == [1]
-
-    meta = json.loads((doc_dir / "metadata.json").read_text())
-    assert meta["status"] == "partial"
-    assert meta["tables"]["withheld"] == 0
-    assert meta["tables"]["unverified_text"] == 0
-    assert meta["tables"]["shipped_text"] == 1
-
-
-def test_fail_closed_on_disagreement_truncation_unclosed_checksum_and_identity(
-    tmp_path: Path,
-) -> None:
-    doc_name = "fed-fail-closed"
-    page_text = "[page 1 failed: unverifiable table — see image]"
-    doc_dir = _make_finished_doc(
-        tmp_path / "out",
-        doc_name,
-        page_text=page_text,
+    # Case C: non-table failure_mode ("hallucination") is carried forward, never cleared to NONE.
+    doc_c = _make_finished_doc(
+        tmp_path / "out_c",
+        "fed-non-table-fm",
+        page_text="[page 1 failed: unverifiable table — see image]",
         status="error",
-        failure_mode="table_withheld",
-        clauses=[{"check": "source_evidence", "result": "FAIL", "scope": "page", "reason": "x"}],
+        failure_mode="hallucination",
+        clauses=[],
         audit_events=[{"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}}],
         trust_reasons=["table_ladder_withheld"],
     )
-
-    # 1. Digit disagreement -> unresolved, untouched.
-    r1 = tmp_path / "r_disagree"
-    _write_reading(r1, "out_ocria", doc_name, 1, text=_HTML_REAL_TABLE, model="ocria-1")
+    r_c = tmp_path / "r_c"
+    _write_reading(r_c, "out_ocria", "fed-non-table-fm", 1, text=_HTML_REAL_TABLE, model="ocria-1")
     _write_reading(
-        r1,
-        "out_lighton",
-        doc_name,
-        1,
-        text=_HTML_REAL_TABLE_EXPANDED.replace("1.6", "1.9"),
-        model="lighton-2",
+        r_c, "out_lighton", "fed-non-table-fm", 1, text=_HTML_REAL_TABLE_EXPANDED, model="lighton-2"
     )
-    assert refinalize_document(doc_dir, r1, apply=True)[0].outcome == "unresolved"
-
-    # 2. Truncated finish_reason="length" -> unresolved, untouched.
-    r2 = tmp_path / "r_trunc"
-    _write_reading(r2, "out_ocria", doc_name, 1, text=_HTML_REAL_TABLE, model="ocria-1")
-    _write_reading(
-        r2,
-        "out_lighton",
-        doc_name,
-        1,
-        text=_HTML_REAL_TABLE_EXPANDED,
-        model="lighton-2",
-        finish_reason="length",
-    )
-    assert refinalize_document(doc_dir, r2, apply=True)[0].outcome == "unresolved"
-
-    # 3. Checksum mismatch AND missing input_checksum -> unresolved, untouched.
-    r3 = tmp_path / "r_chk"
-    _write_reading(
-        r3, "out_ocria", doc_name, 1, text=_HTML_REAL_TABLE, model="ocria-1", checksum="sha256:BAD"
-    )
-    _write_reading(
-        r3,
-        "out_lighton",
-        doc_name,
-        1,
-        text=_HTML_REAL_TABLE_EXPANDED,
-        model="lighton-2",
-        checksum="sha256:abc123",
-    )
-    assert refinalize_document(doc_dir, r3, apply=True)[0].outcome == "unresolved"
-
-    r3b = tmp_path / "r_missing_chk"
-    _write_reading(
-        r3b, "out_ocria", doc_name, 1, text=_HTML_REAL_TABLE, model="ocria-1", checksum=None
-    )
-    _write_reading(
-        r3b,
-        "out_lighton",
-        doc_name,
-        1,
-        text=_HTML_REAL_TABLE_EXPANDED,
-        model="lighton-2",
-        checksum="sha256:abc123",
-    )
-    assert refinalize_document(doc_dir, r3b, apply=True)[0].outcome == "unresolved"
-
-    # 4. Unclosed HTML table markup -> unresolved, untouched.
-    r4 = tmp_path / "r_unclosed"
-    _write_reading(r4, "out_ocria", doc_name, 1, text=_HTML_REAL_TABLE, model="ocria-1")
-    _write_reading(
-        r4,
-        "out_lighton",
-        doc_name,
-        1,
-        text="<table><tr><td>PCE inflation</td><td>1.6</td><td>-0.1</td></tr>",
-        model="lighton-2",
-    )
-    assert refinalize_document(doc_dir, r4, apply=True)[0].outcome == "unresolved"
-
-    # 5. Misplaced reading (wrong doc or wrong page inside JSON) -> unresolved, untouched.
-    r5 = tmp_path / "r_wrong_doc"
-    _write_reading(
-        r5,
-        "out_ocria",
-        doc_name,
-        1,
-        text=_HTML_REAL_TABLE,
-        model="ocria-1",
-        record_doc="other-doc",
-    )
-    _write_reading(
-        r5, "out_lighton", doc_name, 1, text=_HTML_REAL_TABLE_EXPANDED, model="lighton-2"
-    )
-    assert refinalize_document(doc_dir, r5, apply=True)[0].outcome == "unresolved"
-
-    r6 = tmp_path / "r_wrong_page"
-    _write_reading(
-        r6,
-        "out_ocria",
-        doc_name,
-        1,
-        text=_HTML_REAL_TABLE,
-        model="ocria-1",
-        record_page=99,
-    )
-    _write_reading(
-        r6, "out_lighton", doc_name, 1, text=_HTML_REAL_TABLE_EXPANDED, model="lighton-2"
-    )
-    assert refinalize_document(doc_dir, r6, apply=True)[0].outcome == "unresolved"
-
-    # 6. Tier 5d subset match MUST fail closed when the page has no chart/figure evidence
-    #    (so Gemini omitting a second real table on a pure-table page is never accepted).
-    r7 = tmp_path / "r_5d_no_chart"
-    _write_reading(
-        r7,
-        "out_ocria",
-        doc_name,
-        1,
-        text=_HTML_REAL_TABLE + "\n\n" + _HTML_CHART_HALLUCINATION,
-        model="ocria-1",
-    )
-    _write_reading(
-        r7, "out_gemini", doc_name, 1, text=_HTML_REAL_TABLE_EXPANDED, model="gemini-4-hydrogen"
-    )
-    assert refinalize_document(doc_dir, r7, apply=True)[0].outcome == "unresolved"
-    assert (doc_dir / "pages" / "00001.md").read_text() == page_text
+    refinalize_document(doc_c, r_c, apply=True)
+    sc_c = json.loads((doc_c / "pages" / "00001.json").read_text())
+    assert sc_c["status"] == "error"
+    assert sc_c["failure_mode"] == "hallucination"
+    assert sc_c["audit_passed"] is False
 
 
-def test_existing_match_never_clears_binding_distrust_or_same_family_and_preserves_winner_metadata(
-    tmp_path: Path,
-) -> None:
-    """``existing+*`` must not clear ``NON_RESOLVABLE_DISTRUST_KINDS`` or pair a model with
-    its own family, and rebuilding ``winning_output`` must preserve existing winner metadata."""
-    doc_name = "fed-existing-guard"
-    existing_md = (
-        "> [page 1 unchecked: source_evidence=UNKNOWN; scope=table:1; reason=unverified]\n\n"
-        "| Series | 2000 |  |\n"
-        "|---|---|---|\n"
-        "|  | Q1 | Q2 |\n"
-        "| PCE inflation | 1.6 | -0.1 |\n"
-        "| Core PCE | 1.2 | -0.3 |"
+def test_non_resolvable_distrust_never_cleared_and_page_stays_marked(tmp_path: Path) -> None:
+    """``table_two_reader_verified`` resolves standard distrust chronologically, NEVER
+    clears ``NON_RESOLVABLE_DISTRUST_KINDS`` (such as #1267 row-binding distrust), and
+    keeps every layer honest when binding distrust is present."""
+    assert TABLE_TWO_READER_VERIFIED_KIND in RESOLVING_KINDS
+    assert "table_row_binding_unverifiable" in NON_RESOLVABLE_DISTRUST_KINDS
+    assert "table_row_binding_contradicted" in NON_RESOLVABLE_DISTRUST_KINDS
+
+    # 1. Standard distrust IS cleared chronologically, not retroactively.
+    std_cleared = build_tables_trust(
+        "doc.pdf",
+        [
+            AuditEvent(page_num=1, kind="table_ladder_withheld"),
+            AuditEvent(page_num=1, kind=TABLE_TWO_READER_VERIFIED_KIND),
+        ],
     )
+    assert std_cleared.untrusted_pages == []
+    later_std = build_tables_trust(
+        "doc.pdf",
+        [
+            AuditEvent(page_num=1, kind=TABLE_TWO_READER_VERIFIED_KIND),
+            AuditEvent(page_num=1, kind="table_ladder_unverified"),
+        ],
+    )
+    assert later_std.untrusted_pages == [1]
+
+    # 2. NON_RESOLVABLE_DISTRUST_KINDS is NEVER cleared by table_two_reader_verified.
+    for nr_kind in ("table_row_binding_unverifiable", "table_row_binding_contradicted"):
+        still_untrusted = build_tables_trust(
+            "doc.pdf",
+            [
+                AuditEvent(page_num=1, kind=nr_kind),
+                AuditEvent(page_num=1, kind=TABLE_TWO_READER_VERIFIED_KIND),
+            ],
+        )
+        assert still_untrusted.untrusted_pages == [1]
+
+    # 3. End-to-end withheld page with row-binding distrust stays marked WARNING & partial.
     doc_dir = _make_finished_doc(
         tmp_path / "out",
-        doc_name,
-        page_text=existing_md,
-        status="warning",
-        failure_mode="none",
+        "fed-binding-withheld",
+        page_text="[page 1 failed: unverifiable table — see image]",
+        status="error",
+        failure_mode="table_withheld",
         clauses=[
-            {
-                "check": "source_evidence",
-                "result": "UNKNOWN",
-                "scope": "table:1",
-                "reason": "unverified",
-            }
+            {"check": "table_structure", "result": "FAIL", "scope": "table", "reason": "withheld"}
         ],
         audit_events=[
-            {"page_num": 1, "kind": "table_ladder_unverified", "data": {"table_id": "t0"}},
+            {"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}},
             {"page_num": 1, "kind": "table_row_binding_unverifiable", "data": {"table_id": "t0"}},
         ],
-        trust_reasons=["table_ladder_unverified", "table_row_binding_unverifiable"],
+        trust_reasons=["table_ladder_withheld", "table_row_binding_unverifiable"],
+    )
+    readings = tmp_path / "readings"
+    _write_reading(
+        readings, "out_ocria", "fed-binding-withheld", 1, text=_HTML_REAL_TABLE, model="ocria-1"
+    )
+    _write_reading(
+        readings,
+        "out_lighton",
+        "fed-binding-withheld",
+        1,
+        text=_HTML_REAL_TABLE_EXPANDED,
+        model="lighton-2",
+    )
+    refinalize_document(doc_dir, readings, apply=True)
+    sc = json.loads((doc_dir / "pages" / "00001.json").read_text())
+    assert sc["status"] == "warning"
+    assert sc["audit_passed"] is False
+    assert "native_table_verifier=UNKNOWN" in (doc_dir / "pages" / "00001.md").read_text()
+    assert json.loads((doc_dir / "tables_trust.json").read_text())["untrusted_pages"] == [1]
+    assert json.loads((doc_dir / "metadata.json").read_text())["status"] == "partial"
+
+    # 4. Unverified page whose ONLY distrust reason is non-resolvable is skipped cleanly.
+    doc_nr_only = _make_finished_doc(
+        tmp_path / "out_nr",
+        "fed-nr-only",
+        page_text=_EXISTING_UNVERIFIED_MD,
+        status="warning",
+        failure_mode="none",
+        clauses=[],
+        audit_events=[
+            {"page_num": 1, "kind": "table_row_binding_unverifiable", "data": {"table_id": "t0"}}
+        ],
+        trust_reasons=["table_row_binding_unverifiable"],
         tables_meta={"shipped_text": 1, "verified_text": 0, "unverified_text": 1, "withheld": 0},
     )
-    # Attach non-table metadata to winning_output to verify _rebuild_page preserves it.
-    sc_path = doc_dir / "pages" / "00001.json"
-    sc = json.loads(sc_path.read_text())
-    sc["winning_output"]["provider_id"] = "qwen3-vl-local"
-    sc["winning_output"]["provider_model"] = "qwen3-vl:30b-a3b-instruct"
-    sc["winning_output"]["audit_notes"] = ["retained-note"]
-    sc["winning_output"]["cost_usd"] = 0.012
-    sc_path.write_text(json.dumps(sc, indent=2), encoding="utf-8")
+    assert refinalize_document(doc_nr_only, readings, apply=True) == []
 
-    # 1. Single external reader matching existing text CANNOT clear row-binding distrust.
-    r_single = tmp_path / "r_single"
-    _write_reading(r_single, "out_ocria", doc_name, 1, text=_HTML_REAL_TABLE, model="ocria-1")
-    assert refinalize_document(doc_dir, r_single, apply=True)[0].outcome == "unresolved"
 
-    # 2. Same-family existing(qwen)+qwen3vl stays unresolved even without binding distrust,
-    #    whereas an independent external reader (ocria) DOES verify existing+ocria.
-    doc_same_family = _make_finished_doc(
-        tmp_path / "out_sf",
-        "fed-same-family",
-        page_text=existing_md,
+def test_lost_tables_and_extra_tables_fail_closed(tmp_path: Path) -> None:
+    """Reject tableless agreeing prose, under-counted tables, and any subset-table drop
+    even when the page carries figure references."""
+    # Case A: both readers omit the table and agree on prose -> MUST stay unresolved.
+    doc_no_tbl = _make_finished_doc(
+        tmp_path / "out_notbl",
+        "fed-no-tbl",
+        page_text="[page 1 failed: unverifiable table — see image]",
+        status="error",
+        failure_mode="table_withheld",
+        clauses=[],
+        audit_events=[{"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}}],
+        trust_reasons=["table_ladder_withheld"],
+    )
+    r_notbl = tmp_path / "r_notbl"
+    prose_only = "Economic activity expanded by 2.4 percent in the third quarter."
+    _write_reading(r_notbl, "out_ocria", "fed-no-tbl", 1, text=prose_only, model="ocria-1")
+    _write_reading(r_notbl, "out_lighton", "fed-no-tbl", 1, text=prose_only, model="lighton-2")
+    assert refinalize_document(doc_no_tbl, r_notbl, apply=True)[0].outcome == "unresolved"
+
+    # Case B: 2 withheld tables, both readers emit only 1 table -> MUST stay unresolved.
+    doc_two = _make_finished_doc(
+        tmp_path / "out_two",
+        "fed-two-tbl",
+        page_text="[page 1 failed: unverifiable table — see image]",
+        status="error",
+        failure_mode="table_withheld",
+        clauses=[],
+        audit_events=[
+            {"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}},
+            {"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t1"}},
+        ],
+        trust_reasons=["table_ladder_withheld"],
+        tables_meta={"shipped_text": 0, "verified_text": 0, "unverified_text": 0, "withheld": 2},
+    )
+    r_two = tmp_path / "r_two"
+    _write_reading(r_two, "out_ocria", "fed-two-tbl", 1, text=_HTML_REAL_TABLE, model="ocria-1")
+    _write_reading(
+        r_two, "out_lighton", "fed-two-tbl", 1, text=_HTML_REAL_TABLE_EXPANDED, model="lighton-2"
+    )
+    assert refinalize_document(doc_two, r_two, apply=True)[0].outcome == "unresolved"
+
+    # Case C: page WITH figure_refs where OCRia has 2 tables and LightOn/Gemini has 1 ->
+    # NEVER silently drop the second table via subset matching.
+    doc_fig = _make_finished_doc(
+        tmp_path / "out_fig",
+        "fed-fig-two",
+        page_text="[page 1 failed: unverifiable table — see image]",
+        status="error",
+        failure_mode="table_withheld",
+        clauses=[],
+        audit_events=[
+            {"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}},
+            {"page_num": 1, "kind": "chart_region_preserved", "data": {}},
+        ],
+        trust_reasons=["table_ladder_withheld"],
+        figure_refs=[{"path": "figures/chart_region_p1_1.png", "caption": "Chart 1"}],
+    )
+    r_fig_lo = tmp_path / "r_fig_lo"
+    _write_reading(
+        r_fig_lo,
+        "out_ocria",
+        "fed-fig-two",
+        1,
+        text=_HTML_REAL_TABLE + "\n\n" + _HTML_SECOND_TABLE,
+        model="ocria-1",
+    )
+    _write_reading(
+        r_fig_lo,
+        "out_lighton",
+        "fed-fig-two",
+        1,
+        text=_HTML_REAL_TABLE_EXPANDED,
+        model="lighton-2",
+    )
+    assert refinalize_document(doc_fig, r_fig_lo, apply=True)[0].outcome == "unresolved"
+
+    r_fig_gem = tmp_path / "r_fig_gem"
+    _write_reading(
+        r_fig_gem,
+        "out_ocria",
+        "fed-fig-two",
+        1,
+        text=_HTML_REAL_TABLE + "\n\n" + _HTML_SECOND_TABLE,
+        model="ocria-1",
+    )
+    _write_reading(
+        r_fig_gem,
+        "out_gemini",
+        "fed-fig-two",
+        1,
+        text=_HTML_REAL_TABLE_EXPANDED,
+        model="gemini-4-hydrogen",
+    )
+    assert refinalize_document(doc_fig, r_fig_gem, apply=True)[0].outcome == "unresolved"
+
+
+def test_unverified_page_prose_footnote_and_math_coverage_guard(tmp_path: Path) -> None:
+    """Whole-page replacement must fail closed when non-table prose, footnote numbers, or
+    LaTeX math blocks from the existing page are lost, and succeed while preserving winner
+    metadata when all non-table content survives."""
+    prose_block = (
+        "Consumer spending decelerated sharply in the fourth quarter following tighter credit "
+        "conditions and lower household wealth. "
+        "Footnote 1: benchmark revision adds 42.5 points.\n\n"
+        "$$y_t = \\alpha + \\beta x_t$$"
+    )
+    page_text = _EXISTING_UNVERIFIED_MD + "\n\n" + prose_block
+    doc_dir = _make_finished_doc(
+        tmp_path / "out",
+        "fed-prose-guard",
+        page_text=page_text,
         status="warning",
         failure_mode="none",
         clauses=[
@@ -575,109 +631,291 @@ def test_existing_match_never_clears_binding_distrust_or_same_family_and_preserv
         ],
         trust_reasons=["table_ladder_unverified"],
         tables_meta={"shipped_text": 1, "verified_text": 0, "unverified_text": 1, "withheld": 0},
+        engine="native",  # force external two-reader path, not existing+*
+        extra_win={
+            "provider_id": "local-vlm",
+            "audit_notes": ["retained-note"],
+            "cost_usd": 0.012,
+        },
     )
-    r_sf = tmp_path / "r_sf"
-    _write_reading(
-        r_sf,
-        "out_qwen3vl",
-        "fed-same-family",
-        1,
-        text=_HTML_REAL_TABLE,
-        model="Qwen/Qwen3-VL-30B-A3B-Instruct",
-    )
-    assert refinalize_document(doc_same_family, r_sf, apply=True)[0].outcome == "unresolved"
-    r_indep = tmp_path / "r_indep"
-    _write_reading(
-        r_indep, "out_ocria", "fed-same-family", 1, text=_HTML_REAL_TABLE, model="ocria-1"
-    )
-    res_indep = refinalize_document(doc_same_family, r_indep, apply=True)
-    assert len(res_indep) == 1 and res_indep[0].outcome == "verified"
-    assert res_indep[0].tier == "4_existing_agrees"
 
-    # 3. Two independent vision readers DO recover the binding-distrust page AND preserve
-    #    non-table metadata from old winning_output.
-    r_two = tmp_path / "r_two"
-    _write_reading(r_two, "out_ocria", doc_name, 1, text=_HTML_REAL_TABLE, model="ocria-1")
+    # 1. Both VLMs drop prose/footnote/math -> MUST fail closed!
+    r_drop_prose = tmp_path / "r_drop_prose"
     _write_reading(
-        r_two, "out_lighton", doc_name, 1, text=_HTML_REAL_TABLE_EXPANDED, model="lighton-2"
+        r_drop_prose, "out_ocria", "fed-prose-guard", 1, text=_HTML_REAL_TABLE, model="ocria-1"
     )
-    res = refinalize_document(doc_dir, r_two, apply=True)
+    _write_reading(
+        r_drop_prose,
+        "out_lighton",
+        "fed-prose-guard",
+        1,
+        text=_HTML_REAL_TABLE_EXPANDED,
+        model="lighton-2",
+    )
+    assert refinalize_document(doc_dir, r_drop_prose, apply=True)[0].outcome == "unresolved"
+
+    # 2. Both VLMs keep prose & footnote number but drop equation -> MUST fail closed!
+    prose_no_eq = prose_block.split("$$")[0].strip()
+    r_drop_eq = tmp_path / "r_drop_eq"
+    _write_reading(
+        r_drop_eq,
+        "out_ocria",
+        "fed-prose-guard",
+        1,
+        text=_HTML_REAL_TABLE + "\n\n" + prose_no_eq,
+        model="ocria-1",
+    )
+    _write_reading(
+        r_drop_eq,
+        "out_lighton",
+        "fed-prose-guard",
+        1,
+        text=_HTML_REAL_TABLE_EXPANDED + "\n\n" + prose_no_eq,
+        model="lighton-2",
+    )
+    assert refinalize_document(doc_dir, r_drop_eq, apply=True)[0].outcome == "unresolved"
+
+    # 3. Both VLMs preserve prose, footnote number, AND equation -> verified + metadata kept!
+    r_full = tmp_path / "r_full"
+    _write_reading(
+        r_full,
+        "out_ocria",
+        "fed-prose-guard",
+        1,
+        text=_HTML_REAL_TABLE + "\n\n" + prose_block,
+        model="ocria-1",
+    )
+    _write_reading(
+        r_full,
+        "out_lighton",
+        "fed-prose-guard",
+        1,
+        text=_HTML_REAL_TABLE_EXPANDED + "\n\n" + prose_block,
+        model="lighton-2",
+    )
+    res = refinalize_document(doc_dir, r_full, apply=True)
     assert len(res) == 1 and res[0].outcome == "verified"
-    updated_sc = json.loads(sc_path.read_text())
-    win = updated_sc["winning_output"]
-    assert win["provider_id"] == "qwen3-vl-local"
-    assert win["provider_model"] == "qwen3-vl:30b-a3b-instruct"
+    win = json.loads((doc_dir / "pages" / "00001.json").read_text())["winning_output"]
+    assert win["provider_id"] == "local-vlm"
     assert win["audit_notes"] == ["retained-note"]
     assert win["cost_usd"] == 0.012
-    assert json.loads((doc_dir / "tables_trust.json").read_text())["untrusted_pages"] == []
 
 
-def test_tables_trust_two_reader_verified_is_chronological_and_preserves_escalation_invariant() -> (
-    None
-):
-    assert TABLE_TWO_READER_VERIFIED_KIND in RESOLVING_KINDS
-    assert "table_row_binding_unverifiable" in NON_RESOLVABLE_DISTRUST_KINDS
-
-    # Generic table_escalation_accepted still NEVER clears NON_RESOLVABLE_DISTRUST_KINDS.
-    esc_only = build_tables_trust(
-        "doc.pdf",
-        [
-            AuditEvent(page_num=1, kind="table_row_binding_unverifiable"),
-            AuditEvent(page_num=1, kind="table_escalation_accepted"),
-        ],
-    )
-    assert esc_only.untrusted_pages == [1]
-
-    # table_two_reader_verified WITHOUT two_vision_readers=True (e.g. existing+reader)
-    # must NOT clear NON_RESOLVABLE_DISTRUST_KINDS.
-    existing_only = build_tables_trust(
-        "doc.pdf",
-        [
-            AuditEvent(page_num=1, kind="table_row_binding_unverifiable"),
-            AuditEvent(
-                page_num=1,
-                kind=TABLE_TWO_READER_VERIFIED_KIND,
-                data={"two_vision_readers": False, "winner_source": "existing"},
-            ),
-        ],
-    )
-    assert existing_only.untrusted_pages == [1]
-
-    # Chronologically later table_two_reader_verified with two_vision_readers=True clears
-    # prior binding distrust.
-    verified = build_tables_trust(
-        "doc.pdf",
-        [
-            AuditEvent(page_num=1, kind="table_row_binding_unverifiable"),
-            AuditEvent(
-                page_num=1,
-                kind=TABLE_TWO_READER_VERIFIED_KIND,
-                data={"two_vision_readers": True},
-            ),
-        ],
-    )
-    assert verified.untrusted_pages == []
-
-    # A distrust event recorded AFTER table_two_reader_verified is NOT cleared.
-    later_distrust = build_tables_trust(
-        "doc.pdf",
-        [
-            AuditEvent(
-                page_num=1,
-                kind=TABLE_TWO_READER_VERIFIED_KIND,
-                data={"two_vision_readers": True},
-            ),
-            AuditEvent(page_num=1, kind="table_row_binding_unverifiable"),
-        ],
-    )
-    assert later_distrust.untrusted_pages == [1]
-
-
-def test_cli_main_dry_run_default_exit_zero(tmp_path: Path, capsys) -> None:
-    doc_name = "fed-cli-test"
-    _make_finished_doc(
+def test_fail_closed_identity_independence_and_native_only(tmp_path: Path) -> None:
+    """Enforces checksum, doc/page identity, truncation, unclosed markup, strict model
+    independence, vision-engine allowlist, and ``--native-only`` skip."""
+    doc_name = "fed-fail-closed"
+    page_text = "[page 1 failed: unverifiable table — see image]"
+    doc_dir = _make_finished_doc(
         tmp_path / "out",
         doc_name,
+        page_text=page_text,
+        status="error",
+        failure_mode="table_withheld",
+        clauses=[],
+        audit_events=[{"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}}],
+        trust_reasons=["table_ladder_withheld"],
+    )
+
+    bad_cases = [
+        ("disagree", _HTML_REAL_TABLE, _HTML_REAL_TABLE_EXPANDED.replace("1.6", "1.9"), {}),
+        ("truncated", _HTML_REAL_TABLE, _HTML_REAL_TABLE_EXPANDED, {"finish_reason": "length"}),
+        ("bad_chk", _HTML_REAL_TABLE, _HTML_REAL_TABLE_EXPANDED, {"checksum": "sha256:BAD"}),
+        ("missing_chk", _HTML_REAL_TABLE, _HTML_REAL_TABLE_EXPANDED, {"checksum": None}),
+        (
+            "unclosed",
+            _HTML_REAL_TABLE,
+            "<table><tr><td>PCE inflation</td><td>1.6</td><td>-0.1</td></tr>",
+            {},
+        ),
+        ("wrong_doc", _HTML_REAL_TABLE, _HTML_REAL_TABLE_EXPANDED, {"record_doc": "other-doc"}),
+        ("wrong_page", _HTML_REAL_TABLE, _HTML_REAL_TABLE_EXPANDED, {"record_page": 99}),
+        ("empty_model", _HTML_REAL_TABLE, _HTML_REAL_TABLE_EXPANDED, {"model": ""}),
+        (
+            "same_model",
+            _HTML_REAL_TABLE,
+            _HTML_REAL_TABLE_EXPANDED,
+            {"model": "llamaindex/OCRia-1"},
+        ),
+    ]
+    for label, txt_a, txt_b, kw_b in bad_cases:
+        rd = tmp_path / f"r_{label}"
+        _write_reading(rd, "out_ocria", doc_name, 1, text=txt_a, model="llamaindex/OCRia-1")
+        kwargs = {"model": "lightonai/LightOnOCR-2-1B", **kw_b}
+        _write_reading(rd, "out_lighton", doc_name, 1, text=txt_b, **kwargs)
+        assert refinalize_document(doc_dir, rd, apply=True)[0].outcome == "unresolved", label
+    assert (doc_dir / "pages" / "00001.md").read_text() == page_text
+
+    # Existing-body vision-engine allowlist: reject native, native+math, marker, bare vllm,
+    # and vllm serving Qwen paired with qwen3vl; accept independent vision pairings.
+    for idx, (eng, pmodel, reader_sub, reader_model) in enumerate(
+        [
+            ("native", "", "out_ocria", "ocria-1"),
+            ("native+math", "", "out_ocria", "ocria-1"),
+            ("marker", "", "out_ocria", "ocria-1"),
+            ("vllm", "", "out_qwen3vl", "Qwen/Qwen3-VL-30B-A3B-Instruct"),
+            ("vllm", "marker-ocr", "out_ocria", "ocria-1"),
+            (
+                "vllm",
+                "Qwen/Qwen3-VL-30B-A3B-Instruct",
+                "out_qwen3vl",
+                "Qwen/Qwen3-VL-30B-A3B-Instruct",
+            ),
+            ("qwen", "", "out_qwen3vl", "Qwen/Qwen3-VL-30B-A3B-Instruct"),
+            ("gemini", "", "out_gemini", "gemini-4-hydrogen"),
+        ]
+    ):
+        d_ex = _make_finished_doc(
+            tmp_path / f"ex_{idx}",
+            f"fed-ex-{idx}",
+            page_text=_EXISTING_UNVERIFIED_MD,
+            status="warning",
+            failure_mode="none",
+            clauses=[],
+            audit_events=[
+                {"page_num": 1, "kind": "table_ladder_unverified", "data": {"table_id": "t0"}}
+            ],
+            trust_reasons=["table_ladder_unverified"],
+            tables_meta={
+                "shipped_text": 1,
+                "verified_text": 0,
+                "unverified_text": 1,
+                "withheld": 0,
+            },
+            engine=eng,
+            provider_model=pmodel,
+        )
+        r_ex = tmp_path / f"r_ex_{idx}"
+        _write_reading(
+            r_ex, reader_sub, f"fed-ex-{idx}", 1, text=_HTML_REAL_TABLE, model=reader_model
+        )
+        assert refinalize_document(d_ex, r_ex, apply=True)[0].outcome == "unresolved", (eng, pmodel)
+
+    # --native-only documents are skipped and counted under skipped.
+    doc_no = _make_finished_doc(
+        tmp_path / "out_native_only",
+        "fed-native-only",
+        page_text="[page 1 failed: unverifiable table — see image]",
+        status="error",
+        failure_mode="table_withheld",
+        clauses=[],
+        audit_events=[
+            {"page_num": 1, "kind": "native_only_table_distrusted", "data": {"native_only": True}}
+        ],
+        trust_reasons=["table_ladder_withheld"],
+    )
+    r_no = tmp_path / "r_no"
+    _write_reading(r_no, "out_ocria", "fed-native-only", 1, text=_HTML_REAL_TABLE, model="ocria-1")
+    _write_reading(
+        r_no, "out_lighton", "fed-native-only", 1, text=_HTML_REAL_TABLE_EXPANDED, model="lighton-2"
+    )
+    skipped: Counter = Counter()
+    assert refinalize_document(doc_no, r_no, apply=True, skipped=skipped) == []
+    assert skipped["document was run with --native-only"] == 1
+
+
+def test_medium_guards_partial_pages_event_order_ditto_and_nested_lookup(tmp_path: Path) -> None:
+    """Pins all medium review findings: partial-run page count check, non-trust error
+    preservation, no event reordering on re-run, live ditto preservation, and nested lookup."""
+    # 1a. Missing sidecars (meta["pages"] == 3, only 1 sidecar, trust-only error) MUST NOT
+    #     flip to completed even once the trust note clears.
+    doc_missing = _make_finished_doc(
+        tmp_path / "out_missing",
+        "fed-missing-pages",
+        page_text="[page 1 failed: unverifiable table — see image]",
+        status="error",
+        failure_mode="table_withheld",
+        clauses=[],
+        audit_events=[{"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}}],
+        trust_reasons=["table_ladder_withheld"],
+        meta_pages=3,
+    )
+    r_m = tmp_path / "r_m"
+    _write_reading(r_m, "out_ocria", "fed-missing-pages", 1, text=_HTML_REAL_TABLE, model="ocria-1")
+    _write_reading(
+        r_m,
+        "out_lighton",
+        "fed-missing-pages",
+        1,
+        text=_HTML_REAL_TABLE_EXPANDED,
+        model="lighton-2",
+    )
+    refinalize_document(doc_missing, r_m, apply=True)
+    assert json.loads((doc_missing / "metadata.json").read_text())["status"] == "partial"
+
+    # 1b. Non-trust error part on a 1/1 doc MUST NOT be wiped or flipped to completed.
+    doc_partial = _make_finished_doc(
+        tmp_path / "out_partial",
+        "fed-partial",
+        page_text="[page 1 failed: unverifiable table — see image]",
+        status="error",
+        failure_mode="table_withheld",
+        clauses=[],
+        audit_events=[{"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}}],
+        trust_reasons=["table_ladder_withheld"],
+        meta_pages=1,
+        meta_error=(
+            "unshipped figures on page 1; "
+            "untrusted tables on 1 page(s), 1 flag(s) (see tables_trust.json)"
+        ),
+    )
+    r_p = tmp_path / "r_p"
+    _write_reading(r_p, "out_ocria", "fed-partial", 1, text=_HTML_REAL_TABLE, model="ocria-1")
+    _write_reading(
+        r_p, "out_lighton", "fed-partial", 1, text=_HTML_REAL_TABLE_EXPANDED, model="lighton-2"
+    )
+    refinalize_document(doc_partial, r_p, apply=True)
+    meta_p = json.loads((doc_partial / "metadata.json").read_text())
+    assert meta_p["status"] == "partial"
+    assert "unshipped figures on page 1" in (meta_p["error"] or "")
+    assert "untrusted tables" not in (meta_p["error"] or "")
+
+    # 2. Re-run after a distrust event appended AFTER table_two_reader_verified MUST NOT
+    #    reorder events or clear the later distrust.
+    audit_path = doc_partial / "audit_log.json"
+    audit = json.loads(audit_path.read_text())
+    audit["events"].append(
+        {"page_num": 1, "kind": "dualpass_flagged", "detail": "later check", "data": {}}
+    )
+    audit["event_count"] = len(audit["events"])
+    audit_path.write_text(json.dumps(audit, indent=2), encoding="utf-8")
+    # Force metadata back to withheld=1 so crash-recovery path runs on second --apply.
+    meta_p["tables"]["withheld"] = 1
+    (doc_partial / "metadata.json").write_text(json.dumps(meta_p, indent=2), encoding="utf-8")
+    refinalize_document(doc_partial, r_p, apply=True)
+    events_after = json.loads(audit_path.read_text())["events"]
+    kinds = [e["kind"] for e in events_after]
+    assert kinds.index(TABLE_TWO_READER_VERIFIED_KIND) < kinds.index("dualpass_flagged")
+    assert json.loads((doc_partial / "tables_trust.json").read_text())["untrusted_pages"] == [1]
+
+    # 3. Existing-body page with live table_ditto_columns keeps DITTO_UNRESOLVED_KIND untrusted.
+    doc_ditto = _make_finished_doc(
+        tmp_path / "out_ditto",
+        "fed-ditto",
+        page_text=_EXISTING_UNVERIFIED_MD,
+        status="warning",
+        failure_mode="none",
+        clauses=[],
+        audit_events=[
+            {"page_num": 1, "kind": "table_ladder_unverified", "data": {"table_id": "t0"}},
+            {"page_num": 1, "kind": DITTO_UNRESOLVED_KIND, "data": {}},
+        ],
+        trust_reasons=["table_ladder_unverified", DITTO_UNRESOLVED_KIND],
+        tables_meta={"shipped_text": 1, "verified_text": 0, "unverified_text": 1, "withheld": 0},
+        engine="qwen",
+        extra_win={"table_ditto_columns": ["col1"]},
+    )
+    r_ditto = tmp_path / "r_ditto"
+    _write_reading(r_ditto, "out_ocria", "fed-ditto", 1, text=_HTML_REAL_TABLE, model="ocria-1")
+    res_d = refinalize_document(doc_ditto, r_ditto, apply=True)
+    assert len(res_d) == 1 and res_d[0].outcome == "verified"
+    assert json.loads((doc_ditto / "tables_trust.json").read_text())["untrusted_pages"] == [1]
+
+    # 4. Nested output tree looks up readings under subdir/<rel_doc>/00001.json.
+    nested_root = tmp_path / "out_nested" / "sub_a"
+    doc_nested = _make_finished_doc(
+        nested_root,
+        "shared-stem",
         page_text="[page 1 failed: unverifiable table — see image]",
         status="error",
         failure_mode="table_withheld",
@@ -685,12 +923,119 @@ def test_cli_main_dry_run_default_exit_zero(tmp_path: Path, capsys) -> None:
         audit_events=[{"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}}],
         trust_reasons=["table_ladder_withheld"],
     )
-    readings = tmp_path / "readings"
-    _write_reading(readings, "out_ocria", doc_name, 1, text=_HTML_REAL_TABLE, model="ocria-1")
+    r_nest = tmp_path / "r_nest"
     _write_reading(
-        readings, "out_lighton", doc_name, 1, text=_HTML_REAL_TABLE_EXPANDED, model="lighton-2"
+        r_nest,
+        "out_ocria",
+        "shared-stem",
+        1,
+        text=_HTML_REAL_TABLE,
+        model="ocria-1",
+        nested_rel="sub_a/shared-stem",
     )
-    rc = main([str(tmp_path / "out"), "--readings-dir", str(readings)])
+    _write_reading(
+        r_nest,
+        "out_lighton",
+        "shared-stem",
+        1,
+        text=_HTML_REAL_TABLE_EXPANDED,
+        model="lighton-2",
+        nested_rel="sub_a/shared-stem",
+    )
+    res_n = refinalize_document(doc_nested, r_nest, apply=True, rel_doc="sub_a/shared-stem")
+    assert len(res_n) == 1 and res_n[0].outcome == "verified"
+
+
+def test_all_active_tiers_and_cli_dry_run(tmp_path: Path, capsys) -> None:
+    """Pins tiers 3a, 3b, 3d, 4, 5a, 5b, 5c, 5e and CLI dry-run default."""
+    tier_specs = [
+        (
+            "3a_ocria_qwen3vl_agree",
+            "withheld",
+            "qwen",
+            [("out_ocria", "ocria-1"), ("out_qwen3vl", "qwen3-vl-30b")],
+        ),
+        (
+            "3b_lighton_qwen3vl_agree",
+            "withheld",
+            "qwen",
+            [("out_lighton", "lighton-2"), ("out_qwen3vl", "qwen3-vl-30b")],
+        ),
+        ("3d_existing_qwen3vl_agree", "unverified", "gemini", [("out_qwen3vl", "qwen3-vl-30b")]),
+        ("4_existing_agrees", "unverified", "qwen", [("out_ocria", "ocria-1")]),
+        (
+            "5a_gemini_ocria_agree",
+            "withheld",
+            "qwen",
+            [("out_gemini", "gemini-4"), ("out_ocria", "ocria-1")],
+        ),
+        (
+            "5b_gemini_lighton_agree",
+            "withheld",
+            "qwen",
+            [("out_gemini", "gemini-4"), ("out_lighton", "lighton-2")],
+        ),
+        (
+            "5c_gemini_qwen3vl_agree",
+            "withheld",
+            "qwen",
+            [("out_gemini", "gemini-4"), ("out_qwen3vl", "qwen3-vl-30b")],
+        ),
+        ("5e_gemini_existing_agree", "unverified", "qwen", [("out_gemini", "gemini-4")]),
+    ]
+    for tier, bucket, eng, readers in tier_specs:
+        doc_name = f"fed-{tier}"
+        is_wh = bucket == "withheld"
+        d = _make_finished_doc(
+            tmp_path / f"out_{tier}",
+            doc_name,
+            page_text=(
+                "[page 1 failed: unverifiable table — see image]"
+                if is_wh
+                else _EXISTING_UNVERIFIED_MD
+            ),
+            status="error" if is_wh else "warning",
+            failure_mode="table_withheld" if is_wh else "none",
+            clauses=[],
+            audit_events=[
+                {
+                    "page_num": 1,
+                    "kind": "table_ladder_withheld" if is_wh else "table_ladder_unverified",
+                    "data": {"table_id": "t0"},
+                }
+            ],
+            trust_reasons=["table_ladder_withheld" if is_wh else "table_ladder_unverified"],
+            tables_meta=(
+                {"shipped_text": 0, "verified_text": 0, "unverified_text": 0, "withheld": 1}
+                if is_wh
+                else {"shipped_text": 1, "verified_text": 0, "unverified_text": 1, "withheld": 0}
+            ),
+            engine=eng,
+        )
+        r = tmp_path / f"r_{tier}"
+        for sub, model in readers:
+            _write_reading(r, sub, doc_name, 1, text=_HTML_REAL_TABLE, model=model)
+        res = refinalize_document(d, r, apply=False)
+        assert len(res) == 1 and res[0].outcome == "verified" and res[0].tier == tier
+
+    # CLI dry-run exits 0 and prints summary.
+    cli_out = tmp_path / "cli_out"
+    _make_finished_doc(
+        cli_out,
+        "fed-cli-test",
+        page_text="[page 1 failed: unverifiable table — see image]",
+        status="error",
+        failure_mode="table_withheld",
+        clauses=[],
+        audit_events=[{"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}}],
+        trust_reasons=["table_ladder_withheld"],
+    )
+    cli_r = tmp_path / "cli_r"
+    _write_reading(cli_r, "out_ocria", "fed-cli-test", 1, text=_HTML_REAL_TABLE, model="ocria-1")
+    _write_reading(
+        cli_r, "out_lighton", "fed-cli-test", 1, text=_HTML_REAL_TABLE_EXPANDED, model="lighton-2"
+    )
+    rc = main([str(cli_out), "--readings-dir", str(cli_r)])
     assert rc == 0
     out = capsys.readouterr().out
     assert "DRY-RUN" in out
@@ -712,7 +1057,7 @@ def test_crash_safe_write_order_and_post_sidecar_recovery(tmp_path: Path, monkey
         page_text=page_text,
         status="error",
         failure_mode="table_withheld",
-        clauses=[{"check": "table_structure", "result": "FAIL", "scope": "page", "reason": "x"}],
+        clauses=[{"check": "table_structure", "result": "FAIL", "scope": "table", "reason": "x"}],
         audit_events=[{"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}}],
         trust_reasons=["table_ladder_withheld"],
     )
