@@ -32,7 +32,7 @@ import argparse
 import re
 import sys
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -65,6 +65,7 @@ from socr.core.table_counts import (
     withheld_table_events,
 )
 from socr.core.tables_trust import (
+    NON_RESOLVABLE_DISTRUST_KINDS,
     TABLE_TWO_READER_VERIFIED_KIND,
     TRUST_NOTE_PREFIX,
     build_tables_trust,
@@ -155,12 +156,34 @@ class PageRecoveryResult:
     winner_pair: str = ""
 
 
-def _valid_reading(rec: dict | None, expected_checksum: str) -> tuple[bool, str, str, str]:
-    """Validate one reading JSON record. Returns ``(ok, raw_text, norm_tables, model)``."""
+def _valid_reading(
+    rec: dict | None,
+    *,
+    expected_checksum: str,
+    expected_doc: str,
+    expected_page: int,
+) -> tuple[bool, str, str, str]:
+    """Validate one reading JSON record. Returns ``(ok, raw_text, norm_tables, model)``.
+
+    Fails closed unless the reading carries a non-empty ``input_checksum`` matching
+    *expected_checksum*, names *expected_doc* and *expected_page*, was not cut off
+    (``finish_reason == "length"``), and has closed markup with non-empty normalized text.
+    """
     if not isinstance(rec, dict):
         return False, "", "", ""
     rec_chk = str(rec.get("input_checksum") or "").strip()
-    if expected_checksum and rec_chk and rec_chk != expected_checksum:
+    if not expected_checksum or rec_chk != expected_checksum:
+        return False, "", "", ""
+    rec_doc = str(rec.get("doc") or "").strip()
+    if rec_doc != expected_doc:
+        return False, "", "", ""
+    raw_page = rec.get("page") if rec.get("page") is not None else rec.get("page_num")
+    if isinstance(raw_page, bool) or raw_page is None:
+        return False, "", "", ""
+    try:
+        if int(raw_page) != expected_page:
+            return False, "", "", ""
+    except (TypeError, ValueError):
         return False, "", "", ""
     if rec.get("finish_reason") == "length":
         return False, "", "", ""
@@ -340,6 +363,25 @@ def _load_reader_json(
     return None
 
 
+def _existing_eligible_with(existing_engine: str, reader_key: str) -> bool:
+    """True only when *existing_engine* is a vision engine independent of *reader_key*.
+
+    Rejects non-vision PDF text-layer engines (``native``) and same-family pairings
+    (e.g. ``qwen`` with ``qwen3vl``, ``gemini`` with ``gemini``).
+    """
+    eng = existing_engine.strip().lower()
+    if not eng or eng in {"native", "pdf", "existing", "unknown"}:
+        return False
+    family_tokens = {
+        "qwen3vl": "qwen",
+        "gemini": "gemini",
+        "ocria": "ocria",
+        "lighton": "lighton",
+    }
+    tok = family_tokens.get(reader_key)
+    return not (tok and tok in eng)
+
+
 def verify_page_from_readings(
     doc_name: str,
     page_num: int,
@@ -353,15 +395,30 @@ def verify_page_from_readings(
     loaded: dict[str, tuple[str, str, str]] = {}
     for key in ("ocria", "lighton", "qwen3vl", "gemini"):
         rec = _load_reader_json(readings_dir, key, doc_name, page_num)
-        ok, raw, norm, model = _valid_reading(rec, checksum)
+        ok, raw, norm, model = _valid_reading(
+            rec,
+            expected_checksum=checksum,
+            expected_doc=doc_name,
+            expected_page=page_num,
+        )
         if ok:
             loaded[key] = (raw, norm, model or key)
 
     has_chart_or_fig = _sidecar_has_chart_or_figure(sidecar)
+    has_non_resolvable_distrust = any(
+        e.get("kind") in NON_RESOLVABLE_DISTRUST_KINDS for e in (sidecar.get("audit_events") or [])
+    )
     old_text = str((sidecar.get("winning_output") or {}).get("text") or "")
+    # Pages carrying row-binding / non-resolvable distrust must be replaced by two
+    # independent external vision readers, never cleared by matching the old text.
     existing_norm = (
         normalize_html_table_for_comparison(old_text)
-        if bucket == "unverified" and old_text.strip() and not carries_withheld_marker(old_text)
+        if (
+            bucket == "unverified"
+            and not has_non_resolvable_distrust
+            and old_text.strip()
+            and not carries_withheld_marker(old_text)
+        )
         else ""
     )
     existing_model = str((sidecar.get("winning_output") or {}).get("engine") or "existing")
@@ -425,7 +482,11 @@ def verify_page_from_readings(
                     reader_b_model=mb,
                     body_markdown=_clean_reading_for_ship(raw_c),
                 )
-        if existing_norm and _bi_agree(nc, existing_norm):
+        if (
+            existing_norm
+            and _existing_eligible_with(existing_model, "qwen3vl")
+            and _bi_agree(nc, existing_norm)
+        ):
             return VerifiedTableMatch(
                 tier="3d_existing_qwen3vl_agree",
                 winner_source="existing",
@@ -439,7 +500,7 @@ def verify_page_from_readings(
     # 4. Existing unverified page agrees with OCRia-1 or LightOnOCR-2 ($0)
     if existing_norm:
         for key in ("ocria", "lighton"):
-            if key in loaded:
+            if key in loaded and _existing_eligible_with(existing_model, key):
                 _rk, nk, mk = loaded[key]
                 if _bi_agree(nk, existing_norm):
                     return VerifiedTableMatch(
@@ -490,7 +551,7 @@ def verify_page_from_readings(
                 )
         if "ocria" in loaded:
             _raw_a, na, ma = loaded["ocria"]
-            if _subset_tables_match(na, ng):
+            if has_chart_or_fig and _subset_tables_match(na, ng):
                 return VerifiedTableMatch(
                     tier="5d_gemini_matches_ocria_real_tables",
                     winner_source="gemini",
@@ -499,7 +560,11 @@ def verify_page_from_readings(
                     reader_b_model=ma,
                     body_markdown=_clean_reading_for_ship(raw_g),
                 )
-        if existing_norm and _bi_agree(ng, existing_norm):
+        if (
+            existing_norm
+            and _existing_eligible_with(existing_model, "gemini")
+            and _bi_agree(ng, existing_norm)
+        ):
             return VerifiedTableMatch(
                 tier="5e_gemini_existing_agree",
                 winner_source="existing",
@@ -580,14 +645,19 @@ def _rebuild_page(
     engine_name = (
         str(old_win.get("engine") or "ocria") if match.keep_existing_body else match.winner_source
     )
-    candidate = PageOutput(
+    base_output = (
+        PageOutput.from_dict(old_win)
+        if isinstance(old_win, dict) and old_win
+        else PageOutput(page_num=page_num, text=body)
+    )
+    candidate = replace(
+        base_output,
         page_num=page_num,
         text=body,
         status=PageStatus.SUCCESS,
         engine=engine_name,
         failure_mode=FailureMode.NONE,
         audit_passed=True,
-        provider_id=str(old_win.get("provider_id") or ""),
         table_disputed="",
         table_unverifiable="",
         table_disputed_values=(),
@@ -625,6 +695,7 @@ def _rebuild_page(
             "tier": match.tier,
             "winner_pair": match.winner_pair,
             "winner_source": match.winner_source,
+            "two_vision_readers": not match.keep_existing_body,
             "reader_a_model": match.reader_a_model,
             "reader_b_model": match.reader_b_model,
             "prior_bucket": bucket,

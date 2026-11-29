@@ -72,6 +72,12 @@ _HTML_CHART_HALLUCINATION = """\
 </table>"""
 
 
+def _snapshot_tree(root: Path) -> dict[str, bytes]:
+    return {
+        str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()
+    }
+
+
 def _write_reading(
     readings_dir: Path,
     subdir: str,
@@ -81,19 +87,22 @@ def _write_reading(
     text: str,
     model: str,
     finish_reason: str = "stop",
-    checksum: str = "sha256:abc123",
+    checksum: str | None = "sha256:abc123",
+    record_doc: str | None = None,
+    record_page: int | None = None,
 ) -> None:
     d = readings_dir / subdir
     d.mkdir(parents=True, exist_ok=True)
-    rec = {
+    rec: dict[str, object] = {
         "png": f"{doc_name}__p{page_num:05d}.png",
-        "doc": doc_name,
-        "page": page_num,
-        "input_checksum": checksum,
+        "doc": doc_name if record_doc is None else record_doc,
+        "page": page_num if record_page is None else record_page,
         "model": model,
         "text": text,
         "finish_reason": finish_reason,
     }
+    if checksum is not None:
+        rec["input_checksum"] = checksum
     (d / f"{doc_name}__p{page_num:05d}.json").write_text(json.dumps(rec), encoding="utf-8")
 
 
@@ -227,11 +236,12 @@ def test_withheld_table_recovered_promotes_page_and_doc_with_dry_run_and_idempot
         readings, "out_lighton", doc_name, 1, text=_HTML_REAL_TABLE_EXPANDED, model="lighton-2"
     )
 
-    # 1. Dry-run (default) verifies without mutating a single file.
+    # 1. Dry-run (default) verifies without mutating a single byte anywhere under doc_dir.
+    before_dry = _snapshot_tree(doc_dir)
     dry_res = refinalize_document(doc_dir, readings, apply=False)
     assert len(dry_res) == 1 and dry_res[0].outcome == "verified"
     assert dry_res[0].after_status == "success"
-    assert (doc_dir / "pages" / "00001.md").read_text() == page_text
+    assert _snapshot_tree(doc_dir) == before_dry
     assert not (doc_dir / LOG_NAME).exists()
 
     # 2. Apply recovers the table and updates every artifact cleanly.
@@ -348,6 +358,10 @@ def test_non_table_clauses_and_figure_links_are_never_silently_dropped(tmp_path:
     assert sc["audit_passed"] is False
     assert [c["check"] for c in sc["verdict"]["clauses"]] == ["figure_text"]
 
+    trust = json.loads((doc_dir / "tables_trust.json").read_text())
+    assert trust["untrusted_pages"] == []
+    assert trust["resolved_by_escalation"] == [1]
+
     meta = json.loads((doc_dir / "metadata.json").read_text())
     assert meta["status"] == "partial"
     assert meta["tables"]["withheld"] == 0
@@ -355,7 +369,9 @@ def test_non_table_clauses_and_figure_links_are_never_silently_dropped(tmp_path:
     assert meta["tables"]["shipped_text"] == 1
 
 
-def test_fail_closed_on_disagreement_truncation_and_checksum_mismatch(tmp_path: Path) -> None:
+def test_fail_closed_on_disagreement_truncation_unclosed_checksum_and_identity(
+    tmp_path: Path,
+) -> None:
     doc_name = "fed-fail-closed"
     page_text = "[page 1 failed: unverifiable table — see image]"
     doc_dir = _make_finished_doc(
@@ -396,7 +412,7 @@ def test_fail_closed_on_disagreement_truncation_and_checksum_mismatch(tmp_path: 
     )
     assert refinalize_document(doc_dir, r2, apply=True)[0].outcome == "unresolved"
 
-    # 3. Checksum mismatch -> unresolved, untouched.
+    # 3. Checksum mismatch AND missing input_checksum -> unresolved, untouched.
     r3 = tmp_path / "r_chk"
     _write_reading(
         r3, "out_ocria", doc_name, 1, text=_HTML_REAL_TABLE, model="ocria-1", checksum="sha256:BAD"
@@ -411,7 +427,189 @@ def test_fail_closed_on_disagreement_truncation_and_checksum_mismatch(tmp_path: 
         checksum="sha256:abc123",
     )
     assert refinalize_document(doc_dir, r3, apply=True)[0].outcome == "unresolved"
+
+    r3b = tmp_path / "r_missing_chk"
+    _write_reading(
+        r3b, "out_ocria", doc_name, 1, text=_HTML_REAL_TABLE, model="ocria-1", checksum=None
+    )
+    _write_reading(
+        r3b,
+        "out_lighton",
+        doc_name,
+        1,
+        text=_HTML_REAL_TABLE_EXPANDED,
+        model="lighton-2",
+        checksum="sha256:abc123",
+    )
+    assert refinalize_document(doc_dir, r3b, apply=True)[0].outcome == "unresolved"
+
+    # 4. Unclosed HTML table markup -> unresolved, untouched.
+    r4 = tmp_path / "r_unclosed"
+    _write_reading(r4, "out_ocria", doc_name, 1, text=_HTML_REAL_TABLE, model="ocria-1")
+    _write_reading(
+        r4,
+        "out_lighton",
+        doc_name,
+        1,
+        text="<table><tr><td>PCE inflation</td><td>1.6</td><td>-0.1</td></tr>",
+        model="lighton-2",
+    )
+    assert refinalize_document(doc_dir, r4, apply=True)[0].outcome == "unresolved"
+
+    # 5. Misplaced reading (wrong doc or wrong page inside JSON) -> unresolved, untouched.
+    r5 = tmp_path / "r_wrong_doc"
+    _write_reading(
+        r5,
+        "out_ocria",
+        doc_name,
+        1,
+        text=_HTML_REAL_TABLE,
+        model="ocria-1",
+        record_doc="other-doc",
+    )
+    _write_reading(
+        r5, "out_lighton", doc_name, 1, text=_HTML_REAL_TABLE_EXPANDED, model="lighton-2"
+    )
+    assert refinalize_document(doc_dir, r5, apply=True)[0].outcome == "unresolved"
+
+    r6 = tmp_path / "r_wrong_page"
+    _write_reading(
+        r6,
+        "out_ocria",
+        doc_name,
+        1,
+        text=_HTML_REAL_TABLE,
+        model="ocria-1",
+        record_page=99,
+    )
+    _write_reading(
+        r6, "out_lighton", doc_name, 1, text=_HTML_REAL_TABLE_EXPANDED, model="lighton-2"
+    )
+    assert refinalize_document(doc_dir, r6, apply=True)[0].outcome == "unresolved"
+
+    # 6. Tier 5d subset match MUST fail closed when the page has no chart/figure evidence
+    #    (so Gemini omitting a second real table on a pure-table page is never accepted).
+    r7 = tmp_path / "r_5d_no_chart"
+    _write_reading(
+        r7,
+        "out_ocria",
+        doc_name,
+        1,
+        text=_HTML_REAL_TABLE + "\n\n" + _HTML_CHART_HALLUCINATION,
+        model="ocria-1",
+    )
+    _write_reading(
+        r7, "out_gemini", doc_name, 1, text=_HTML_REAL_TABLE_EXPANDED, model="gemini-4-hydrogen"
+    )
+    assert refinalize_document(doc_dir, r7, apply=True)[0].outcome == "unresolved"
     assert (doc_dir / "pages" / "00001.md").read_text() == page_text
+
+
+def test_existing_match_never_clears_binding_distrust_or_same_family_and_preserves_winner_metadata(
+    tmp_path: Path,
+) -> None:
+    """``existing+*`` must not clear ``NON_RESOLVABLE_DISTRUST_KINDS`` or pair a model with
+    its own family, and rebuilding ``winning_output`` must preserve existing winner metadata."""
+    doc_name = "fed-existing-guard"
+    existing_md = (
+        "> [page 1 unchecked: source_evidence=UNKNOWN; scope=table:1; reason=unverified]\n\n"
+        "| Series | 2000 |  |\n"
+        "|---|---|---|\n"
+        "|  | Q1 | Q2 |\n"
+        "| PCE inflation | 1.6 | -0.1 |\n"
+        "| Core PCE | 1.2 | -0.3 |"
+    )
+    doc_dir = _make_finished_doc(
+        tmp_path / "out",
+        doc_name,
+        page_text=existing_md,
+        status="warning",
+        failure_mode="none",
+        clauses=[
+            {
+                "check": "source_evidence",
+                "result": "UNKNOWN",
+                "scope": "table:1",
+                "reason": "unverified",
+            }
+        ],
+        audit_events=[
+            {"page_num": 1, "kind": "table_ladder_unverified", "data": {"table_id": "t0"}},
+            {"page_num": 1, "kind": "table_row_binding_unverifiable", "data": {"table_id": "t0"}},
+        ],
+        trust_reasons=["table_ladder_unverified", "table_row_binding_unverifiable"],
+        tables_meta={"shipped_text": 1, "verified_text": 0, "unverified_text": 1, "withheld": 0},
+    )
+    # Attach non-table metadata to winning_output to verify _rebuild_page preserves it.
+    sc_path = doc_dir / "pages" / "00001.json"
+    sc = json.loads(sc_path.read_text())
+    sc["winning_output"]["provider_id"] = "qwen3-vl-local"
+    sc["winning_output"]["provider_model"] = "qwen3-vl:30b-a3b-instruct"
+    sc["winning_output"]["audit_notes"] = ["retained-note"]
+    sc["winning_output"]["cost_usd"] = 0.012
+    sc_path.write_text(json.dumps(sc, indent=2), encoding="utf-8")
+
+    # 1. Single external reader matching existing text CANNOT clear row-binding distrust.
+    r_single = tmp_path / "r_single"
+    _write_reading(r_single, "out_ocria", doc_name, 1, text=_HTML_REAL_TABLE, model="ocria-1")
+    assert refinalize_document(doc_dir, r_single, apply=True)[0].outcome == "unresolved"
+
+    # 2. Same-family existing(qwen)+qwen3vl stays unresolved even without binding distrust,
+    #    whereas an independent external reader (ocria) DOES verify existing+ocria.
+    doc_same_family = _make_finished_doc(
+        tmp_path / "out_sf",
+        "fed-same-family",
+        page_text=existing_md,
+        status="warning",
+        failure_mode="none",
+        clauses=[
+            {
+                "check": "source_evidence",
+                "result": "UNKNOWN",
+                "scope": "table:1",
+                "reason": "unverified",
+            }
+        ],
+        audit_events=[
+            {"page_num": 1, "kind": "table_ladder_unverified", "data": {"table_id": "t0"}}
+        ],
+        trust_reasons=["table_ladder_unverified"],
+        tables_meta={"shipped_text": 1, "verified_text": 0, "unverified_text": 1, "withheld": 0},
+    )
+    r_sf = tmp_path / "r_sf"
+    _write_reading(
+        r_sf,
+        "out_qwen3vl",
+        "fed-same-family",
+        1,
+        text=_HTML_REAL_TABLE,
+        model="Qwen/Qwen3-VL-30B-A3B-Instruct",
+    )
+    assert refinalize_document(doc_same_family, r_sf, apply=True)[0].outcome == "unresolved"
+    r_indep = tmp_path / "r_indep"
+    _write_reading(
+        r_indep, "out_ocria", "fed-same-family", 1, text=_HTML_REAL_TABLE, model="ocria-1"
+    )
+    res_indep = refinalize_document(doc_same_family, r_indep, apply=True)
+    assert len(res_indep) == 1 and res_indep[0].outcome == "verified"
+    assert res_indep[0].tier == "4_existing_agrees"
+
+    # 3. Two independent vision readers DO recover the binding-distrust page AND preserve
+    #    non-table metadata from old winning_output.
+    r_two = tmp_path / "r_two"
+    _write_reading(r_two, "out_ocria", doc_name, 1, text=_HTML_REAL_TABLE, model="ocria-1")
+    _write_reading(
+        r_two, "out_lighton", doc_name, 1, text=_HTML_REAL_TABLE_EXPANDED, model="lighton-2"
+    )
+    res = refinalize_document(doc_dir, r_two, apply=True)
+    assert len(res) == 1 and res[0].outcome == "verified"
+    updated_sc = json.loads(sc_path.read_text())
+    win = updated_sc["winning_output"]
+    assert win["provider_id"] == "qwen3-vl-local"
+    assert win["provider_model"] == "qwen3-vl:30b-a3b-instruct"
+    assert win["audit_notes"] == ["retained-note"]
+    assert win["cost_usd"] == 0.012
+    assert json.loads((doc_dir / "tables_trust.json").read_text())["untrusted_pages"] == []
 
 
 def test_tables_trust_two_reader_verified_is_chronological_and_preserves_escalation_invariant() -> (
@@ -430,12 +628,32 @@ def test_tables_trust_two_reader_verified_is_chronological_and_preserves_escalat
     )
     assert esc_only.untrusted_pages == [1]
 
-    # Chronologically later table_two_reader_verified clears prior binding distrust.
+    # table_two_reader_verified WITHOUT two_vision_readers=True (e.g. existing+reader)
+    # must NOT clear NON_RESOLVABLE_DISTRUST_KINDS.
+    existing_only = build_tables_trust(
+        "doc.pdf",
+        [
+            AuditEvent(page_num=1, kind="table_row_binding_unverifiable"),
+            AuditEvent(
+                page_num=1,
+                kind=TABLE_TWO_READER_VERIFIED_KIND,
+                data={"two_vision_readers": False, "winner_source": "existing"},
+            ),
+        ],
+    )
+    assert existing_only.untrusted_pages == [1]
+
+    # Chronologically later table_two_reader_verified with two_vision_readers=True clears
+    # prior binding distrust.
     verified = build_tables_trust(
         "doc.pdf",
         [
             AuditEvent(page_num=1, kind="table_row_binding_unverifiable"),
-            AuditEvent(page_num=1, kind=TABLE_TWO_READER_VERIFIED_KIND),
+            AuditEvent(
+                page_num=1,
+                kind=TABLE_TWO_READER_VERIFIED_KIND,
+                data={"two_vision_readers": True},
+            ),
         ],
     )
     assert verified.untrusted_pages == []
@@ -444,7 +662,11 @@ def test_tables_trust_two_reader_verified_is_chronological_and_preserves_escalat
     later_distrust = build_tables_trust(
         "doc.pdf",
         [
-            AuditEvent(page_num=1, kind=TABLE_TWO_READER_VERIFIED_KIND),
+            AuditEvent(
+                page_num=1,
+                kind=TABLE_TWO_READER_VERIFIED_KIND,
+                data={"two_vision_readers": True},
+            ),
             AuditEvent(page_num=1, kind="table_row_binding_unverifiable"),
         ],
     )

@@ -622,8 +622,9 @@ def build_tables_trust(
         if kind not in RESOLVING_KINDS:
             continue
         page_num = getattr(event, "page_num", 0)
-        table_id = (getattr(event, "data", None) or {}).get("table_id")
-        if kind == TABLE_TWO_READER_VERIFIED_KIND:
+        event_data = getattr(event, "data", None) or {}
+        table_id = event_data.get("table_id")
+        if kind == TABLE_TWO_READER_VERIFIED_KIND and event_data.get("two_vision_readers") is True:
             two_reader_verified_last_idx[page_num] = idx
         if table_id is not None:
             resolved_table_last_idx[(page_num, str(table_id))] = idx
