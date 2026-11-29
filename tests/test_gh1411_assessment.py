@@ -28,3 +28,22 @@ def test_assessment_and_evidence_fail_closed(monkeypatch, scan_failed):
     )
     assert not layer_is_admissible_evidence(state)
     doc.close()
+
+
+def test_shape_refusal_reuses_scan_and_direct_call_scans(monkeypatch):
+    calls = []
+
+    def scan(page):
+        calls.append(page)
+        return NativeNumericDefectReport()
+
+    monkeypatch.setattr("socr.core.born_digital.detect_native_numeric_defects", scan)
+    with fitz.open() as doc:
+        page = doc.new_page()
+        page.insert_text((72, 72), "Short")
+        detector = BornDigitalDetector()
+        assessment = detector._assess_page(page, 1)
+        assert not assessment.is_born_digital
+        assert len(calls) == 1
+        detector._shape_refusal_layer_is_clean(page, "Short", (False, False))
+        assert len(calls) == 2

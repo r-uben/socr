@@ -1,5 +1,6 @@
 """Detached numeric signs must be found across PDF text blocks."""
 
+import os
 from pathlib import Path
 
 import fitz
@@ -135,8 +136,9 @@ def test_report_and_scan_failure():
     assert detect_native_numeric_defects(None).scan_failed
 
 
-REAL_PDF = Path(
-    "/Volumes/Main/Library/Databases/socr/inputs/fed/pdfs/fed-meetings-2015-2015-06-2015-06-17-tealbook-parta.pdf"
+REAL_PDF = (
+    Path(os.environ.get("SOCR_FED_PDF_DIR", "/Volumes/Main/Library/Databases/socr/inputs/fed/pdfs"))
+    / "fed-meetings-2015-2015-06-2015-06-17-tealbook-parta.pdf"
 )
 
 

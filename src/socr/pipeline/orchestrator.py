@@ -23088,16 +23088,21 @@ class UnifiedPipeline:
                     )
                 )
             for n in native_numeric_retained_pages:
-                from socr.core.native_numeric_events import native_numeric_retained_event
+                from socr.core.native_numeric_events import native_numeric_retained_event_fields
 
                 state.events[:] = [
                     event
                     for event in state.events
                     if not (event.page_num == n and event.kind == "native_numeric_defect_retained")
                 ]
+                detail, data = native_numeric_retained_event_fields(state.pages[n])
                 state.events.append(
-                    native_numeric_retained_event(
-                        n, state.pages[n], numeric_records[n].output.engine
+                    AuditEvent(
+                        page_num=n,
+                        kind="native_numeric_defect_retained",
+                        engine=numeric_records[n].output.engine,
+                        detail=detail,
+                        data=data,
                     )
                 )
             for n in flattened_table_pages:

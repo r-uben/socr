@@ -32,7 +32,10 @@ from socr.core.glyph_recovery import (
     count_minus_as_digit_hits,
 )
 from socr.core.native_paragraphs import page_paragraphs
-from socr.core.native_numeric_defects import detect_native_numeric_defects
+from socr.core.native_numeric_defects import (
+    NativeNumericDefectReport,
+    detect_native_numeric_defects,
+)
 from socr.core.pdf import apply_glyph_recovery, open_pdf
 
 logger = logging.getLogger(__name__)
@@ -3848,6 +3851,7 @@ class BornDigitalDetector:
         # raise between the two leaves the value on ``self`` for the next caller, and
         # ``dominant_text_direction`` above is not inside the guard.
         self._prior_ocr_this_page = prior_ocr
+        self._numeric_defects_this_page = numeric_defects
         assessment = self._assess_page_signals(page, page_num, direction)
         assessment.dominant_text_direction = direction
         assessment.native_numeric_defects = numeric_defects.to_dicts()
@@ -3950,6 +3954,7 @@ class BornDigitalDetector:
         raw_text: str,
         prior_ocr: tuple[bool, bool],
         direction: tuple[float, float] = (0.0, 0.0),
+        numeric_defects: NativeNumericDefectReport | None = None,
     ) -> bool:
         """#1270 class 3: after a SHAPE refusal, did every check the refusal skipped pass?
 
@@ -3973,7 +3978,8 @@ class BornDigitalDetector:
         try:
             if prior_ocr[0] or prior_ocr[1]:
                 return False
-            numeric_defects = detect_native_numeric_defects(page)
+            if numeric_defects is None:
+                numeric_defects = detect_native_numeric_defects(page)
             if numeric_defects.has_unresolved or numeric_defects.scan_failed:
                 return False
             # A scan is a raster that fills the page and a layer baked over it (GH-35-FU): the
@@ -4030,6 +4036,7 @@ class BornDigitalDetector:
         # caller that did not come through ``_assess_page`` gets a fresh call, so the
         # predicate still runs exactly once per page either way.
         prior_ocr = self.__dict__.pop("_prior_ocr_this_page", None)
+        numeric_defects = self.__dict__.pop("_numeric_defects_this_page", None)
         if prior_ocr is None:
             prior_ocr = self._assess_prior_ocr_layer(page)
 
@@ -4098,7 +4105,7 @@ class BornDigitalDetector:
                 has_math_font_typesetting=has_math_font_typesetting,
                 notes=notes,
                 layer_refused_for_shape_alone=self._shape_refusal_layer_is_clean(
-                    page, raw_text, prior_ocr, direction
+                    page, raw_text, prior_ocr, direction, numeric_defects
                 ),
             )
 
@@ -4252,7 +4259,7 @@ class BornDigitalDetector:
                 has_math_font_typesetting=has_math_font_typesetting,
                 notes=notes,
                 layer_refused_for_shape_alone=self._shape_refusal_layer_is_clean(
-                    page, raw_text, prior_ocr, direction
+                    page, raw_text, prior_ocr, direction, numeric_defects
                 ),
                 # The checks below this return would have passed: spacing is the only doubt.
                 refused_for_spacing_alone=(
@@ -4280,7 +4287,7 @@ class BornDigitalDetector:
                 has_math_font_typesetting=has_math_font_typesetting,
                 notes=notes,
                 layer_refused_for_shape_alone=self._shape_refusal_layer_is_clean(
-                    page, raw_text, prior_ocr, direction
+                    page, raw_text, prior_ocr, direction, numeric_defects
                 ),
             )
 
@@ -4301,7 +4308,7 @@ class BornDigitalDetector:
                 has_math_font_typesetting=has_math_font_typesetting,
                 notes=notes,
                 layer_refused_for_shape_alone=self._shape_refusal_layer_is_clean(
-                    page, raw_text, prior_ocr, direction
+                    page, raw_text, prior_ocr, direction, numeric_defects
                 ),
             )
 

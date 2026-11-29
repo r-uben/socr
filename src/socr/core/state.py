@@ -77,7 +77,8 @@ def layer_is_admissible_evidence(ps) -> bool:
     geometry, and a correct ``-350`` withheld because the layer had dropped the minus.
 
     Takes the UNION (``prior_ocr_layer_suspect``, scan-failed included): "unknown" is not
-    a reason to trust the words either. Refusing evidence is never destructive -- the
+    a reason to trust the words either. Unresolved native numeric defects and failed
+    numeric scans likewise make the layer inadmissible. Refusing evidence is never destructive -- the
     consumer behaves exactly as it does on a page with NO text layer, which is the state
     every one of them already handles, so each abstains into a path it already has.
 

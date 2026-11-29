@@ -400,10 +400,11 @@ def _updated_sidecar(sidecar: dict, record) -> dict:
         for e in sidecar.get("audit_events") or ()
         if e.get("kind") not in _FLOOR_EVENT_KINDS | _ENDING_EVENT_KINDS
     ]
-    # The two events a fresh run writes for this ending, in the order it writes them: the
+    # The events a fresh run writes for this ending, in the order it writes them: the
     # page needed a reading, one ran and did not pass, and the page shipped its own
     # (masked) layer; and that layer is an earlier OCR run. The second names the engine
-    # of the page's best attempt, which on an exact case is its one attempt.
+    # of the page's best attempt, which on an exact case is its one attempt. A retained
+    # native numeric defect adds its own event when the finalized verdict contains it.
     attempt_engine = (sidecar.get("attempts_summary") or [{}])[0].get("engine") or "native"
     if sidecar.get("needs_ocr_enhancement"):
         events.append(
