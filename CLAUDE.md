@@ -83,7 +83,7 @@ pages, audits quality, and falls back. One control loop: the
 - **Offline re-finalizers (`src/socr/refinalize/`):** standalone CLI tools (`socr-refinalize-*`
   in `pyproject.toml`) that update finished run directories without re-running OCR:
   `own_text.py`, `point_drops.py`, `prior_ocr.py`, `unshipped_figures.py`, `boilerplate.py`,
-  and `second_reader.py`, sharing atomic I/O and table-recount helpers in
+  `second_reader.py`, and `tables.py`, sharing atomic I/O and table-recount helpers in
   `src/socr/refinalize/__init__.py`. Runtime packages under `src/socr/` must never import
   `socr.refinalize` (enforced by `tests/test_package_layering.py`).
 - Non-agentic paths (single-engine / multi-engine / consensus / repair) stay phase-major.

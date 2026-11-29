@@ -55,6 +55,13 @@ from socr.tables.source_evidence import LABEL_UNVERIFIED_KIND
 #
 # Same rule as excluding ``dualpass_patched``: a resolved disagreement is not
 # distrust. It only arrives later in the pipeline.
+#: Audit event emitted when two independent vision readers agree bidirectionally
+#: on a page's tables (e.g. via ``socr-refinalize-tables``). Resolves prior
+#: value/structure table-distrust events chronologically; NEVER clears
+#: ``NON_RESOLVABLE_DISTRUST_KINDS`` (such as row-label binding doubts, which
+#: value-only agreement cannot verify).
+TABLE_TWO_READER_VERIFIED_KIND: str = "table_two_reader_verified"
+
 RESOLVING_KINDS: frozenset[str] = frozenset(
     {
         "table_escalation_accepted",
@@ -74,16 +81,20 @@ RESOLVING_KINDS: frozenset[str] = frozenset(
         # summary, if ever wanted, needs its own distinct kind and its own
         # test, not a piggyback on optional ``table_id``.
         "table_ladder_accepted",
+        TABLE_TWO_READER_VERIFIED_KIND,
     }
 )
 
 # Resolving kinds that keep the legacy whole-page-clear behavior when they
 # carry no ``table_id`` (see ``build_tables_trust``). Deliberately a strict
 # allowlist, not "every kind not otherwise scoped": ``table_escalation_accepted``
-# is the only kind with a real emit site that never carries ``table_id`` and
-# was always page-wide by design. New resolving kinds default to no table_id
-# meaning no-op, not whole-page -- opt IN to whole-page semantics here.
-WHOLE_PAGE_RESOLVING_KINDS: frozenset[str] = frozenset({"table_escalation_accepted"})
+# is the only live-run kind with a real emit site that never carries ``table_id``
+# and was always page-wide by design; ``table_two_reader_verified`` verifies all
+# tables on the page via bidirectional two-reader consensus. New resolving kinds
+# default to no table_id meaning no-op, not whole-page -- opt IN explicitly here.
+WHOLE_PAGE_RESOLVING_KINDS: frozenset[str] = frozenset(
+    {"table_escalation_accepted", TABLE_TWO_READER_VERIFIED_KIND}
+)
 
 TABLE_DISTRUST_KINDS: frozenset[str] = frozenset(
     {

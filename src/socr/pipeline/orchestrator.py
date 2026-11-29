@@ -741,6 +741,11 @@ _RESUME_REPLAYED: dict[str, str] = {
         "GH-96: emitted by _escalate_table_page, which a terminal resumed page skips; "
         "in RESOLVING_KINDS so dropping it un-resolves an escalated page on resume"
     ),
+    "table_two_reader_verified": (
+        "emitted by socr-refinalize-tables when two independent vision readers agree "
+        "bidirectionally on a page's tables; in RESOLVING_KINDS so dropping it un-verifies "
+        "a refinalized page on resume"
+    ),
     "chart_table_arbitration": (
         "GH-150 B1: emitted inside the page loop when chart+table arbitration decides lane "
         "ownership; a terminal resumed page skips that step"
@@ -24705,6 +24710,8 @@ class UnifiedPipeline:
             run_extras: dict = {}
             if self.ran_without:
                 run_extras["ran_without"] = list(self.ran_without)
+            if self.config.native_only:
+                run_extras["native_only"] = True
             doc_extras = dict(run_extras)
             if state.table_counts is not None:
                 doc_extras["tables"] = dict(state.table_counts)
