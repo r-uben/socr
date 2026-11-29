@@ -24710,6 +24710,8 @@ class UnifiedPipeline:
             run_extras: dict = {}
             if self.ran_without:
                 run_extras["ran_without"] = list(self.ran_without)
+            if self.config.native_only:
+                run_extras["native_only"] = True
             doc_extras = dict(run_extras)
             if state.table_counts is not None:
                 doc_extras["tables"] = dict(state.table_counts)

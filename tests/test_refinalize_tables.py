@@ -407,11 +407,80 @@ def test_non_table_clauses_and_failure_modes_are_never_restamped_success(tmp_pat
     _write_reading(
         r_c, "out_lighton", "fed-non-table-fm", 1, text=_HTML_REAL_TABLE_EXPANDED, model="lighton-2"
     )
-    refinalize_document(doc_c, r_c, apply=True)
+    res_c = refinalize_document(doc_c, r_c, apply=True)
+    assert len(res_c) == 1 and res_c[0].outcome == "verified"
+    assert "| PCE inflation | 1.6 | -0.1 |" in (doc_c / "pages" / "00001.md").read_text()
     sc_c = json.loads((doc_c / "pages" / "00001.json").read_text())
     assert sc_c["status"] == "error"
     assert sc_c["failure_mode"] == "hallucination"
     assert sc_c["audit_passed"] is False
+
+    # Case D: unrecognized failure_mode fails closed (never mapped to NONE / SUCCESS).
+    doc_d = _make_finished_doc(
+        tmp_path / "out_d",
+        "fed-unknown-fm",
+        page_text="[page 1 failed: unverifiable table — see image]",
+        status="warning",
+        failure_mode="future_non_table_fault",
+        clauses=[],
+        audit_events=[{"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}}],
+        trust_reasons=["table_ladder_withheld"],
+    )
+    r_d = tmp_path / "r_d"
+    _write_reading(r_d, "out_ocria", "fed-unknown-fm", 1, text=_HTML_REAL_TABLE, model="ocria-1")
+    _write_reading(
+        r_d, "out_lighton", "fed-unknown-fm", 1, text=_HTML_REAL_TABLE_EXPANDED, model="lighton-2"
+    )
+    res_d = refinalize_document(doc_d, r_d, apply=True)
+    assert len(res_d) == 1 and res_d[0].outcome == "verified"
+    sc_d = json.loads((doc_d / "pages" / "00001.json").read_text())
+    assert sc_d["status"] != "success"
+    assert sc_d["failure_mode"] != "none"
+    assert sc_d["audit_passed"] is False
+
+
+def test_table_label_unverified_survives_replacement_and_stays_untrusted(tmp_path: Path) -> None:
+    """Value-only two-reader agreement never compares table labels, so ``Check.TABLE_LABEL``,
+    ``table_label_unverified``, and ``source_evidence_table_label_unverified`` MUST survive
+    on a replacement page."""
+    doc_dir = _make_finished_doc(
+        tmp_path / "out_lbl",
+        "fed-label-unverified",
+        page_text="[page 1 failed: unverifiable table — see image]",
+        status="error",
+        failure_mode="table_withheld",
+        clauses=[
+            {"check": "table_structure", "result": "FAIL", "scope": "table", "reason": "withheld"},
+            {"check": "table_label", "result": "UNKNOWN", "scope": "table", "reason": "unverified"},
+        ],
+        audit_events=[
+            {"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}},
+            {"page_num": 1, "kind": "source_evidence_table_label_unverified", "data": {}},
+        ],
+        trust_reasons=["table_ladder_withheld", "source_evidence_table_label_unverified"],
+        extra_win={"table_label_unverified": "unconfirmed row label"},
+    )
+    r_lbl = tmp_path / "r_lbl"
+    _write_reading(
+        r_lbl, "out_ocria", "fed-label-unverified", 1, text=_HTML_REAL_TABLE, model="ocria-1"
+    )
+    _write_reading(
+        r_lbl,
+        "out_lighton",
+        "fed-label-unverified",
+        1,
+        text=_HTML_REAL_TABLE_EXPANDED,
+        model="lighton-2",
+    )
+    res = refinalize_document(doc_dir, r_lbl, apply=True)
+    assert len(res) == 1 and res[0].outcome == "verified"
+    sc = json.loads((doc_dir / "pages" / "00001.json").read_text())
+    assert sc["winning_output"]["table_label_unverified"] == "unconfirmed row label"
+    assert [c["check"] for c in sc["verdict"]["clauses"]] == ["table_label"]
+    assert sc["audit_passed"] is False
+    assert "table_label=UNKNOWN" in (doc_dir / "pages" / "00001.md").read_text()
+    assert json.loads((doc_dir / "tables_trust.json").read_text())["untrusted_pages"] == [1]
+    assert json.loads((doc_dir / "metadata.json").read_text())["status"] == "partial"
 
 
 def test_non_resolvable_distrust_never_cleared_and_page_stays_marked(tmp_path: Path) -> None:
@@ -601,10 +670,11 @@ def test_lost_tables_and_extra_tables_fail_closed(tmp_path: Path) -> None:
     assert refinalize_document(doc_fig, r_fig_gem, apply=True)[0].outcome == "unresolved"
 
 
-def test_unverified_page_prose_footnote_and_math_coverage_guard(tmp_path: Path) -> None:
-    """Whole-page replacement must fail closed when non-table prose, footnote numbers, or
-    LaTeX math blocks from the existing page are lost, and succeed while preserving winner
-    metadata when all non-table content survives."""
+def test_unverified_splicing_and_two_way_withheld_prose_corroboration(tmp_path: Path) -> None:
+    """Unverified pages splice ONLY the verified table block(s) into the existing body so
+    prose, footnotes, equations, and winner metadata survive byte-for-byte; withheld pages
+    require exact two-way non-table corroboration (zero dropped words, zero hallucinated
+    prose or numbers)."""
     prose_block = (
         "Consumer spending decelerated sharply in the fourth quarter following tighter credit "
         "conditions and lower household wealth. "
@@ -639,69 +709,115 @@ def test_unverified_page_prose_footnote_and_math_coverage_guard(tmp_path: Path) 
         },
     )
 
-    # 1. Both VLMs drop prose/footnote/math -> MUST fail closed!
-    r_drop_prose = tmp_path / "r_drop_prose"
+    # 1. Unverified page: even when both VLMs emit ONLY the table (no prose/math),
+    #    splicing keeps 100% of existing prose, footnote 42.5, equation, AND winner metadata!
+    r_splice = tmp_path / "r_splice"
     _write_reading(
-        r_drop_prose, "out_ocria", "fed-prose-guard", 1, text=_HTML_REAL_TABLE, model="ocria-1"
+        r_splice, "out_ocria", "fed-prose-guard", 1, text=_HTML_REAL_TABLE, model="ocria-1"
     )
     _write_reading(
-        r_drop_prose,
+        r_splice,
         "out_lighton",
         "fed-prose-guard",
         1,
         text=_HTML_REAL_TABLE_EXPANDED,
         model="lighton-2",
     )
-    assert refinalize_document(doc_dir, r_drop_prose, apply=True)[0].outcome == "unresolved"
-
-    # 2. Both VLMs keep prose & footnote number but drop equation -> MUST fail closed!
-    prose_no_eq = prose_block.split("$$")[0].strip()
-    r_drop_eq = tmp_path / "r_drop_eq"
-    _write_reading(
-        r_drop_eq,
-        "out_ocria",
-        "fed-prose-guard",
-        1,
-        text=_HTML_REAL_TABLE + "\n\n" + prose_no_eq,
-        model="ocria-1",
-    )
-    _write_reading(
-        r_drop_eq,
-        "out_lighton",
-        "fed-prose-guard",
-        1,
-        text=_HTML_REAL_TABLE_EXPANDED + "\n\n" + prose_no_eq,
-        model="lighton-2",
-    )
-    assert refinalize_document(doc_dir, r_drop_eq, apply=True)[0].outcome == "unresolved"
-
-    # 3. Both VLMs preserve prose, footnote number, AND equation -> verified + metadata kept!
-    r_full = tmp_path / "r_full"
-    _write_reading(
-        r_full,
-        "out_ocria",
-        "fed-prose-guard",
-        1,
-        text=_HTML_REAL_TABLE + "\n\n" + prose_block,
-        model="ocria-1",
-    )
-    _write_reading(
-        r_full,
-        "out_lighton",
-        "fed-prose-guard",
-        1,
-        text=_HTML_REAL_TABLE_EXPANDED + "\n\n" + prose_block,
-        model="lighton-2",
-    )
-    res = refinalize_document(doc_dir, r_full, apply=True)
+    res = refinalize_document(doc_dir, r_splice, apply=True)
     assert len(res) == 1 and res[0].outcome == "verified"
+    spliced_md = (doc_dir / "pages" / "00001.md").read_text()
+    assert prose_block in spliced_md
+    assert "| PCE inflation | 1.6 | -0.1 |" in spliced_md
+    assert "source_evidence=UNKNOWN" not in spliced_md
     win = json.loads((doc_dir / "pages" / "00001.json").read_text())["winning_output"]
     assert win["provider_id"] == "local-vlm"
     assert win["audit_notes"] == ["retained-note"]
     assert win["cost_usd"] == 0.012
 
+    # 2. Withheld page: reader A hallucinates an extra non-table number OR prose sentence
+    #    that partner B did not read -> MUST fail closed!
+    doc_wh = _make_finished_doc(
+        tmp_path / "out_wh",
+        "fed-wh-prose",
+        page_text="[page 1 failed: unverifiable table — see image]",
+        status="error",
+        failure_mode="table_withheld",
+        clauses=[],
+        audit_events=[{"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}}],
+        trust_reasons=["table_ladder_withheld"],
+    )
+    r_halluc_num = tmp_path / "r_halluc_num"
+    _write_reading(
+        r_halluc_num,
+        "out_ocria",
+        "fed-wh-prose",
+        1,
+        text=_HTML_REAL_TABLE + "\n\nNote: revised by 99.5 percent.",
+        model="ocria-1",
+    )
+    _write_reading(
+        r_halluc_num,
+        "out_lighton",
+        "fed-wh-prose",
+        1,
+        text=_HTML_REAL_TABLE_EXPANDED,
+        model="lighton-2",
+    )
+    assert refinalize_document(doc_wh, r_halluc_num, apply=True)[0].outcome == "unresolved"
 
-def test_fail_closed_identity_independence_and_native_only(tmp_path: Path) -> None:
+    r_halluc_word = tmp_path / "r_halluc_word"
+    _write_reading(
+        r_halluc_word,
+        "out_ocria",
+        "fed-wh-prose",
+        1,
+        text=_HTML_REAL_TABLE + "\n\nFabricated commentary about inflation.",
+        model="ocria-1",
+    )
+    _write_reading(
+        r_halluc_word,
+        "out_lighton",
+        "fed-wh-prose",
+        1,
+        text=_HTML_REAL_TABLE_EXPANDED,
+        model="lighton-2",
+    )
+    assert refinalize_document(doc_wh, r_halluc_word, apply=True)[0].outcome == "unresolved"
+
+    # 3. Regional withheld page carrying existing prose: dropping even ONE 4+-letter word
+    #    ("decelerated") from existing prose MUST fail closed (zero silent word loss).
+    doc_reg = _make_finished_doc(
+        tmp_path / "out_reg",
+        "fed-reg-wh",
+        page_text="[page 1 failed: unverifiable table — see image]\n\n" + prose_block,
+        status="error",
+        failure_mode="table_withheld",
+        clauses=[],
+        audit_events=[{"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}}],
+        trust_reasons=["table_ladder_withheld"],
+    )
+    dropped_one_word = prose_block.replace("decelerated ", "")
+    r_drop_one = tmp_path / "r_drop_one"
+    _write_reading(
+        r_drop_one,
+        "out_ocria",
+        "fed-reg-wh",
+        1,
+        text=_HTML_REAL_TABLE + "\n\n" + dropped_one_word,
+        model="ocria-1",
+    )
+    _write_reading(
+        r_drop_one,
+        "out_lighton",
+        "fed-reg-wh",
+        1,
+        text=_HTML_REAL_TABLE_EXPANDED + "\n\n" + dropped_one_word,
+        model="lighton-2",
+    )
+    assert refinalize_document(doc_reg, r_drop_one, apply=True)[0].outcome == "unresolved"
+
+
+def test_fail_closed_identity_independence_and_native_only(tmp_path: Path, monkeypatch) -> None:
     """Enforces checksum, doc/page identity, truncation, unclosed markup, strict model
     independence, vision-engine allowlist, and ``--native-only`` skip."""
     doc_name = "fed-fail-closed"
@@ -761,6 +877,7 @@ def test_fail_closed_identity_independence_and_native_only(tmp_path: Path) -> No
                 "out_qwen3vl",
                 "Qwen/Qwen3-VL-30B-A3B-Instruct",
             ),
+            ("qwen", "", "out_ocria", "llamaindex/OCRia-1"),
             ("qwen", "", "out_qwen3vl", "Qwen/Qwen3-VL-30B-A3B-Instruct"),
             ("gemini", "", "out_gemini", "gemini-4-hydrogen"),
         ]
@@ -791,7 +908,23 @@ def test_fail_closed_identity_independence_and_native_only(tmp_path: Path) -> No
         )
         assert refinalize_document(d_ex, r_ex, apply=True)[0].outcome == "unresolved", (eng, pmodel)
 
-    # --native-only documents are skipped and counted under skipped.
+    # OCRia-1 (Qwen3.5 base) + Qwen3-VL share the Qwen base family -> MUST stay unresolved.
+    r_ocria_qwen = tmp_path / "r_ocria_qwen"
+    _write_reading(
+        r_ocria_qwen, "out_ocria", doc_name, 1, text=_HTML_REAL_TABLE, model="llamaindex/OCRia-1"
+    )
+    _write_reading(
+        r_ocria_qwen,
+        "out_qwen3vl",
+        doc_name,
+        1,
+        text=_HTML_REAL_TABLE_EXPANDED,
+        model="Qwen/Qwen3-VL-30B-A3B-Instruct",
+    )
+    assert refinalize_document(doc_dir, r_ocria_qwen, apply=True)[0].outcome == "unresolved"
+
+    # --native-only documents are skipped whether flagged by metadata["native_only"] (as
+    # written by UnifiedPipeline under --native-only) or by native_only_table_distrusted.
     doc_no = _make_finished_doc(
         tmp_path / "out_native_only",
         "fed-native-only",
@@ -812,6 +945,46 @@ def test_fail_closed_identity_independence_and_native_only(tmp_path: Path) -> No
     skipped: Counter = Counter()
     assert refinalize_document(doc_no, r_no, apply=True, skipped=skipped) == []
     assert skipped["document was run with --native-only"] == 1
+
+    # Pin real pipeline --native-only metadata write + refinalize skip end-to-end.
+    import fitz
+
+    from socr.core.config import EngineType, PipelineConfig
+    from socr.pipeline.orchestrator import UnifiedPipeline
+
+    pdf_path = tmp_path / "native_only_sample.pdf"
+    pdf_doc = fitz.open()
+    pg = pdf_doc.new_page()
+    pg.insert_text((72, 72), "Simple native-only page with clean born-digital text.")
+    pdf_doc.save(str(pdf_path))
+    pdf_doc.close()
+
+    no_out = tmp_path / "native_only_run"
+    pipeline = UnifiedPipeline(
+        PipelineConfig(
+            primary_engine=EngineType.GEMINI,
+            judge_backend="heuristic",
+            native_only=True,
+            quiet=True,
+        )
+    )
+    monkeypatch.setattr(pipeline, "_available_engines_for_agentic", lambda: [])
+    monkeypatch.setattr(pipeline, "_resolve_judge_model", lambda: "")
+    pipeline.process(pdf_path, no_out)
+    run_doc_dir = no_out / "native_only_sample"
+    run_meta = json.loads((run_doc_dir / "metadata.json").read_text())
+    assert run_meta.get("native_only") is True
+    # Force a withheld count so the fast-skip does not mask the --native-only check.
+    run_meta["tables"] = {
+        "shipped_text": 0,
+        "verified_text": 0,
+        "unverified_text": 0,
+        "withheld": 1,
+    }
+    (run_doc_dir / "metadata.json").write_text(json.dumps(run_meta, indent=2), encoding="utf-8")
+    skipped_real: Counter = Counter()
+    assert refinalize_document(run_doc_dir, r_no, apply=True, skipped=skipped_real) == []
+    assert skipped_real["document was run with --native-only"] == 1
 
 
 def test_medium_guards_partial_pages_event_order_ditto_and_nested_lookup(tmp_path: Path) -> None:
@@ -906,7 +1079,7 @@ def test_medium_guards_partial_pages_event_order_ditto_and_nested_lookup(tmp_pat
         extra_win={"table_ditto_columns": ["col1"]},
     )
     r_ditto = tmp_path / "r_ditto"
-    _write_reading(r_ditto, "out_ocria", "fed-ditto", 1, text=_HTML_REAL_TABLE, model="ocria-1")
+    _write_reading(r_ditto, "out_lighton", "fed-ditto", 1, text=_HTML_REAL_TABLE, model="lighton-2")
     res_d = refinalize_document(doc_ditto, r_ditto, apply=True)
     assert len(res_d) == 1 and res_d[0].outcome == "verified"
     assert json.loads((doc_ditto / "tables_trust.json").read_text())["untrusted_pages"] == [1]
@@ -947,14 +1120,8 @@ def test_medium_guards_partial_pages_event_order_ditto_and_nested_lookup(tmp_pat
 
 
 def test_all_active_tiers_and_cli_dry_run(tmp_path: Path, capsys) -> None:
-    """Pins tiers 3a, 3b, 3d, 4, 5a, 5b, 5c, 5e and CLI dry-run default."""
+    """Pins tiers 3b, 3d, 4, 5a, 5b, 5c, 5e and CLI dry-run default."""
     tier_specs = [
-        (
-            "3a_ocria_qwen3vl_agree",
-            "withheld",
-            "qwen",
-            [("out_ocria", "ocria-1"), ("out_qwen3vl", "qwen3-vl-30b")],
-        ),
         (
             "3b_lighton_qwen3vl_agree",
             "withheld",
@@ -962,7 +1129,7 @@ def test_all_active_tiers_and_cli_dry_run(tmp_path: Path, capsys) -> None:
             [("out_lighton", "lighton-2"), ("out_qwen3vl", "qwen3-vl-30b")],
         ),
         ("3d_existing_qwen3vl_agree", "unverified", "gemini", [("out_qwen3vl", "qwen3-vl-30b")]),
-        ("4_existing_agrees", "unverified", "qwen", [("out_ocria", "ocria-1")]),
+        ("4_existing_agrees", "unverified", "qwen", [("out_lighton", "lighton-2")]),
         (
             "5a_gemini_ocria_agree",
             "withheld",

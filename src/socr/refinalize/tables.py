@@ -115,13 +115,13 @@ READER_SUBDIRS: dict[str, str] = {
 #: verification settles. Page-wide checks (``page_judge``, ``prior_ocr_layer``,
 #: ``text_layer_numbers``, ``text_layer_drops``, ``reading_dispute``, ``unknown``,
 #: ``figure_text``, ``chart_region``, ``text_layer_words``, ``native_glyphs``, etc.)
-#: are NEVER cleared by table verification.
+#: AND label checks (``table_label``, since value-only comparison never compares
+#: labels) are NEVER cleared by table verification.
 _TABLE_VERIFIED_CHECKS: frozenset[Check] = frozenset(
     {
         Check.SOURCE_EVIDENCE,
         Check.TABLE_STRUCTURE,
         Check.NATIVE_TABLE_VERIFIER,
-        Check.TABLE_LABEL,
     }
 )
 
@@ -164,28 +164,25 @@ _PURE_VISION_ENGINES: frozenset[str] = frozenset(
     }
 )
 
-#: Known model-family tokens used to reject same-family pairings (e.g. local Qwen3-VL
-#: agreeing with HPC Qwen3-VL, or Gemini Flash agreeing with Gemini 4).
-_MODEL_FAMILY_TOKENS: tuple[str, ...] = (
-    "qwen",
-    "gemini",
-    "ocria",
-    "lighton",
-    "deepseek",
-    "mistral",
-    "gemma",
-    "glm",
-    "claude",
-    "gpt",
-    "openai",
+#: Canonical base-model family map used to enforce genuine reader independence.
+#: Base architectures verified from HuggingFace ``config.json``:
+#:   * ``llamaindex/OCRia-1`` uses ``Qwen3_5ForConditionalGeneration`` (Qwen 3.5 VLM),
+#:     so ``ocria`` and ``qwen`` share base family ``"qwen"`` and are NOT independent.
+#:   * ``lightonai/LightOnOCR-2-1B`` uses ``LightOnOCRForConditionalGeneration``
+#:     (``model_type="mistral3"`` Pixtral-style vision encoder, trained by LightOn).
+_MODEL_FAMILY_MAP: tuple[tuple[str, str], ...] = (
+    ("ocria", "qwen"),
+    ("qwen", "qwen"),
+    ("lighton", "lighton"),
+    ("gemini", "gemini"),
+    ("deepseek", "deepseek"),
+    ("mistral", "mistral"),
+    ("gemma", "gemma"),
+    ("glm", "glm"),
+    ("claude", "claude"),
+    ("gpt", "openai"),
+    ("openai", "openai"),
 )
-
-#: Minimum multiset coverage of 4+-letter non-table prose/footnote words required before
-#: a whole-page VLM reading may replace an existing page that already carries prose.
-_MIN_NON_TABLE_WORD_COVERAGE: float = 0.90
-#: Minimum alphabetic word count below which non-table text (without numbers/math) is
-#: treated as a pure placeholder/header page rather than substantive prose.
-_MIN_PROSE_WORDS_FOR_COVERAGE: int = 5
 
 _IMAGE_REF_RE = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
 _FURNITURE_BLOCK_RE = re.compile(
@@ -231,13 +228,13 @@ class PageRecoveryResult:
 
 
 def _model_family(identity: str) -> str:
-    """Return canonical vendor/model family token for *identity*, or normalized lowercase."""
+    """Return canonical base-model family for *identity*, or normalized lowercase."""
     low = identity.strip().lower()
     if not low:
         return ""
-    for tok in _MODEL_FAMILY_TOKENS:
+    for tok, family in _MODEL_FAMILY_MAP:
         if tok in low:
-            return tok
+            return family
     return low
 
 
@@ -404,35 +401,105 @@ def _extract_non_table_text(text: str, page_num: int) -> str:
     return "\n".join(kept_lines)
 
 
-def _preserves_non_table_content(old_text: str, new_body: str, page_num: int) -> bool:
-    """True when *new_body* preserves non-table prose, footnote numbers, and math equations
-    present on the existing page (prevents silent wholesale content loss on replacement)."""
+def _find_table_spans(text: str) -> list[tuple[int, int]]:
+    """Return non-overlapping ``(start, end)`` spans of HTML ``<table>`` and Markdown
+    pipe-table blocks in *text*, sorted in document order."""
+    html_spans = [(m.start(), m.end()) for m in _HTML_TABLE_RE.finditer(text)]
+    spans: list[tuple[int, int]] = list(html_spans)
+
+    def _overlaps_html(s: int, e: int) -> bool:
+        return any(not (e <= hs or s >= he) for hs, he in html_spans)
+
+    cur_start: int | None = None
+    cur_end = 0
+    cur_lines = 0
+    pos = 0
+    for line in text.splitlines(keepends=True):
+        line_end = pos + len(line)
+        s = line.strip()
+        is_pipe = s.startswith("|") and s.count("|") >= 2 and not _overlaps_html(pos, line_end)
+        if is_pipe:
+            if cur_start is None:
+                cur_start = pos
+            cur_end = line_end
+            cur_lines += 1
+        else:
+            if cur_start is not None and cur_lines >= 2:
+                spans.append((cur_start, cur_end))
+            cur_start = None
+            cur_lines = 0
+        pos = line_end
+    if cur_start is not None and cur_lines >= 2:
+        spans.append((cur_start, cur_end))
+    return sorted(spans)
+
+
+def _splice_tables_into_existing(old_text: str, new_body: str, page_num: int) -> str | None:
+    """Replace ONLY the table span(s) in *old_text* with the verified table block(s) from
+    *new_body*, leaving all existing prose, footnotes, equations, and figure links
+    byte-for-byte untouched. Returns ``None`` if table block counts do not match 1-to-1."""
+    stripped = _strip_table_marks_from_existing(old_text, page_num)
+    old_spans = _find_table_spans(stripped)
+    new_tables = extract_markdown_table_blocks(new_body)
+    if not old_spans or len(old_spans) != len(new_tables):
+        return None
+    parts: list[str] = []
+    cursor = 0
+    for (start, end), replacement in zip(old_spans, new_tables):
+        parts.append(stripped[cursor:start])
+        trailing_nl = "\n" if stripped[start:end].endswith("\n") else ""
+        parts.append(replacement.strip() + trailing_nl)
+        cursor = end
+    parts.append(stripped[cursor:])
+    return re.sub(r"\n{3,}", "\n\n", "".join(parts)).strip()
+
+
+def _corroborates_non_table_content(
+    old_text: str,
+    new_body: str,
+    partner_raw: str,
+    page_num: int,
+) -> bool:
+    """Two-way non-table content check for whole-page replacement (zero silent word/number
+    loss from *old_text*, zero uncorroborated numbers or prose words beyond *partner_raw*
+    and *old_text*)."""
     old_prose = _extract_non_table_text(old_text, page_num)
-    if not old_prose.strip():
-        return True
+    new_prose = _extract_non_table_text(new_body, page_num)
+    partner_unfenced, _ = unfenced_if_closed(partner_raw)
+    partner_full = convert_html_tables(partner_unfenced)
 
-    # 1. LaTeX math blocks outside tables must survive verbatim (modulo whitespace).
-    new_compact = re.sub(r"\s+", "", new_body)
-    for m in _MATH_BLOCK_RE.finditer(old_prose):
-        if re.sub(r"\s+", "", m.group(0)) not in new_compact:
-            return False
-
-    # 2. Every canonical number in old non-table text must survive with >= multiplicity.
-    old_nums = Counter(row_numbers(old_prose))
-    if old_nums:
-        new_nums = Counter(row_numbers(new_body))
+    # 1. Old -> New: 100% of existing math, numbers, and 4+-letter words must survive.
+    if old_prose.strip():
+        new_compact = re.sub(r"\s+", "", new_body)
+        for m in _MATH_BLOCK_RE.finditer(old_prose):
+            if re.sub(r"\s+", "", m.group(0)) not in new_compact:
+                return False
+        old_nums = Counter(row_numbers(old_prose))
+        new_all_nums = Counter(row_numbers(new_body))
         for num, cnt in old_nums.items():
-            if new_nums.get(num, 0) < cnt:
+            if new_all_nums.get(num, 0) < cnt:
+                return False
+        old_words = Counter(w.lower() for w in _WORD_RE.findall(old_prose))
+        new_all_words = Counter(w.lower() for w in _WORD_RE.findall(new_body))
+        for w, cnt in old_words.items():
+            if new_all_words.get(w, 0) < cnt:
                 return False
 
-    # 3. Multiset word coverage for substantive prose/footnotes (4+ letter words).
-    old_words = Counter(w.lower() for w in _WORD_RE.findall(old_prose))
-    total_words = sum(old_words.values())
-    if total_words < _MIN_PROSE_WORDS_FOR_COVERAGE:
-        return True
-    new_words = Counter(w.lower() for w in _WORD_RE.findall(new_body))
-    matched = sum(min(cnt, new_words.get(w, 0)) for w, cnt in old_words.items())
-    return (matched / total_words) >= _MIN_NON_TABLE_WORD_COVERAGE
+    # 2. New -> (Old U Partner): 100% of shipped non-table numbers and 4+-letter words must
+    #    be corroborated by the partner reading or the old page (blocks hallucinated prose).
+    if new_prose.strip():
+        corrob_nums = Counter(row_numbers(partner_full)) + Counter(row_numbers(old_prose))
+        for num, cnt in Counter(row_numbers(new_prose)).items():
+            if corrob_nums.get(num, 0) < cnt:
+                return False
+        corrob_words = Counter(w.lower() for w in _WORD_RE.findall(partner_full)) + Counter(
+            w.lower() for w in _WORD_RE.findall(old_prose)
+        )
+        for w, cnt in Counter(w.lower() for w in _WORD_RE.findall(new_prose)).items():
+            if corrob_words.get(w, 0) < cnt:
+                return False
+
+    return True
 
 
 def _preserve_figure_links(
@@ -569,10 +636,26 @@ def verify_page_from_readings(
         if not _bi_agree(na, nb):
             return None
         raw_ship = raw_a if ship_key == key_a else raw_b
+        raw_partner = raw_b if ship_key == key_a else raw_a
         ship_model = ma if ship_key == key_a else mb
         partner_model = mb if ship_key == key_a else ma
-        body = _clean_reading_for_ship(raw_ship)
-        if not _preserves_non_table_content(old_text, body, page_num):
+        cleaned = _clean_reading_for_ship(raw_ship)
+        if bucket == "unverified":
+            # Splice ONLY the verified table block(s) into the existing page so 100% of
+            # existing prose, footnotes, equations, and figure links stay byte-for-byte intact.
+            spliced = _splice_tables_into_existing(old_text, cleaned, page_num)
+            if spliced is None:
+                return None
+            return VerifiedTableMatch(
+                tier=tier,
+                winner_source=ship_key,
+                winner_pair=f"{key_a}+{key_b}",
+                reader_a_model=ship_model,
+                reader_b_model=partner_model,
+                body_markdown=spliced,
+                keep_existing_body=True,
+            )
+        if not _corroborates_non_table_content(old_text, cleaned, raw_partner, page_num):
             return None
         return VerifiedTableMatch(
             tier=tier,
@@ -580,7 +663,7 @@ def verify_page_from_readings(
             winner_pair=f"{key_a}+{key_b}",
             reader_a_model=ship_model,
             reader_b_model=partner_model,
-            body_markdown=body,
+            body_markdown=cleaned,
         )
 
     def _try_existing(tier: str, reader_key: str, winner_pair: str) -> VerifiedTableMatch | None:
@@ -606,9 +689,9 @@ def verify_page_from_readings(
     if match is not None:
         return match
 
-    # 2. Free 3rd reader Qwen3-VL-30B strict consensus ($0)
+    # 2. Free 3rd reader Qwen3-VL-30B strict consensus ($0; never paired with OCRia-1
+    #    because both share the Qwen base-model family)
     for cand in (
-        _try_pair("3a_ocria_qwen3vl_agree", "ocria", "qwen3vl", ship_key="ocria"),
         _try_pair("3b_lighton_qwen3vl_agree", "lighton", "qwen3vl", ship_key="qwen3vl"),
         _try_existing("3d_existing_qwen3vl_agree", "qwen3vl", "existing+qwen3vl"),
     ):
@@ -705,11 +788,15 @@ def _surviving_non_table_clauses(sidecar: dict) -> tuple:
     return tuple(kept)
 
 
-def _parse_failure_mode(raw: object) -> FailureMode:
-    try:
-        return FailureMode(str(raw or "none"))
-    except ValueError:
+def _parse_failure_mode(raw: object) -> FailureMode | None:
+    """Parse *raw* into a known :class:`FailureMode`, or ``None`` if unrecognized (fail closed)."""
+    text = str(raw or "none").strip()
+    if not text:
         return FailureMode.NONE
+    try:
+        return FailureMode(text)
+    except ValueError:
+        return None
 
 
 def _parse_page_status(raw: object) -> PageStatus:
@@ -768,27 +855,33 @@ def _rebuild_page(
             body, old_text, sidecar, keep_failed_table_image=keep_failed_img
         )
 
-    base_output = (
-        PageOutput.from_dict(old_win)
-        if isinstance(old_win, dict) and old_win
-        else PageOutput(page_num=page_num, text=body)
-    )
-    engine_name, provider_model = _shipped_engine_name(match, base_output)
-
-    # Carry non-table failure modes / statuses untouched so table verification never
-    # restamps SUCCESS over a non-table failure.
-    old_fm = _parse_failure_mode(sidecar.get("failure_mode") or old_win.get("failure_mode"))
+    # Carry non-table (or unrecognized!) failure modes / statuses untouched so table
+    # verification never restamps SUCCESS over a non-table failure.
+    raw_old_fm = sidecar.get("failure_mode") or old_win.get("failure_mode") or "none"
+    old_fm = _parse_failure_mode(raw_old_fm)
     old_status = _parse_page_status(sidecar.get("status") or old_win.get("status"))
-    has_non_table_fm = old_fm not in _TABLE_FAILURE_MODES
+    has_non_table_fm = old_fm is None or old_fm not in _TABLE_FAILURE_MODES
     cand_status: PageStatus
     if has_non_table_fm:
         cand_status = old_status if old_status is not PageStatus.SUCCESS else PageStatus.WARNING
-        cand_fm = old_fm
+        cand_fm = old_fm if old_fm is not None else FailureMode.AUDIT_FAILED
         cand_passed = False
     else:
         cand_status = PageStatus.SUCCESS
         cand_fm = FailureMode.NONE
         cand_passed = True
+
+    safe_old_win = (
+        {**old_win, "failure_mode": cand_fm.value}
+        if isinstance(old_win, dict) and old_win
+        else None
+    )
+    base_output = (
+        PageOutput.from_dict(safe_old_win)
+        if safe_old_win is not None
+        else PageOutput(page_num=page_num, text=body)
+    )
+    engine_name, provider_model = _shipped_engine_name(match, base_output)
 
     candidate = replace(
         base_output,
@@ -802,9 +895,9 @@ def _rebuild_page(
         table_disputed="",
         table_unverifiable="",
         table_disputed_values=(),
-        table_label_unverified=(
-            base_output.table_label_unverified if match.keep_existing_body else ""
-        ),
+        # Value-only two-reader comparison never compares table labels; preserve any
+        # existing label doubt untouched.
+        table_label_unverified=base_output.table_label_unverified,
     )
     dummy_state = PageState(page_num=page_num)
     if sidecar.get("unshipped_figure_kind"):
