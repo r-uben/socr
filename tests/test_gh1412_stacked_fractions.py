@@ -1063,6 +1063,24 @@ def test_synthetic_bracket_math_no_fire(prefix):
     doc.close()
 
 
+@pytest.mark.parametrize("prefix", ["(1 + g) ", "E(x) ", "x[t] "])
+def test_synthetic_bracket_ruled_fraction_fires(prefix):
+    """Pins `if has_rule: return False` in _is_math_super_subscript: a ruled
+    fraction after a closing bracket must NOT be exempted as superscript/subscript."""
+    doc, page = _new_page()
+    page.insert_text((72.0, 100.0), prefix, fontsize=10.0, fontname="helv")
+    w = fitz.get_text_length(prefix, fontname="helv", fontsize=10.0)
+    x = 72.0 + w
+    page.insert_text((x, 92.0), "2", fontsize=7.0, fontname="helv")
+    page.insert_text((x, 100.0), "1", fontsize=7.0, fontname="helv")
+    page.draw_line((x, 95.5), (x + 5.0, 95.5), color=(0, 0, 0), width=0.5)
+    page.insert_text((x + 8.0, 100.0), " percent.", fontsize=10.0, fontname="helv")
+    hits = detect_stacked_fractions(page)
+    assert len(hits) == 1
+    assert hits[0].code == "stacked_fraction"
+    doc.close()
+
+
 def test_timing_dense_integer_grid():
     import time
 
@@ -1122,7 +1140,7 @@ def test_timing_integer_op_count():
         detect_native_fraction_defects(page)
     finally:
         mod._x_overlap_ok = real
-    assert calls[0] < 50000
+    assert calls[0] < 4000
     doc.close()
 
 

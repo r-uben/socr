@@ -201,8 +201,6 @@ def detect_detached_sign_defects(page: Any) -> tuple[NativeNumericDefect, ...]:
 
 def detect_native_numeric_defects(page: Any) -> NativeNumericDefectReport:
     """Scan a page and fail closed if extraction or detection fails."""
-    from socr.core.native_fraction_defects import detect_native_fraction_defects
-
     sign_defects: tuple[NativeNumericDefect, ...] = ()
     sign_failed = False
     try:
@@ -212,6 +210,8 @@ def detect_native_numeric_defects(page: Any) -> NativeNumericDefectReport:
     fraction_defects: tuple[NativeNumericDefect, ...] = ()
     fraction_failed = False
     try:
+        from socr.core.native_fraction_defects import detect_native_fraction_defects
+
         fraction_defects = tuple(
             NativeNumericDefect(d.code, d.disposition, d.locator, d.detail)
             for d in detect_native_fraction_defects(page)
