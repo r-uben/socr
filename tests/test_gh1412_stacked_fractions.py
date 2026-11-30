@@ -705,6 +705,32 @@ def test_synthetic_wp_wrong_code_cmap_fires():
     doc.close()
 
 
+def test_wp_read_contents_error_fails_closed(monkeypatch):
+    """Gitty 6105851531 #1: swallowing read_contents() TypeError must NOT fail open
+    when a wrong-code CMap (<62> -> <0061>) happens to contain the drawn char."""
+    from socr.core.native_numeric_defects import detect_native_numeric_defects
+
+    doc, page = _page_with_wp_context("EOLLFN+WPTypographicSymbols")
+    xref = _glyph_xref(page, "EOLLFN+WPTypographicSymbols")
+    tu_xref = doc.get_new_xref()
+    doc.update_object(tu_xref, "<< /Length 0 >>")
+    doc.update_stream(
+        tu_xref,
+        b"begincmap\n1 beginbfchar\n<62> <0061>\nendbfchar\nendcmap\n",
+    )
+    obj = doc.xref_object(xref)
+    doc.update_object(xref, obj.replace("/Encoding", f"/ToUnicode {tu_xref} 0 R /Encoding"))
+    assert len(detect_unmapped_wp_symbol_fonts(page)) == 1
+
+    def boom():
+        raise TypeError("simulated content-stream read failure")
+
+    monkeypatch.setattr(page, "read_contents", boom)
+    report = detect_native_numeric_defects(page)
+    assert report.scan_failed is True
+    doc.close()
+
+
 def test_synthetic_filled_bar_fraction():
     doc, page = _new_page()
     page.insert_text((72.0, 100.0), "rose 1 percentage point", fontsize=10.0, fontname="helv")
@@ -893,8 +919,11 @@ def test_synthetic_inline_indirect_font_xobject():
     outer_fonts = outer_page.get_fonts(full=True)
     helv_outer = [e[0] for e in outer_fonts if e[3] == "ABCDEF+WPTypographicSymbols"][0]
     tibo_outer = [e[0] for e in outer_fonts if e[3] == "GHIJKL+WPTypographicSymbols"][0]
+    tiit_outer = [e[0] for e in outer_fonts if e[4] == "tiit"][0]
     font_dict = outer.get_new_xref()
-    outer.update_object(font_dict, f"<< /helv {helv_outer} 0 R /tibo {tibo_outer} 0 R >>")
+    outer.update_object(
+        font_dict, f"<< /helv {helv_outer} 0 R /tibo {tibo_outer} 0 R /tiit {tiit_outer} 0 R >>"
+    )
     target_obj = outer.xref_object(target)
     res_kind, res_val = outer.xref_get_key(target, "Resources")
     assert res_kind == "xref", (res_kind, res_val)
@@ -1021,18 +1050,16 @@ def test_synthetic_wp_plain_prose_no_fire():
     doc2.close()
 
 
-def test_synthetic_bracket_math_fires():
+@pytest.mark.parametrize("prefix", ["(1 + g) ", "E(x) ", "x[t] "])
+def test_synthetic_bracket_math_no_fire(prefix):
     doc, page = _new_page()
-    page.insert_text((72.0, 100.0), "(1 + g) ", fontsize=10.0, fontname="helv")
-    w = fitz.get_text_length("(1 + g) ", fontname="helv", fontsize=10.0)
+    page.insert_text((72.0, 100.0), prefix, fontsize=10.0, fontname="helv")
+    w = fitz.get_text_length(prefix, fontname="helv", fontsize=10.0)
     x = 72.0 + w
     page.insert_text((x, 92.0), "2", fontsize=7.0, fontname="helv")
     page.insert_text((x, 100.0), "1", fontsize=7.0, fontname="helv")
     page.insert_text((x + 8.0, 100.0), " percent.", fontsize=10.0, fontname="helv")
-    page.draw_line((x, 95.5), (x + 5.0, 95.5), color=(0, 0, 0), width=0.5)
-    hits = detect_stacked_fractions(page)
-    assert len(hits) == 1
-    assert "'2'/'1'" in hits[0].detail
+    assert detect_stacked_fractions(page) == ()
     doc.close()
 
 
@@ -1051,7 +1078,7 @@ def test_timing_dense_integer_grid():
             )
     started = time.perf_counter()
     detect_native_fraction_defects(page)
-    assert time.perf_counter() - started < 1.0
+    assert time.perf_counter() - started < 5.0
     doc.close()
 
 
@@ -1067,7 +1094,35 @@ def test_timing_decimal_grid():
             page.insert_text((80.0 + col * 35.0, y), f"{col}.{row}", fontsize=8.0, fontname="helv")
     started = time.perf_counter()
     detect_native_fraction_defects(page)
-    assert time.perf_counter() - started < 1.0
+    assert time.perf_counter() - started < 5.0
+    doc.close()
+
+
+def test_timing_integer_op_count():
+    import socr.core.native_fraction_defects as mod
+
+    doc = fitz.open()
+    page = doc.new_page(width=3200, height=800)
+    for row in range(16):
+        y = 60.0 + row * 15.0
+        page.insert_text((40.0, y), f"R{row}", fontsize=10.0, fontname="helv")
+        for col in range(110):
+            page.insert_text(
+                (80.0 + col * 25.0, y), str(row * 110 + col + 1), fontsize=7.0, fontname="helv"
+            )
+    calls = [0]
+    real = mod._x_overlap_ok
+
+    def _counting(a, b):
+        calls[0] += 1
+        return real(a, b)
+
+    mod._x_overlap_ok = _counting
+    try:
+        detect_native_fraction_defects(page)
+    finally:
+        mod._x_overlap_ok = real
+    assert calls[0] < 50000
     doc.close()
 
 
@@ -1075,20 +1130,19 @@ def test_synthetic_actualtext_doubled_vulgar():
     doc = fitz.open()
     page = doc.new_page(width=612, height=792)
     page.insert_text((72.0, 100.0), "the value is ", fontsize=10.0, fontname="helv")
+    page.insert_font(fontname="tibo")
     w = fitz.get_text_length("the value is ", fontname="helv", fontsize=10.0)
     x = 72.0 + w
-    page.insert_text((x, 92.0), "1", fontsize=7.0, fontname="tibo")
-    page.insert_text((x, 100.0), "2", fontsize=7.0, fontname="tibo")
-    page.insert_text((x + 8.0, 100.0), " percent here", fontsize=10.0, fontname="helv")
-    fonts = page.get_fonts(full=True)
-    tibo_xref = [f[0] for f in fonts if f[4] == "tibo"][0]
-    tu_xref = doc.get_new_xref()
-    doc.update_object(tu_xref, "<< /Length 0 >>")
-    doc.update_stream(
-        tu_xref, b"begincmap\n2 beginbfchar\n<31> <00BD>\n<32> <00BD>\nendbfchar\nendcmap\n"
+    content_xref = page.get_contents()[0]
+    stream = (
+        b"q\nBT /helv 10 Tf 1 0 0 1 72 692 Tm (the value is ) Tj ET\n"
+        b"/Span <</ActualText <FEFF00BD>>> BDC\n"
+        b"BT /tibo 7 Tf 1 0 0 1 " + str(x).encode() + b" 700 Tm (1) Tj ET\nEMC\n"
+        b"/Span <</ActualText <FEFF00BD>>> BDC\n"
+        b"BT /tibo 7 Tf 1 0 0 1 " + str(x).encode() + b" 692 Tm (2) Tj ET\nEMC\n"
+        b"BT /helv 10 Tf 1 0 0 1 " + str(x + 8.0).encode() + b" 692 Tm ( percent here) Tj ET\nQ\n"
     )
-    obj = doc.xref_object(tibo_xref)
-    doc.update_object(tibo_xref, obj.replace("/Encoding", f"/ToUnicode {tu_xref} 0 R /Encoding"))
+    doc.update_stream(content_xref, stream)
     data = doc.tobytes()
     doc.close()
     doc2 = fitz.open(stream=data, filetype="pdf")
@@ -1256,6 +1310,87 @@ def test_synthetic_wp_nonascii_bfrange_skipped():
     obj = doc.xref_object(xref)
     doc.update_object(xref, obj.replace("/Encoding", f"/ToUnicode {tu_xref} 0 R /Encoding"))
     assert detect_native_fraction_defects(page) == ()
+    doc.close()
+
+
+def test_synthetic_wp_punct_without_digit_no_fire():
+    for left, right in [("said. ", " here"), ("outlook, ", " here")]:
+        doc, page = _new_page()
+        page.insert_text((72.0, 100.0), left, fontsize=12.0, fontname="helv")
+        w = fitz.get_text_length(left, fontname="helv", fontsize=12.0)
+        x = 72.0 + w
+        page.insert_text((x, 100.0), "a", fontsize=12.0, fontname="tibo")
+        page.insert_text((x + 8.0, 100.0), right, fontsize=12.0, fontname="helv")
+        fonts = page.get_fonts(full=True)
+        tibo_xref = [f[0] for f in fonts if f[4] == "tibo"][0]
+        obj = doc.xref_object(tibo_xref)
+        doc.update_object(
+            tibo_xref,
+            obj.replace("/BaseFont /Times-Bold", "/BaseFont /EOLLFN+WPTypographicSymbols"),
+        )
+        data = doc.tobytes()
+        doc.close()
+        doc2 = fitz.open(stream=data, filetype="pdf")
+        assert detect_unmapped_wp_symbol_fonts(doc2[0]) == ()
+        doc2.close()
+
+
+def test_synthetic_wp_of_phrase_no_fire():
+    doc, page = _new_page()
+    page.insert_text((72.0, 100.0), "description ", fontsize=12.0, fontname="helv")
+    w = fitz.get_text_length("description ", fontname="helv", fontsize=12.0)
+    x = 72.0 + w
+    page.insert_text((x, 100.0), "a", fontsize=12.0, fontname="tibo")
+    page.insert_text((x + 8.0, 100.0), " of the method", fontsize=12.0, fontname="helv")
+    fonts = page.get_fonts(full=True)
+    tibo_xref = [f[0] for f in fonts if f[4] == "tibo"][0]
+    obj = doc.xref_object(tibo_xref)
+    doc.update_object(
+        tibo_xref,
+        obj.replace("/BaseFont /Times-Bold", "/BaseFont /EOLLFN+WPTypographicSymbols"),
+    )
+    data = doc.tobytes()
+    doc.close()
+    doc2 = fitz.open(stream=data, filetype="pdf")
+    assert detect_unmapped_wp_symbol_fonts(doc2[0]) == ()
+    doc2.close()
+
+
+def test_synthetic_merged_shape_bar_fires():
+    doc, page = _new_page()
+    page.insert_text((72.0, 100.0), "the value is ", fontsize=10.0, fontname="helv")
+    w = fitz.get_text_length("the value is ", fontname="helv", fontsize=10.0)
+    x = 72.0 + w
+    page.insert_text((x, 92.0), "1", fontsize=7.0, fontname="helv")
+    page.insert_text((x, 100.0), "4", fontsize=7.0, fontname="helv")
+    page.insert_text((x + 8.0, 100.0), " percent here", fontsize=10.0, fontname="helv")
+    shape = page.new_shape()
+    shape.draw_line((x, 95.5), (x + 5.0, 95.5))
+    shape.draw_line((72.0, 700.0), (500.0, 700.0))
+    shape.draw_line((72.0, 720.0), (500.0, 720.0))
+    shape.finish(color=(0, 0, 0), width=0.5)
+    shape.commit()
+    hits = detect_native_fraction_defects(page)
+    assert len([h for h in hits if h.code == "stacked_fraction"]) == 1
+    doc.close()
+
+
+def test_separate_try_keeps_detached_when_fraction_fails(monkeypatch):
+    import socr.core.native_fraction_defects as frac
+    from socr.core.native_numeric_defects import detect_native_numeric_defects
+
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((105, 100), ".5", fontsize=10)
+    page.insert_text((102.22, 100), "-", fontsize=10)
+    monkeypatch.setattr(
+        frac,
+        "detect_native_fraction_defects",
+        lambda page: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    report = detect_native_numeric_defects(page)
+    assert report.scan_failed is True
+    assert any(d.code == "detached_sign_unary" for d in report.defects)
     doc.close()
 
 

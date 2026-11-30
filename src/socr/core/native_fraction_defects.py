@@ -74,8 +74,6 @@ _NUMERIC_WORDS: frozenset[str] = frozenset(
         "million",
         "trillion",
         "rate",
-        "of",
-        "to",
     }
 )
 
@@ -347,73 +345,87 @@ def _project_point_along_perp(x: float, y: float, dx: float, dy: float) -> tuple
     return (x * dx + y * dy, -x * dy + y * dx)
 
 
-def _has_fraction_rule(drawings: list, upper: _Span, lower: _Span) -> bool:
+def _extract_rule_items(drawings: list) -> list:
+    items: list = []
+    for drawing in drawings:
+        for item in drawing.get("items", []):
+            if item and item[0] in ("l", "re"):
+                items.append(item)
+    return items
+
+
+def _item_y_center(item) -> float:
+    if item[0] == "l":
+        return (float(item[1].y) + float(item[2].y)) / 2.0
+    rect = item[1]
+    return (float(rect.y0) + float(rect.y1)) / 2.0
+
+
+def _item_x_center(item) -> float:
+    if item[0] == "l":
+        return (float(item[1].x) + float(item[2].x)) / 2.0
+    rect = item[1]
+    return (float(rect.x0) + float(rect.x1)) / 2.0
+
+
+def _has_fraction_rule(items: list, upper: _Span, lower: _Span) -> bool:
     pair_along0 = min(upper.along0, lower.along0)
     pair_along1 = max(upper.along1, lower.along1)
     pair_len = pair_along1 - pair_along0
     if pair_len <= 0:
         return False
-    for drawing in drawings:
-        for item in drawing.get("items", []):
-            if not item:
+    for item in items:
+        if not item:
+            continue
+        if item[0] == "l":
+            try:
+                p1 = item[1]
+                p2 = item[2]
+                a1, r1 = _project_point_along_perp(float(p1.x), float(p1.y), upper.dx, upper.dy)
+                a2, r2 = _project_point_along_perp(float(p2.x), float(p2.y), upper.dx, upper.dy)
+            except (AttributeError, TypeError, ValueError, IndexError):
                 continue
-            if item[0] == "l":
-                try:
-                    p1 = item[1]
-                    p2 = item[2]
-                    a1, r1 = _project_point_along_perp(float(p1.x), float(p1.y), upper.dx, upper.dy)
-                    a2, r2 = _project_point_along_perp(float(p2.x), float(p2.y), upper.dx, upper.dy)
-                except (AttributeError, TypeError, ValueError, IndexError):
-                    continue
-                rule_len = abs(a2 - a1)
-                if abs(r2 - r1) > _RULE_SKEW_FACTOR * min(upper.size, lower.size):
-                    continue
-                rule_perp = (r1 + r2) / 2.0
-                if not (upper.perp_c < rule_perp < lower.perp_c):
-                    continue
-                if rule_len < 0.5 * pair_len or rule_len > 2.5 * pair_len:
-                    continue
-                lo, hi = (min(a1, a2), max(a1, a2))
-                overlap = min(hi, pair_along1) - max(lo, pair_along0)
-                if overlap < 0.5 * min(rule_len, pair_len):
-                    continue
-                return True
-            elif item[0] == "re":
-                try:
-                    rect = item[1]
-                    corners = [
-                        _project_point_along_perp(
-                            float(rect.x0), float(rect.y0), upper.dx, upper.dy
-                        ),
-                        _project_point_along_perp(
-                            float(rect.x1), float(rect.y0), upper.dx, upper.dy
-                        ),
-                        _project_point_along_perp(
-                            float(rect.x0), float(rect.y1), upper.dx, upper.dy
-                        ),
-                        _project_point_along_perp(
-                            float(rect.x1), float(rect.y1), upper.dx, upper.dy
-                        ),
-                    ]
-                except (AttributeError, TypeError, ValueError, IndexError):
-                    continue
-                alongs = [c[0] for c in corners]
-                perps = [c[1] for c in corners]
-                rule_len = max(alongs) - min(alongs)
-                thick = max(perps) - min(perps)
-                if thick <= 0 or thick > _RULE_THICK_FACTOR * min(upper.size, lower.size):
-                    continue
-                if rule_len / thick < _RULE_ASPECT_MIN:
-                    continue
-                rule_perp = (max(perps) + min(perps)) / 2.0
-                if not (upper.perp_c < rule_perp < lower.perp_c):
-                    continue
-                if rule_len < 0.5 * pair_len or rule_len > 2.5 * pair_len:
-                    continue
-                overlap = min(max(alongs), pair_along1) - max(min(alongs), pair_along0)
-                if overlap < 0.5 * min(rule_len, pair_len):
-                    continue
-                return True
+            rule_len = abs(a2 - a1)
+            if abs(r2 - r1) > _RULE_SKEW_FACTOR * min(upper.size, lower.size):
+                continue
+            rule_perp = (r1 + r2) / 2.0
+            if not (upper.perp_c < rule_perp < lower.perp_c):
+                continue
+            if rule_len < 0.5 * pair_len or rule_len > 2.5 * pair_len:
+                continue
+            lo, hi = (min(a1, a2), max(a1, a2))
+            overlap = min(hi, pair_along1) - max(lo, pair_along0)
+            if overlap < 0.5 * min(rule_len, pair_len):
+                continue
+            return True
+        elif item[0] == "re":
+            try:
+                rect = item[1]
+                corners = [
+                    _project_point_along_perp(float(rect.x0), float(rect.y0), upper.dx, upper.dy),
+                    _project_point_along_perp(float(rect.x1), float(rect.y0), upper.dx, upper.dy),
+                    _project_point_along_perp(float(rect.x0), float(rect.y1), upper.dx, upper.dy),
+                    _project_point_along_perp(float(rect.x1), float(rect.y1), upper.dx, upper.dy),
+                ]
+            except (AttributeError, TypeError, ValueError, IndexError):
+                continue
+            alongs = [c[0] for c in corners]
+            perps = [c[1] for c in corners]
+            rule_len = max(alongs) - min(alongs)
+            thick = max(perps) - min(perps)
+            if thick <= 0 or thick > _RULE_THICK_FACTOR * min(upper.size, lower.size):
+                continue
+            if rule_len / thick < _RULE_ASPECT_MIN:
+                continue
+            rule_perp = (max(perps) + min(perps)) / 2.0
+            if not (upper.perp_c < rule_perp < lower.perp_c):
+                continue
+            if rule_len < 0.5 * pair_len or rule_len > 2.5 * pair_len:
+                continue
+            overlap = min(max(alongs), pair_along1) - max(min(alongs), pair_along0)
+            if overlap < 0.5 * min(rule_len, pair_len):
+                continue
+            return True
     return False
 
 
@@ -533,7 +545,7 @@ def _is_math_super_subscript(
     if best_gap > _MATH_CONTACT_FACTOR * best_span.size:
         return False
     if best_span.text.strip().endswith((")", "]")):
-        return False
+        return True
     tokens = best_span.text.strip().split()
     if not tokens:
         return False
@@ -701,15 +713,29 @@ def _greedy_pairs(
     perps = [r.perp_c for r in sorted_runs]
     spans_sorted = sorted(spans, key=lambda s: s.perp_c)
     spans_perps = [s.perp_c for s in spans_sorted]
-    h_drawings: list = []
-    h_centers: list[float] = []
-    if drawings and all(d.get("rect") is not None for d in drawings):
-        h_order = sorted(
-            range(len(drawings)),
-            key=lambda k: (drawings[k]["rect"].y0 + drawings[k]["rect"].y1) / 2.0,
-        )
-        h_drawings = [drawings[k] for k in h_order]
-        h_centers = [(d["rect"].y0 + d["rect"].y1) / 2.0 for d in h_drawings]
+    flat_items = _extract_rule_items(drawings)
+    y_index: list[tuple[float, list]] = []
+    x_index: list[tuple[float, list]] = []
+    w_index: list[tuple[float, list]] = []
+    v_index: list[tuple[float, list]] = []
+    for it in flat_items:
+        try:
+            y_c = _item_y_center(it)
+            x_c = _item_x_center(it)
+        except (AttributeError, TypeError, ValueError, IndexError):
+            continue
+        y_index.append((y_c, it))
+        x_index.append((x_c, it))
+        w_index.append((-y_c, it))
+        v_index.append((-x_c, it))
+    y_index.sort(key=lambda t: t[0])
+    x_index.sort(key=lambda t: t[0])
+    w_index.sort(key=lambda t: t[0])
+    v_index.sort(key=lambda t: t[0])
+    y_centers = [t[0] for t in y_index]
+    x_centers = [t[0] for t in x_index]
+    w_centers = [t[0] for t in w_index]
+    v_centers = [t[0] for t in v_index]
     scored: list[tuple[float, _Span, _Span, float]] = []
     by_dir: dict[tuple[float, float], list[_Span]] = {}
     for r in candidates:
@@ -731,6 +757,14 @@ def _greedy_pairs(
                     continue
                 if require_identical and upper.stripped != lower.stripped:
                     continue
+                a_w = a.along1 - a.along0
+                b_w = b.along1 - b.along0
+                if a_w > 0 and b_w > 0:
+                    overlap0 = min(a.along1, b.along1) - max(a.along0, b.along0)
+                    if overlap0 / min(a_w, b_w) < _X_OVERLAP_MIN and abs(
+                        a.along_c - b.along_c
+                    ) > _CENTER_DIST_FACTOR * max(a_w, b_w):
+                        continue
                 if not _x_overlap_ok(upper, lower):
                     continue
                 if not _vertical_stack_ok(upper, lower, vgap_factor):
@@ -743,16 +777,25 @@ def _greedy_pairs(
                     spans_perps, max(upper.perp_c, lower.perp_c) + _SPAN_BAND_FACTOR * max_small
                 )
                 spans_band = spans_sorted[spans_band_lo:spans_band_hi]
-                if (upper.dx, upper.dy) == (1.0, 0.0) and h_centers:
-                    d_lo = bisect.bisect_left(
-                        h_centers, upper.perp_c - _SPAN_BAND_FACTOR * max_small
-                    )
-                    d_hi = bisect.bisect_right(
-                        h_centers, lower.perp_c + _SPAN_BAND_FACTOR * max_small
-                    )
-                    rule_drawings = h_drawings[d_lo:d_hi]
-                else:
-                    rule_drawings = drawings
+                rule_drawings = flat_items
+                pair_dir = (upper.dx, upper.dy)
+                tol_r = _SPAN_BAND_FACTOR * max_small
+                if pair_dir == (1.0, 0.0) and y_centers:
+                    d_lo = bisect.bisect_left(y_centers, upper.perp_c - tol_r)
+                    d_hi = bisect.bisect_right(y_centers, lower.perp_c + tol_r)
+                    rule_drawings = [it for _c, it in y_index[d_lo:d_hi]]
+                elif pair_dir == (-1.0, 0.0) and w_centers:
+                    d_lo = bisect.bisect_left(w_centers, upper.perp_c - tol_r)
+                    d_hi = bisect.bisect_right(w_centers, lower.perp_c + tol_r)
+                    rule_drawings = [it for _c, it in w_index[d_lo:d_hi]]
+                elif pair_dir == (0.0, 1.0) and v_centers:
+                    d_lo = bisect.bisect_left(v_centers, upper.perp_c - tol_r)
+                    d_hi = bisect.bisect_right(v_centers, lower.perp_c + tol_r)
+                    rule_drawings = [it for _c, it in v_index[d_lo:d_hi]]
+                elif pair_dir == (0.0, -1.0) and x_centers:
+                    d_lo = bisect.bisect_left(x_centers, upper.perp_c - tol_r)
+                    d_hi = bisect.bisect_right(x_centers, lower.perp_c + tol_r)
+                    rule_drawings = [it for _c, it in x_index[d_lo:d_hi]]
                 has_rule = _has_fraction_rule(rule_drawings, upper, lower)
                 host = _find_host_size(spans_band, upper, lower, has_rule)
                 if host is None:
@@ -895,7 +938,13 @@ def _wp_numeric_context(spans: list[_Span], target: _Span) -> bool:
         if not stripped:
             return False
         edge = stripped[-1] if tail else stripped[0]
-        return edge.isdigit() or edge in "+-.−–‐$%€£.,:;([{"
+        if edge.isdigit() or edge in "+-−–‐±$%€£":
+            return True
+        if edge in ".,":
+            if tail:
+                return len(stripped) >= 2 and stripped[-2].isdigit()
+            return len(stripped) >= 2 and stripped[1].isdigit()
+        return False
 
     if _adjacent_numeric(before_text, True) or _adjacent_numeric(after_text, False):
         return True
@@ -1062,7 +1111,9 @@ def _font_map_from_object(obj: str) -> dict[str, int]:
     return _font_map_from_entries(match.group(1))
 
 
-def _font_map_for_xobject(doc, xobject_xref: int) -> dict[str, int]:
+def _font_map_for_xobject(
+    doc, xobject_xref: int, parent_map: dict[str, int] | None = None
+) -> dict[str, int]:
     obj = doc.xref_object(xobject_xref) or ""
     inline = _font_map_from_object(obj)
     if inline:
@@ -1074,6 +1125,8 @@ def _font_map_for_xobject(doc, xobject_xref: int) -> dict[str, int]:
     if fkind == "dict":
         return _font_map_from_entries(str(fval) or "")
     kind, val = doc.xref_get_key(xobject_xref, "Resources")
+    if kind == "null":
+        return dict(parent_map) if parent_map else {}
     if kind == "xref":
         resources_xref = int(str(val).split()[0])
         resources_obj = doc.xref_object(resources_xref) or ""
@@ -1251,19 +1304,14 @@ def _invoked_font_xrefs(
             if _SHOW_RE.search(data[start:end]) is None:
                 continue
             xref = font_map.get(name)
-            if xref is not None:
-                invoked.add(xref)
-                codes_by_xref.setdefault(xref, set()).update(_operand_codes(data[start:end]))
+            if xref is None:
+                raise RuntimeError(f"unresolved font resource /{name} in content stream")
+            invoked.add(xref)
+            codes_by_xref.setdefault(xref, set()).update(_operand_codes(data[start:end]))
 
-    try:
-        main_data = page.read_contents()
-    except (AttributeError, TypeError):
-        main_data = b""
+    main_data = page.read_contents()
     _scan(_strip_pdf_comments(main_data or b""), page_font_map)
-    try:
-        xobjects = page.get_xobjects()
-    except (AttributeError, TypeError):
-        xobjects = []
+    xobjects = page.get_xobjects()
     for entry in xobjects or []:
         if not entry:
             continue
@@ -1271,7 +1319,7 @@ def _invoked_font_xrefs(
         stream = doc.xref_stream(xobject_xref)
         if not stream:
             continue
-        font_map = _font_map_for_xobject(doc, xobject_xref)
+        font_map = _font_map_for_xobject(doc, xobject_xref, page_font_map)
         _scan(_strip_pdf_comments(stream), font_map)
     return invoked, codes_by_xref
 
