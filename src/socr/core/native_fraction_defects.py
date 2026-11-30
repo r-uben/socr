@@ -59,10 +59,24 @@ _WP_FAMILY_PREFIXES: tuple[str, ...] = (
     "WPTypographicSymbols",
     "WPMath",
     "WPGreek",
-    "WPMathExtended",
-    "WPBoxDrawing",
-    "WPIconicSymbols",
-    "WPMultinational",
+)
+_NUMERIC_WORDS: frozenset[str] = frozenset(
+    {
+        "percent",
+        "percentage",
+        "point",
+        "points",
+        "basis",
+        "quarter",
+        "year",
+        "month",
+        "billion",
+        "million",
+        "trillion",
+        "rate",
+        "of",
+        "to",
+    }
 )
 
 _SUBSET_PREFIX_RE = re.compile(r"^[A-Z]{6}\+")
@@ -83,6 +97,17 @@ _HOST_HGAP_FACTOR = 1.0
 # paragraph/line pitch (footnote labels at the margin).
 _MIN_CENTER_SEP_FACTOR = 0.5
 _MAX_CENTER_SEP_FACTOR = 2.5
+# Fraction-bar tolerances as fractions of the smaller font size (pages vary).
+_RULE_SKEW_FACTOR = 0.15
+_RULE_THICK_FACTOR = 0.36
+_RULE_ASPECT_MIN = 2.0
+_SLACK_FACTOR = 0.15
+_VERT_SLACK_FACTOR = 1.0
+_PAINTED_TOL_FACTOR = 0.30
+_MATH_CONTACT_FACTOR = 0.20
+_ROW_ALIGN_FACTOR = 0.35
+_MATES_MAX_SEP_FACTOR = 15.0
+_SPAN_BAND_FACTOR = 4.0
 
 
 @dataclass
@@ -100,6 +125,32 @@ class _Span:
     line_x0: float = 0.0
     dx: float = 1.0
     dy: float = 0.0
+    along0: float = 0.0
+    along1: float = 0.0
+    perp0: float = 0.0
+    perp1: float = 0.0
+    along_c: float = 0.0
+    perp_c: float = 0.0
+
+    def __post_init__(self) -> None:
+        corners_a = (
+            self.x0 * self.dx + self.y0 * self.dy,
+            self.x1 * self.dx + self.y0 * self.dy,
+            self.x0 * self.dx + self.y1 * self.dy,
+            self.x1 * self.dx + self.y1 * self.dy,
+        )
+        corners_r = (
+            -self.x0 * self.dy + self.y0 * self.dx,
+            -self.x1 * self.dy + self.y0 * self.dx,
+            -self.x0 * self.dy + self.y1 * self.dx,
+            -self.x1 * self.dy + self.y1 * self.dx,
+        )
+        self.along0 = min(corners_a)
+        self.along1 = max(corners_a)
+        self.perp0 = min(corners_r)
+        self.perp1 = max(corners_r)
+        self.along_c = (self.along0 + self.along1) / 2.0
+        self.perp_c = (self.perp0 + self.perp1) / 2.0
 
     @property
     def w(self) -> float:
@@ -116,54 +167,6 @@ class _Span:
     @property
     def cy(self) -> float:
         return (self.y0 + self.y1) / 2.0
-
-    @property
-    def along0(self) -> float:
-        corners = (
-            self.x0 * self.dx + self.y0 * self.dy,
-            self.x1 * self.dx + self.y0 * self.dy,
-            self.x0 * self.dx + self.y1 * self.dy,
-            self.x1 * self.dx + self.y1 * self.dy,
-        )
-        return min(corners)
-
-    @property
-    def along1(self) -> float:
-        corners = (
-            self.x0 * self.dx + self.y0 * self.dy,
-            self.x1 * self.dx + self.y0 * self.dy,
-            self.x0 * self.dx + self.y1 * self.dy,
-            self.x1 * self.dx + self.y1 * self.dy,
-        )
-        return max(corners)
-
-    @property
-    def perp0(self) -> float:
-        corners = (
-            -self.x0 * self.dy + self.y0 * self.dx,
-            -self.x1 * self.dy + self.y0 * self.dx,
-            -self.x0 * self.dy + self.y1 * self.dx,
-            -self.x1 * self.dy + self.y1 * self.dx,
-        )
-        return min(corners)
-
-    @property
-    def perp1(self) -> float:
-        corners = (
-            -self.x0 * self.dy + self.y0 * self.dx,
-            -self.x1 * self.dy + self.y0 * self.dx,
-            -self.x0 * self.dy + self.y1 * self.dx,
-            -self.x1 * self.dy + self.y1 * self.dx,
-        )
-        return max(corners)
-
-    @property
-    def along_c(self) -> float:
-        return (self.along0 + self.along1) / 2.0
-
-    @property
-    def perp_c(self) -> float:
-        return (self.perp0 + self.perp1) / 2.0
 
 
 def _collect_spans(page: fitz.Page) -> list[_Span]:
@@ -335,7 +338,7 @@ def _vertical_stack_ok(upper: _Span, lower: _Span, vgap_factor: float) -> bool:
         return False
     # Allow moderate bbox overlap (font ascent/descent padding), reject
     # near-coincident horizontal repeats that merely touch.
-    if gap < -1.0 * min_size:
+    if gap < -_VERT_SLACK_FACTOR * min_size:
         return False
     return True
 
@@ -363,7 +366,7 @@ def _has_fraction_rule(drawings: list, upper: _Span, lower: _Span) -> bool:
                 except (AttributeError, TypeError, ValueError, IndexError):
                     continue
                 rule_len = abs(a2 - a1)
-                if abs(r2 - r1) > 1.0:
+                if abs(r2 - r1) > _RULE_SKEW_FACTOR * min(upper.size, lower.size):
                     continue
                 rule_perp = (r1 + r2) / 2.0
                 if not (upper.perp_c < rule_perp < lower.perp_c):
@@ -398,9 +401,9 @@ def _has_fraction_rule(drawings: list, upper: _Span, lower: _Span) -> bool:
                 perps = [c[1] for c in corners]
                 rule_len = max(alongs) - min(alongs)
                 thick = max(perps) - min(perps)
-                if thick <= 0 or thick > 2.5:
+                if thick <= 0 or thick > _RULE_THICK_FACTOR * min(upper.size, lower.size):
                     continue
-                if rule_len / thick < 2.0:
+                if rule_len / thick < _RULE_ASPECT_MIN:
                     continue
                 rule_perp = (max(perps) + min(perps)) / 2.0
                 if not (upper.perp_c < rule_perp < lower.perp_c):
@@ -520,14 +523,16 @@ def _is_math_super_subscript(
         if height <= 0 or voverlap < _HOST_VERT_OVERLAP_MIN * height:
             continue
         gap = pair_along0 - h.along1
-        if gap < -1.0:
+        if gap < -_SLACK_FACTOR * min(upper.size, lower.size):
             continue
         if best_gap is None or gap < best_gap:
             best_gap = gap
             best_span = h
     if best_gap is None or best_span is None:
         return False
-    if best_gap > 0.20 * best_span.size:
+    if best_gap > _MATH_CONTACT_FACTOR * best_span.size:
+        return False
+    if best_span.text.strip().endswith((")", "]")):
         return False
     tokens = best_span.text.strip().split()
     if not tokens:
@@ -593,7 +598,7 @@ def _has_preceding_sentence(
         if voverlap < _HOST_VERT_OVERLAP_MIN * height:
             continue
         gap = pair_along0 - h.along1
-        if gap < -1.0:
+        if gap < -_SLACK_FACTOR * min(upper.size, lower.size):
             continue
         if best_gap is None or gap < best_gap:
             best_gap = gap
@@ -625,14 +630,14 @@ def _find_row_mates(
             # same column: not a neighbouring column
             if overlap / min_w >= _X_OVERLAP_MIN:
                 continue
-        if abs(mu.perp_c - upper.perp_c) > 0.35 * min(upper.size, mu.size):
+        if abs(mu.perp_c - upper.perp_c) > _ROW_ALIGN_FACTOR * min(upper.size, mu.size):
             continue
         for ml in all_runs:
             if ml is upper or ml is lower or ml is mu:
                 continue
             if (ml.dx, ml.dy) != (upper.dx, upper.dy):
                 continue
-            if abs(ml.perp_c - lower.perp_c) > 0.35 * min(lower.size, ml.size):
+            if abs(ml.perp_c - lower.perp_c) > _ROW_ALIGN_FACTOR * min(lower.size, ml.size):
                 continue
             overlap2 = min(ml.along1, mu.along1) - max(ml.along0, mu.along0)
             min_w2 = min(ml.along1 - ml.along0, mu.along1 - mu.along0)
@@ -654,7 +659,7 @@ def _find_row_mates(
                 separation = pair_along0 - mates_along1
             else:
                 continue
-            if separation > 15.0 * host_size:
+            if separation > _MATES_MAX_SEP_FACTOR * host_size:
                 continue
             if _has_intervening_prose(spans, upper, lower, mu, ml):
                 continue
@@ -669,7 +674,10 @@ def _painted_are_digits(painted: list[_Span], upper: _Span, lower: _Span) -> boo
                 continue
             if (p.dx, p.dy) != (run.dx, run.dy):
                 continue
-            if abs(p.along_c - run.along_c) <= 2.0 and abs(p.perp_c - run.perp_c) <= 2.0:
+            if (
+                abs(p.along_c - run.along_c) <= _PAINTED_TOL_FACTOR * run.size
+                and abs(p.perp_c - run.perp_c) <= _PAINTED_TOL_FACTOR * run.size
+            ):
                 return True
         return False
 
@@ -691,46 +699,84 @@ def _greedy_pairs(
 ) -> list[tuple[_Span, _Span, float]]:
     sorted_runs = sorted(all_runs, key=lambda r: r.perp_c)
     perps = [r.perp_c for r in sorted_runs]
+    spans_sorted = sorted(spans, key=lambda s: s.perp_c)
+    spans_perps = [s.perp_c for s in spans_sorted]
+    h_drawings: list = []
+    h_centers: list[float] = []
+    if drawings and all(d.get("rect") is not None for d in drawings):
+        h_order = sorted(
+            range(len(drawings)),
+            key=lambda k: (drawings[k]["rect"].y0 + drawings[k]["rect"].y1) / 2.0,
+        )
+        h_drawings = [drawings[k] for k in h_order]
+        h_centers = [(d["rect"].y0 + d["rect"].y1) / 2.0 for d in h_drawings]
     scored: list[tuple[float, _Span, _Span, float]] = []
-    for i in range(len(candidates)):
-        for j in range(i + 1, len(candidates)):
-            a, b = candidates[i], candidates[j]
-            if (a.dx, a.dy) != (b.dx, b.dy):
-                continue
-            if a.perp_c < b.perp_c:
+    by_dir: dict[tuple[float, float], list[_Span]] = {}
+    for r in candidates:
+        by_dir.setdefault((r.dx, r.dy), []).append(r)
+    for group in by_dir.values():
+        group.sort(key=lambda r: r.perp_c)
+        if not group:
+            continue
+        max_group_size = max(r.size for r in group)
+        window = _MAX_CENTER_SEP_FACTOR * max_group_size
+        for i in range(len(group)):
+            a = group[i]
+            for j in range(i + 1, len(group)):
+                b = group[j]
+                if b.perp_c - a.perp_c > window:
+                    break
                 upper, lower = a, b
-            elif b.perp_c < a.perp_c:
-                upper, lower = b, a
-            else:
-                continue
-            if require_identical and upper.stripped != lower.stripped:
-                continue
-            if not _x_overlap_ok(upper, lower):
-                continue
-            if not _vertical_stack_ok(upper, lower, vgap_factor):
-                continue
-            has_rule = _has_fraction_rule(drawings, upper, lower)
-            if not has_rule and _different_host_baselines(spans, upper, lower):
-                continue
-            if _is_math_super_subscript(spans, upper, lower, has_rule):
-                continue
-            host = _find_host_size(spans, upper, lower, has_rule)
-            if host is None:
-                continue
-            if lower.perp_c - upper.perp_c >= host:
-                continue
-            tol = 0.5 * max(upper.size, lower.size)
-            band_lo = bisect.bisect_left(perps, upper.perp_c - tol)
-            band_hi = bisect.bisect_right(perps, lower.perp_c + tol)
-            mates = _find_row_mates(spans, sorted_runs[band_lo:band_hi], upper, lower, host)
-            if mates is not None and not has_rule:
-                painted_digits = (
-                    _painted_are_digits(painted, upper, lower) if painted is not None else False
-                )
-                if not painted_digits:
+                if a.perp_c >= b.perp_c:
                     continue
-            score = abs(upper.along_c - lower.along_c) + abs(lower.perp0 - upper.perp1)
-            scored.append((score, upper, lower, host))
+                if require_identical and upper.stripped != lower.stripped:
+                    continue
+                if not _x_overlap_ok(upper, lower):
+                    continue
+                if not _vertical_stack_ok(upper, lower, vgap_factor):
+                    continue
+                max_small = max(upper.size, lower.size)
+                spans_band_lo = bisect.bisect_left(
+                    spans_perps, min(upper.perp_c, lower.perp_c) - _SPAN_BAND_FACTOR * max_small
+                )
+                spans_band_hi = bisect.bisect_right(
+                    spans_perps, max(upper.perp_c, lower.perp_c) + _SPAN_BAND_FACTOR * max_small
+                )
+                spans_band = spans_sorted[spans_band_lo:spans_band_hi]
+                if (upper.dx, upper.dy) == (1.0, 0.0) and h_centers:
+                    d_lo = bisect.bisect_left(
+                        h_centers, upper.perp_c - _SPAN_BAND_FACTOR * max_small
+                    )
+                    d_hi = bisect.bisect_right(
+                        h_centers, lower.perp_c + _SPAN_BAND_FACTOR * max_small
+                    )
+                    rule_drawings = h_drawings[d_lo:d_hi]
+                else:
+                    rule_drawings = drawings
+                has_rule = _has_fraction_rule(rule_drawings, upper, lower)
+                host = _find_host_size(spans_band, upper, lower, has_rule)
+                if host is None:
+                    continue
+                if lower.perp_c - upper.perp_c >= host:
+                    continue
+                if not has_rule and _different_host_baselines(spans_band, upper, lower):
+                    continue
+                if _is_math_super_subscript(spans_band, upper, lower, has_rule):
+                    continue
+                tol = 0.5 * max_small
+                band_lo = bisect.bisect_left(perps, upper.perp_c - tol)
+                band_hi = bisect.bisect_right(perps, lower.perp_c + tol)
+                mates = _find_row_mates(
+                    spans_band, sorted_runs[band_lo:band_hi], upper, lower, host
+                )
+                if mates is not None and not has_rule:
+                    painted_digits = (
+                        _painted_are_digits(painted, upper, lower) if painted is not None else False
+                    )
+                    if not painted_digits:
+                        continue
+                score = abs(upper.along_c - lower.along_c) + abs(lower.perp0 - upper.perp1)
+                scored.append((score, upper, lower, host))
     scored.sort(key=lambda item: item[0])
     used: set[int] = set()
     accepted: list[tuple[_Span, _Span, float]] = []
@@ -823,6 +869,49 @@ def _is_wp_target_family(stripped: str) -> bool:
     return family.startswith(_WP_FAMILY_PREFIXES)
 
 
+def _wp_numeric_context(spans: list[_Span], target: _Span) -> bool:
+    line_spans = [
+        s
+        for s in spans
+        if (s.block_idx, s.line_idx) == (target.block_idx, target.line_idx)
+        and (s.dx, s.dy) == (target.dx, target.dy)
+    ]
+    line_spans.sort(key=lambda s: s.along_c)
+    idx = next((k for k, s in enumerate(line_spans) if s is target), -1)
+    if idx < 0:
+        return False
+    before = line_spans[:idx]
+    after = line_spans[idx + 1 :]
+    before_text = "".join(s.text for s in before)
+    after_text = "".join(s.text for s in after)
+    if before_text and after_text and before_text[-1].isalpha() and after_text[0].isalpha():
+        return False
+
+    def _clean(word: str) -> str:
+        return word.strip(".,:;!?\"'()[]{}").lower()
+
+    def _adjacent_numeric(text: str, tail: bool) -> bool:
+        stripped = text.strip()
+        if not stripped:
+            return False
+        edge = stripped[-1] if tail else stripped[0]
+        return edge.isdigit() or edge in "+-.−–‐$%€£.,:;([{"
+
+    if _adjacent_numeric(before_text, True) or _adjacent_numeric(after_text, False):
+        return True
+    before_words = [_clean(w) for w in before_text.strip().split() if _clean(w)]
+    after_words = [w for w in (_clean(w) for w in after_text.strip().split()) if w]
+    first_after = after_words[0] if after_words else ""
+    last_before = before_words[-1] if before_words else ""
+    starts_bounded = (not before_words) or before_text.endswith((" ", "\t"))
+    ends_bounded = (not after_words) or after_text.startswith((" ", "\t"))
+    if starts_bounded and first_after in _NUMERIC_WORDS:
+        return True
+    if ends_bounded and last_before in _NUMERIC_WORDS:
+        return True
+    return False
+
+
 _BFCHAR_RE = re.compile(rb"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>")
 
 
@@ -854,13 +943,13 @@ def _parse_cmap_sources(data: bytes) -> dict[int, str] | None:
     mapping: dict[int, str] = {}
     for section in re.findall(rb"beginbfchar(.+?)endbfchar", stripped, re.DOTALL):
         for src, dst in _BFCHAR_RE.findall(section):
-            dst_str = _decode_cmap_dst(dst.decode("ascii"))
+            dst_str = _decode_cmap_dst(dst.decode("ascii", errors="replace"))
             if not dst_str:
                 continue
             if len(mapping) >= _MAX_CMAP_ENTRIES:
                 return None
             try:
-                mapping[int(src.decode("ascii"), 16)] = dst_str
+                mapping[int(src.decode("ascii", errors="replace"), 16)] = dst_str
             except ValueError:
                 continue
     for section in re.findall(rb"beginbfrange(.+?)endbfrange", stripped, re.DOTALL):
@@ -873,8 +962,8 @@ def _parse_cmap_sources(data: bytes) -> dict[int, str] | None:
             if i + 1 >= len(tokens) or tokens[i + 1].group(1) is None:
                 break
             try:
-                lo = int(tokens[i].group(1).decode("ascii"), 16)
-                hi = int(tokens[i + 1].group(1).decode("ascii"), 16)
+                lo = int(tokens[i].group(1).decode("ascii", errors="replace"), 16)
+                hi = int(tokens[i + 1].group(1).decode("ascii", errors="replace"), 16)
             except ValueError:
                 break
             if i + 2 >= len(tokens):
@@ -890,14 +979,14 @@ def _parse_cmap_sources(data: bytes) -> dict[int, str] | None:
                 if len(mapping) + len(dsts) > _MAX_CMAP_ENTRIES:
                     return None
                 for idx, dst in enumerate(dsts):
-                    dst_str = _decode_cmap_dst(dst.decode("ascii"))
+                    dst_str = _decode_cmap_dst(dst.decode("ascii", errors="replace"))
                     if not dst_str:
                         continue
                     mapping[lo + idx] = dst_str
                 i += 3
             elif dst_token.group(1) is not None:
                 try:
-                    dst_start = int(dst_token.group(1).decode("ascii"), 16)
+                    dst_start = int(dst_token.group(1).decode("ascii", errors="replace"), 16)
                 except ValueError:
                     break
                 if lo > hi or hi - lo > _MAX_BFRANGE_SPAN:
@@ -1278,6 +1367,10 @@ def detect_unmapped_wp_symbol_fonts(
         if matched is None:
             continue
         basefont, _stripped = matched
+        if span_key.split(",")[0].strip() == "WPTypographicSymbols" and not _wp_numeric_context(
+            spans, span
+        ):
+            continue
         display = span.text.strip()
         defect = FractionDefect(
             code="unmapped_wp_symbol_font",

@@ -69,21 +69,36 @@ def _insert_doubled(
     page.draw_line((x, y - 4.5), (x + 5.0, y - 4.5), color=(0, 0, 0), width=0.5)
 
 
-def _page_with_font(basefont: str, text: str = "a"):
-    """In-memory page whose sole font is renamed to ``basefont``.
+def _glyph_xref(page, basefont: str) -> int:
+    for entry in page.get_fonts(full=True):
+        if entry[3] == basefont:
+            return entry[0]
+    raise AssertionError(f"{basefont} not in {page.get_fonts(full=True)}")
 
-    PyMuPDF base fonts have no /ToUnicode, so the renamed page exercises the
-    xref check for real. The dict span font becomes the stripped name.
-    """
+
+def _page_with_font(basefont: str, text: str = "a"):
+    """Page with prose around a renamed glyph in numeric context."""
     doc, page = _new_page()
-    page.insert_text((72.0, 100.0), text, fontsize=12.0, fontname="helv")
-    fonts = page.get_fonts(full=True)
-    assert fonts
-    xref = fonts[0][0]
+    left = "the value is "
+    right = " percentage point"
+    page.insert_text((72.0, 100.0), left, fontsize=12.0, fontname="tibo")
+    w = fitz.get_text_length(left, fontname="tibo", fontsize=12.0)
+    x = 72.0 + w
+    page.insert_text((x, 100.0), text, fontsize=12.0, fontname="helv")
+    page.insert_text((x + 8.0, 100.0), right, fontsize=12.0, fontname="tibo")
+    xref = _glyph_xref(page, "Helvetica")
     obj = doc.xref_object(xref)
     assert "/BaseFont /Helvetica" in obj
     doc.update_object(xref, obj.replace("/BaseFont /Helvetica", f"/BaseFont /{basefont}"))
-    return doc, page
+    data = doc.tobytes()
+    doc.close()
+    doc2 = fitz.open(stream=data, filetype="pdf")
+    return doc2, doc2[0]
+
+
+def _page_with_wp_context(basefont: str, glyph: str = "a"):
+    """Page with prose around a WP glyph in numeric context."""
+    return _page_with_font(basefont, text=glyph)
 
 
 _CMAPP = (
@@ -110,7 +125,7 @@ def _attach_cmap(doc: fitz.Document, font_xref: int) -> int:
 
 def _page_with_font_mapped(basefont: str = "ABCDEF+WPTypographicSymbols"):
     doc, page = _page_with_font(basefont, text="a")
-    _attach_cmap(doc, page.get_fonts(full=True)[0][0])
+    _attach_cmap(doc, _glyph_xref(page, basefont))
     return doc, page
 
 
@@ -306,8 +321,10 @@ def test_synthetic_distinct_vulgar_stacked_no_fire():
 
 
 def test_synthetic_wp_typographic_positive():
-    doc, page = _page_with_font("EOLLFN+WPTypographicSymbols", text="a")
-    assert doc.xref_get_key(page.get_fonts(full=True)[0][0], "ToUnicode")[0] == "null"
+    doc, page = _page_with_wp_context("EOLLFN+WPTypographicSymbols")
+    assert (
+        doc.xref_get_key(_glyph_xref(page, "EOLLFN+WPTypographicSymbols"), "ToUnicode")[0] == "null"
+    )
     hits = detect_unmapped_wp_symbol_fonts(page)
     assert len(hits) == 1
     assert hits[0].code == "unmapped_wp_symbol_font"
@@ -319,7 +336,7 @@ def test_synthetic_wp_typographic_positive():
 
 @pytest.mark.parametrize(
     "basefont",
-    ["PUTJXV+WPGreekCentury,Italic", "CVPVWN+WPMathA,Italic", "ABCDEF+WPBoxDrawing"],
+    ["PUTJXV+WPGreekCentury,Italic", "CVPVWN+WPMathA,Italic"],
 )
 def test_synthetic_wp_families_positive(basefont):
     doc, page = _page_with_font(basefont, text="B")
@@ -348,7 +365,7 @@ def test_synthetic_wp_whitespace_only_no_fire():
 
 def test_synthetic_wp_with_tounicode_no_fire():
     doc, page = _page_with_font_mapped()
-    tu = doc.xref_get_key(page.get_fonts(full=True)[0][0], "ToUnicode")
+    tu = doc.xref_get_key(_glyph_xref(page, "ABCDEF+WPTypographicSymbols"), "ToUnicode")
     assert tu[0] == "xref"
     assert detect_unmapped_wp_symbol_fonts(page) == ()
     doc.close()
@@ -399,7 +416,7 @@ def test_combined_detects_doubled_vulgar_fraction():
 
 
 def test_combined_detects_unmapped_wp_symbol_font():
-    doc, page = _page_with_font("EOLLFN+WPTypographicSymbols", text="a")
+    doc, page = _page_with_wp_context("EOLLFN+WPTypographicSymbols")
     hits = detect_native_fraction_defects(page)
     assert len(hits) == 1
     assert hits[0].code == "unmapped_wp_symbol_font"
@@ -505,8 +522,8 @@ def test_synthetic_mixed_numbers_no_letters():
 
 
 def test_synthetic_wp_bogus_tounicode_fires():
-    doc, page = _page_with_font("EOLLFN+WPTypographicSymbols", text="a")
-    xref = page.get_fonts(full=True)[0][0]
+    doc, page = _page_with_wp_context("EOLLFN+WPTypographicSymbols")
+    xref = _glyph_xref(page, "EOLLFN+WPTypographicSymbols")
     obj = doc.xref_object(xref)
     doc.update_object(xref, obj.replace("/Encoding", "/ToUnicode /Bogus /Encoding"))
     assert doc.xref_get_key(xref, "ToUnicode")[0] == "name"
@@ -631,12 +648,15 @@ def test_synthetic_mapped_drawn_unused_unmapped_no_fire():
 
 def test_synthetic_unmapped_helv_drawn_unused_mapped_no_suppress():
     doc, page = _new_page()
-    page.insert_text((72.0, 100.0), "a", fontsize=12.0, fontname="helv")
+    page.insert_text((72.0, 100.0), "the value is ", fontsize=12.0, fontname="tiit")
+    w = fitz.get_text_length("the value is ", fontname="tiit", fontsize=12.0)
+    page.insert_text((72.0 + w, 100.0), "a", fontsize=12.0, fontname="helv")
+    page.insert_text((72.0 + w + 8.0, 100.0), " percentage point", fontsize=12.0, fontname="tiit")
     page.insert_font(fontname="tibo")
     fonts = page.get_fonts(full=True)
-    assert len(fonts) == 2
-    helv_xref = fonts[0][0]
-    tibo_xref = fonts[1][0]
+    assert len(fonts) == 3
+    helv_xref = [f[0] for f in fonts if f[4] == "helv"][0]
+    tibo_xref = [f[0] for f in fonts if f[4] == "tibo"][0]
     obj = doc.xref_object(helv_xref)
     doc.update_object(
         helv_xref, obj.replace("/BaseFont /Helvetica", "/BaseFont /ABCDEF+WPTypographicSymbols")
@@ -647,15 +667,18 @@ def test_synthetic_unmapped_helv_drawn_unused_mapped_no_suppress():
         tibo_obj.replace("/BaseFont /Times-Bold", "/BaseFont /GHIJKL+WPTypographicSymbols"),
     )
     _attach_cmap(doc, tibo_xref)
-    hits = detect_native_fraction_defects(page)
+    data = doc.tobytes()
+    doc.close()
+    doc2 = fitz.open(stream=data, filetype="pdf")
+    hits = detect_native_fraction_defects(doc2[0])
     assert len(hits) == 1
     assert hits[0].code == "unmapped_wp_symbol_font"
-    doc.close()
+    doc2.close()
 
 
 def test_synthetic_wp_comment_only_cmap_fires():
-    doc, page = _page_with_font("EOLLFN+WPTypographicSymbols", text="a")
-    xref = page.get_fonts(full=True)[0][0]
+    doc, page = _page_with_wp_context("EOLLFN+WPTypographicSymbols")
+    xref = _glyph_xref(page, "EOLLFN+WPTypographicSymbols")
     tu_xref = doc.get_new_xref()
     doc.update_object(tu_xref, "<< /Length 0 >>")
     doc.update_stream(tu_xref, b"% begincmap\n% beginbfchar\n% endbfchar\n")
@@ -667,8 +690,8 @@ def test_synthetic_wp_comment_only_cmap_fires():
 
 
 def test_synthetic_wp_wrong_code_cmap_fires():
-    doc, page = _page_with_font("EOLLFN+WPTypographicSymbols", text="a")
-    xref = page.get_fonts(full=True)[0][0]
+    doc, page = _page_with_wp_context("EOLLFN+WPTypographicSymbols")
+    xref = _glyph_xref(page, "EOLLFN+WPTypographicSymbols")
     tu_xref = doc.get_new_xref()
     doc.update_object(tu_xref, "<< /Length 0 >>")
     doc.update_stream(
@@ -753,12 +776,17 @@ def test_synthetic_table_both_labels_vulgar_no_fire():
 def test_synthetic_indirect_resources_xobject():
     inner = fitz.open()
     inner_page = inner.new_page(width=612, height=792)
-    inner_page.insert_text((72.0, 100.0), "a", fontsize=12.0, fontname="helv")
+    inner_page.insert_text((72.0, 100.0), "the value is ", fontsize=12.0, fontname="tiit")
+    w = fitz.get_text_length("the value is ", fontname="tiit", fontsize=12.0)
+    inner_page.insert_text((72.0 + w, 100.0), "a", fontsize=12.0, fontname="helv")
+    inner_page.insert_text(
+        (72.0 + w + 8.0, 100.0), " percentage point", fontsize=12.0, fontname="tiit"
+    )
     inner_page.insert_font(fontname="tibo")
     inner_fonts = inner_page.get_fonts(full=True)
-    assert len(inner_fonts) == 2
-    helv_xref = inner_fonts[0][0]
-    tibo_xref = inner_fonts[1][0]
+    assert len(inner_fonts) == 3
+    helv_xref = [f[0] for f in inner_fonts if f[4] == "helv"][0]
+    tibo_xref = [f[0] for f in inner_fonts if f[4] == "tibo"][0]
     obj = inner.xref_object(helv_xref)
     inner.update_object(
         helv_xref, obj.replace("/BaseFont /Helvetica", "/BaseFont /ABCDEF+WPTypographicSymbols")
@@ -780,8 +808,8 @@ def test_synthetic_indirect_resources_xobject():
 
 
 def test_synthetic_wp_empty_bfrange_fires():
-    doc, page = _page_with_font("EOLLFN+WPTypographicSymbols", text="a")
-    xref = page.get_fonts(full=True)[0][0]
+    doc, page = _page_with_wp_context("EOLLFN+WPTypographicSymbols")
+    xref = _glyph_xref(page, "EOLLFN+WPTypographicSymbols")
     tu_xref = doc.get_new_xref()
     doc.update_object(tu_xref, "<< /Length 0 >>")
     doc.update_stream(tu_xref, b"begincmap\n1 beginbfrange\n<61> <61> []\nendbfrange\nendcmap\n")
@@ -794,7 +822,7 @@ def test_synthetic_wp_empty_bfrange_fires():
 
 def test_synthetic_wp_mapped_third_no_fire():
     doc, page = _page_with_font("EOLLFN+WPTypographicSymbols", text="a")
-    xref = page.get_fonts(full=True)[0][0]
+    xref = _glyph_xref(page, "EOLLFN+WPTypographicSymbols")
     tu_xref = doc.get_new_xref()
     doc.update_object(tu_xref, "<< /Length 0 >>")
     doc.update_stream(tu_xref, b"begincmap\n1 beginbfchar\n<61> <2153>\nendbfchar\nendcmap\n")
@@ -832,12 +860,16 @@ def test_synthetic_distant_digits_keep_prose_fraction():
 def test_synthetic_inline_indirect_font_xobject():
     inner = fitz.open()
     inner_page = inner.new_page(width=612, height=792)
-    inner_page.insert_text((72.0, 100.0), "a", fontsize=12.0, fontname="helv")
-    inner_page.insert_text((72.0, 120.0), "a", fontsize=12.0, fontname="tibo")
+    inner_page.insert_text((72.0, 100.0), "the value is ", fontsize=12.0, fontname="tiit")
+    w = fitz.get_text_length("the value is ", fontname="tiit", fontsize=12.0)
+    x = 72.0 + w
+    inner_page.insert_text((x, 100.0), "a", fontsize=12.0, fontname="helv")
+    inner_page.insert_text((x + 8.0, 100.0), "a", fontsize=12.0, fontname="tibo")
+    inner_page.insert_text((x + 16.0, 100.0), " percentage point", fontsize=12.0, fontname="tiit")
     inner_fonts = inner_page.get_fonts(full=True)
-    assert len(inner_fonts) == 2
-    helv_xref = inner_fonts[0][0]
-    tibo_xref = inner_fonts[1][0]
+    assert len(inner_fonts) == 3
+    helv_xref = [f[0] for f in inner_fonts if f[4] == "helv"][0]
+    tibo_xref = [f[0] for f in inner_fonts if f[4] == "tibo"][0]
     obj = inner.xref_object(helv_xref)
     inner.update_object(
         helv_xref, obj.replace("/BaseFont /Helvetica", "/BaseFont /ABCDEF+WPTypographicSymbols")
@@ -879,7 +911,7 @@ def test_synthetic_inline_indirect_font_xobject():
 
 def test_synthetic_wp_mapped_third_comment_still_mapped():
     doc, page = _page_with_font("EOLLFN+WPTypographicSymbols", text="a")
-    xref = page.get_fonts(full=True)[0][0]
+    xref = _glyph_xref(page, "EOLLFN+WPTypographicSymbols")
     tu_xref = doc.get_new_xref()
     doc.update_object(tu_xref, "<< /Length 0 >>")
     doc.update_stream(tu_xref, b"begincmap\n1 beginbfchar\n<61> <2153>\nendbfchar\nendcmap\n")
@@ -892,8 +924,8 @@ def test_synthetic_wp_mapped_third_comment_still_mapped():
 
 
 def test_synthetic_wp_oversized_bfrange_fires():
-    doc, page = _page_with_font("EOLLFN+WPTypographicSymbols", text="a")
-    xref = page.get_fonts(full=True)[0][0]
+    doc, page = _page_with_wp_context("EOLLFN+WPTypographicSymbols")
+    xref = _glyph_xref(page, "EOLLFN+WPTypographicSymbols")
     tu_xref = doc.get_new_xref()
     doc.update_object(tu_xref, "<< /Length 0 >>")
     doc.update_stream(
@@ -908,7 +940,7 @@ def test_synthetic_wp_oversized_bfrange_fires():
 
 def test_synthetic_wp_wrapped_bfrange_usable():
     doc, page = _page_with_font("EOLLFN+WPTypographicSymbols", text="a")
-    xref = page.get_fonts(full=True)[0][0]
+    xref = _glyph_xref(page, "EOLLFN+WPTypographicSymbols")
     tu_xref = doc.get_new_xref()
     doc.update_object(tu_xref, "<< /Length 0 >>")
     doc.update_stream(
@@ -934,18 +966,296 @@ def test_synthetic_wp_quote_operators_invoke(block):
     tibo_xref = fonts[1][0]
     obj = doc.xref_object(helv_xref)
     doc.update_object(
-        helv_xref, obj.replace("/BaseFont /Helvetica", "/BaseFont /ABCDEF+WPTypographicSymbols")
+        helv_xref, obj.replace("/BaseFont /Helvetica", "/BaseFont /PUTJXV+WPGreekCentury,Italic")
     )
     tibo_obj = doc.xref_object(tibo_xref)
     doc.update_object(
         tibo_xref,
-        tibo_obj.replace("/BaseFont /Times-Bold", "/BaseFont /GHIJKL+WPTypographicSymbols"),
+        tibo_obj.replace("/BaseFont /Times-Bold", "/BaseFont /CVPVWN+WPGreekCentury,Italic"),
     )
     _attach_cmap(doc, tibo_xref)
     content_xref = page.get_contents()[0]
     doc.update_stream(content_xref, block)
     hits = detect_native_fraction_defects(page)
     assert any(h.code == "unmapped_wp_symbol_font" for h in hits)
+    doc.close()
+
+
+def test_synthetic_wp_intraword_apostrophe_no_fire():
+    doc, page = _new_page()
+    page.insert_text((72.0, 100.0), "Committee", fontsize=12.0, fontname="helv")
+    w = fitz.get_text_length("Committee", fontname="helv", fontsize=12.0)
+    page.insert_text((72.0 + w, 100.0), "=", fontsize=12.0, fontname="tibo")
+    page.insert_text((72.0 + w + 4.0, 100.0), "s continued here", fontsize=12.0, fontname="helv")
+    fonts = page.get_fonts(full=True)
+    tibo_xref = [f[0] for f in fonts if f[4] == "tibo"][0]
+    obj = doc.xref_object(tibo_xref)
+    doc.update_object(
+        tibo_xref,
+        obj.replace("/BaseFont /Times-Bold", "/BaseFont /EOLLFN+WPTypographicSymbols"),
+    )
+    data = doc.tobytes()
+    doc.close()
+    doc2 = fitz.open(stream=data, filetype="pdf")
+    assert detect_unmapped_wp_symbol_fonts(doc2[0]) == ()
+    doc2.close()
+
+
+def test_synthetic_wp_plain_prose_no_fire():
+    doc, page = _new_page()
+    page.insert_text((72.0, 100.0), "plain prose ", fontsize=12.0, fontname="helv")
+    w = fitz.get_text_length("plain prose ", fontname="helv", fontsize=12.0)
+    page.insert_text((72.0 + w, 100.0), "A", fontsize=12.0, fontname="tibo")
+    page.insert_text((72.0 + w + 8.0, 100.0), " more prose here", fontsize=12.0, fontname="helv")
+    fonts = page.get_fonts(full=True)
+    tibo_xref = [f[0] for f in fonts if f[4] == "tibo"][0]
+    obj = doc.xref_object(tibo_xref)
+    doc.update_object(
+        tibo_xref,
+        obj.replace("/BaseFont /Times-Bold", "/BaseFont /EOLLFN+WPTypographicSymbols"),
+    )
+    data = doc.tobytes()
+    doc.close()
+    doc2 = fitz.open(stream=data, filetype="pdf")
+    assert detect_unmapped_wp_symbol_fonts(doc2[0]) == ()
+    doc2.close()
+
+
+def test_synthetic_bracket_math_fires():
+    doc, page = _new_page()
+    page.insert_text((72.0, 100.0), "(1 + g) ", fontsize=10.0, fontname="helv")
+    w = fitz.get_text_length("(1 + g) ", fontname="helv", fontsize=10.0)
+    x = 72.0 + w
+    page.insert_text((x, 92.0), "2", fontsize=7.0, fontname="helv")
+    page.insert_text((x, 100.0), "1", fontsize=7.0, fontname="helv")
+    page.insert_text((x + 8.0, 100.0), " percent.", fontsize=10.0, fontname="helv")
+    page.draw_line((x, 95.5), (x + 5.0, 95.5), color=(0, 0, 0), width=0.5)
+    hits = detect_stacked_fractions(page)
+    assert len(hits) == 1
+    assert "'2'/'1'" in hits[0].detail
+    doc.close()
+
+
+def test_timing_dense_integer_grid():
+    import time
+
+    doc = fitz.open()
+    page = doc.new_page(width=3200, height=800)
+    page.insert_text((40.0, 60.0), "Row 1", fontsize=10.0, fontname="helv")
+    for row in range(16):
+        y = 60.0 + row * 15.0
+        page.insert_text((40.0, y), f"R{row}", fontsize=10.0, fontname="helv")
+        for col in range(110):
+            page.insert_text(
+                (80.0 + col * 25.0, y), str(row * 110 + col + 1), fontsize=7.0, fontname="helv"
+            )
+    started = time.perf_counter()
+    detect_native_fraction_defects(page)
+    assert time.perf_counter() - started < 1.0
+    doc.close()
+
+
+def test_timing_decimal_grid():
+    import time
+
+    doc = fitz.open()
+    page = doc.new_page(width=3200, height=800)
+    for row in range(10):
+        y = 60.0 + row * 18.0
+        page.insert_text((40.0, y), f"R{row}", fontsize=10.0, fontname="helv")
+        for col in range(60):
+            page.insert_text((80.0 + col * 35.0, y), f"{col}.{row}", fontsize=8.0, fontname="helv")
+    started = time.perf_counter()
+    detect_native_fraction_defects(page)
+    assert time.perf_counter() - started < 1.0
+    doc.close()
+
+
+def test_synthetic_actualtext_doubled_vulgar():
+    doc = fitz.open()
+    page = doc.new_page(width=612, height=792)
+    page.insert_text((72.0, 100.0), "the value is ", fontsize=10.0, fontname="helv")
+    w = fitz.get_text_length("the value is ", fontname="helv", fontsize=10.0)
+    x = 72.0 + w
+    page.insert_text((x, 92.0), "1", fontsize=7.0, fontname="tibo")
+    page.insert_text((x, 100.0), "2", fontsize=7.0, fontname="tibo")
+    page.insert_text((x + 8.0, 100.0), " percent here", fontsize=10.0, fontname="helv")
+    fonts = page.get_fonts(full=True)
+    tibo_xref = [f[0] for f in fonts if f[4] == "tibo"][0]
+    tu_xref = doc.get_new_xref()
+    doc.update_object(tu_xref, "<< /Length 0 >>")
+    doc.update_stream(
+        tu_xref, b"begincmap\n2 beginbfchar\n<31> <00BD>\n<32> <00BD>\nendbfchar\nendcmap\n"
+    )
+    obj = doc.xref_object(tibo_xref)
+    doc.update_object(tibo_xref, obj.replace("/Encoding", f"/ToUnicode {tu_xref} 0 R /Encoding"))
+    data = doc.tobytes()
+    doc.close()
+    doc2 = fitz.open(stream=data, filetype="pdf")
+    hits = detect_native_fraction_defects(doc2[0])
+    assert any(h.code == "doubled_vulgar_fraction" for h in hits)
+    doc2.close()
+
+
+def test_synthetic_close_mates_with_sentence_fires():
+    doc, page = _new_page()
+    page.insert_text((72.0, 100.0), "growth of about ", fontsize=10.0, fontname="helv")
+    w = fitz.get_text_length("growth of about ", fontname="helv", fontsize=10.0)
+    x1 = 72.0 + w
+    page.insert_text((x1, 92.0), "1", fontsize=7.0, fontname="helv")
+    page.insert_text((x1, 100.0), "4", fontsize=7.0, fontname="helv")
+    page.insert_text((x1 + 8.0, 100.0), " percent - ", fontsize=10.0, fontname="helv")
+    w2 = fitz.get_text_length(" percent - ", fontname="helv", fontsize=10.0)
+    x2 = x1 + 8.0 + w2 + 2.0
+    page.insert_text((x2, 92.0), "1", fontsize=7.0, fontname="helv")
+    page.insert_text((x2, 100.0), "2", fontsize=7.0, fontname="helv")
+    hits = detect_stacked_fractions(page)
+    assert len(hits) == 2
+    doc.close()
+
+
+def test_synthetic_intervening_prose_fires():
+    doc, page = _new_page()
+    page.insert_text((72.0, 100.0), "about ", fontsize=10.0, fontname="helv")
+    w = fitz.get_text_length("about ", fontname="helv", fontsize=10.0)
+    x1 = 72.0 + w
+    page.insert_text((x1, 92.0), "1", fontsize=7.0, fontname="helv")
+    page.insert_text((x1, 100.0), "4", fontsize=7.0, fontname="helv")
+    page.insert_text((x1 + 8.0, 100.0), " percent here ", fontsize=10.0, fontname="helv")
+    w2 = fitz.get_text_length(" percent here ", fontname="helv", fontsize=10.0)
+    x2 = x1 + 8.0 + w2
+    page.insert_text((x2, 92.0), "1", fontsize=7.0, fontname="helv")
+    page.insert_text((x2, 100.0), "2", fontsize=7.0, fontname="helv")
+    hits = detect_stacked_fractions(page)
+    assert len(hits) == 2
+    doc.close()
+
+
+def test_synthetic_center_over_host_no_fire():
+    doc, page = _new_page()
+    page.insert_text((100.0, 100.0), "about ", fontsize=10.0, fontname="helv")
+    w = fitz.get_text_length("about ", fontname="helv", fontsize=10.0)
+    x = 100.0 + w
+    page.insert_text((x, 92.0), "1", fontsize=7.0, fontname="helv")
+    page.insert_text((x, 105.0), "4", fontsize=7.0, fontname="helv")
+    assert detect_stacked_fractions(page) == ()
+    doc.close()
+
+
+def test_synthetic_wp_byte_coverage_only_fires():
+    doc, page = _page_with_wp_context("EOLLFN+WPTypographicSymbols")
+    xref = _glyph_xref(page, "EOLLFN+WPTypographicSymbols")
+    tu_xref = doc.get_new_xref()
+    doc.update_object(tu_xref, "<< /Length 0 >>")
+    doc.update_stream(tu_xref, b"begincmap\n1 beginbfchar\n<62> <0061>\nendbfchar\nendcmap\n")
+    obj = doc.xref_object(xref)
+    doc.update_object(xref, obj.replace("/Encoding", f"/ToUnicode {tu_xref} 0 R /Encoding"))
+    hits = detect_native_fraction_defects(page)
+    assert any(h.code == "unmapped_wp_symbol_font" for h in hits)
+    doc.close()
+
+
+def test_synthetic_wp_char_coverage_multichar_fires():
+    doc, page = _page_with_wp_context("EOLLFN+WPTypographicSymbols")
+    xref = _glyph_xref(page, "EOLLFN+WPTypographicSymbols")
+    tu_xref = doc.get_new_xref()
+    doc.update_object(tu_xref, "<< /Length 0 >>")
+    doc.update_stream(tu_xref, b"begincmap\n1 beginbfchar\n<61> <00610062>\nendbfchar\nendcmap\n")
+    obj = doc.xref_object(xref)
+    doc.update_object(xref, obj.replace("/Encoding", f"/ToUnicode {tu_xref} 0 R /Encoding"))
+    hits = detect_native_fraction_defects(page)
+    assert any(h.code == "unmapped_wp_symbol_font" for h in hits)
+    doc.close()
+
+
+def test_synthetic_wp_family_fallback_flags():
+    class _Doc:
+        def xref_get_key(self, xref, name):
+            return ("null", "null")
+
+        def xref_is_stream(self, xref):
+            return False
+
+        def xref_stream(self, xref):
+            return None
+
+        def xref_object(self, xref):
+            return ""
+
+    class _FakePage:
+        parent = _Doc()
+
+        def get_fonts(self, full=True):
+            return [
+                (
+                    5,
+                    "n/a",
+                    "Type1",
+                    "ABCDEF+WPTypographicSymbols,Bold",
+                    "helv",
+                    "WinAnsiEncoding",
+                    0,
+                )
+            ]
+
+        def get_text(self, mode):
+            assert mode == "dict"
+            return {
+                "blocks": [
+                    {
+                        "type": 0,
+                        "lines": [
+                            {
+                                "dir": (1.0, 0.0),
+                                "spans": [
+                                    {
+                                        "text": "the value is ",
+                                        "size": 12.0,
+                                        "font": "Times-Bold",
+                                        "bbox": (72.0, 87.4, 130.0, 103.4),
+                                    },
+                                    {
+                                        "text": "a",
+                                        "size": 12.0,
+                                        "font": "WPTypographicSymbols",
+                                        "bbox": (130.0, 87.4, 137.3, 103.4),
+                                    },
+                                    {
+                                        "text": " percentage point",
+                                        "size": 12.0,
+                                        "font": "Times-Bold",
+                                        "bbox": (137.3, 87.4, 220.0, 103.4),
+                                    },
+                                ],
+                            }
+                        ],
+                    }
+                ]
+            }
+
+        def read_contents(self):
+            return b""
+
+        def get_xobjects(self):
+            return []
+
+    hits = detect_unmapped_wp_symbol_fonts(_FakePage())
+    assert len(hits) == 1
+    assert hits[0].code == "unmapped_wp_symbol_font"
+
+
+def test_synthetic_wp_nonascii_bfrange_skipped():
+    doc, page = _page_with_wp_context("EOLLFN+WPTypographicSymbols")
+    xref = _glyph_xref(page, "EOLLFN+WPTypographicSymbols")
+    tu_xref = doc.get_new_xref()
+    doc.update_object(tu_xref, "<< /Length 0 >>")
+    doc.update_stream(
+        tu_xref,
+        b"begincmap\n1 beginbfchar\n<61> <0061>\nendbfchar\n1 beginbfrange\n<62> <62> [<ff> <0062>]\nendbfrange\nendcmap\n",
+    )
+    obj = doc.xref_object(xref)
+    doc.update_object(xref, obj.replace("/Encoding", f"/ToUnicode {tu_xref} 0 R /Encoding"))
+    assert detect_native_fraction_defects(page) == ()
     doc.close()
 
 
@@ -1070,17 +1380,19 @@ def test_real_lcnwpq_cairo_zero_wp():
 
 @NEEDS_FED
 def test_real_scan_dg_pages():
-    assert SCAN_PATH.exists()
+    if not SCAN_PATH.exists():
+        pytest.skip("scan_patterns.json not mounted")
     data = json.loads(SCAN_PATH.read_text())
     dg = data["dg"]
-    assert len(dg) == 25
     firing: list[str] = []
     quiet: list[str] = []
+    scanned = 0
     for stem, page1, _n in dg:
         fname = stem + ".pdf"
         path = FED_PDFS / fname
         if not path.exists():
             continue
+        scanned += 1
         doc = fitz.open(str(path))
         hits = detect_native_fraction_defects(doc[page1 - 1])
         if hits:
@@ -1088,10 +1400,30 @@ def test_real_scan_dg_pages():
         else:
             quiet.append(f"{stem} p{page1}")
         doc.close()
-    # Only the three LaTeX projections pages fire; footnotes/page numbers stay quiet.
-    assert len(firing) == 3
-    assert all("2012-06-20-projections" in f for f in firing)
-    assert len(quiet) == 22
+    assert scanned > 0
+    # Only the LaTeX projections pages fire; footnotes/page numbers stay quiet.
+    expected_firing = [f for f in firing + quiet if "2012-06-20-projections" in f]
+    assert firing == expected_firing
+    assert len(quiet) == scanned - len(expected_firing)
+
+
+def test_preceding_sentence_prevents_adjacent_unruled_fractions_from_suppressing_each_other():
+    """Pins _has_preceding_sentence: two adjacent unruled inline stacked fractions
+    following a multi-word sentence with no intervening alphabetic prose must not
+    treat each other as table row-mates."""
+    doc, page = _new_page()
+    y = 120.0
+    prefix = "The estimate was "
+    page.insert_text((72.0, y), prefix, fontsize=10.0, fontname="helv")
+    x1 = 72.0 + fitz.get_text_length(prefix, fontsize=10.0, fontname="helv")
+    page.insert_text((x1, y - 5.0), "1", fontsize=7.0, fontname="helv")
+    page.insert_text((x1, y + 1.5), "2", fontsize=7.0, fontname="helv")
+    x2 = x1 + 16.0
+    page.insert_text((x2, y - 5.0), "3", fontsize=7.0, fontname="helv")
+    page.insert_text((x2, y + 1.5), "4", fontsize=7.0, fontname="helv")
+    hits = detect_native_fraction_defects(page)
+    assert any(h.code == "stacked_fraction" and "'1'/'2'" in h.detail for h in hits)
+    doc.close()
 
 
 # ---------------------------------------------------------------------------
@@ -1154,7 +1486,7 @@ def _e2e_wp_pdf(path, line, **kwargs):
     page.insert_text((72, ly), "the value is ", fontname="helv", fontsize=10)
     x = 72 + fitz.get_text_length("the value is ", fontname="helv", fontsize=10)
     page.insert_text((x, ly), "a", fontname="tibo", fontsize=12)
-    page.insert_text((x + 8, ly), " here", fontname="helv", fontsize=10)
+    page.insert_text((x + 8, ly), " percentage point", fontname="helv", fontsize=10)
     fonts = page.get_fonts(full=True)
     tibo_xref = [f[0] for f in fonts if f[4] == "tibo"][0]
     obj = doc.xref_object(tibo_xref)
