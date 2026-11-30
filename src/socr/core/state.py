@@ -22,6 +22,7 @@ from typing import Any
 
 from socr.core.born_digital import DocumentAssessment
 from socr.core.document import DocumentHandle
+from socr.core.native_numeric_defects import has_unresolved_native_numeric_defect
 from socr.core.native_paragraphs import NativeVocabulary, native_vocabulary
 from socr.core.result import DocumentStatus, EngineResult, FailureMode, PageOutput
 
@@ -76,7 +77,8 @@ def layer_is_admissible_evidence(ps) -> bool:
     geometry, and a correct ``-350`` withheld because the layer had dropped the minus.
 
     Takes the UNION (``prior_ocr_layer_suspect``, scan-failed included): "unknown" is not
-    a reason to trust the words either. Refusing evidence is never destructive -- the
+    a reason to trust the words either. Unresolved native numeric defects and failed
+    numeric scans likewise make the layer inadmissible. Refusing evidence is never destructive -- the
     consumer behaves exactly as it does on a page with NO text layer, which is the state
     every one of them already handles, so each abstains into a path it already has.
 
@@ -88,7 +90,9 @@ def layer_is_admissible_evidence(ps) -> bool:
     guard that crashed the whole table ladder pass (round 4). The readers the log lists as
     NOT gated are tracked in GitHub issue #1205.
     """
-    return not bool(getattr(ps, "prior_ocr_layer_suspect", False))
+    return not (
+        getattr(ps, "prior_ocr_layer_suspect", False) or has_unresolved_native_numeric_defect(ps)
+    )
 
 
 @dataclass
@@ -148,6 +152,8 @@ class PageState:
     #: ``glyph_recovery.count_minus_as_digit_hits``.
     minus_as_digit_hits: int = 0
     minus_as_digit_scan_failed: bool = False
+    native_numeric_defects: list[dict] = field(default_factory=list)
+    native_numeric_defect_scan_failed: bool = False
     #: #1185: the page's text layer, read on every page (``PageAssessment.own_layer_text``).
     #: The reference a model reading's numbers are compared with; in memory only.
     own_layer_text: str = ""
@@ -250,6 +256,8 @@ class PageState:
     #: #1381: a slice of the page's own layer was appended to the shipped text after the reading
     #: (the equation sidecar block). Such a text is not an independent reading of the page.
     layer_text_spliced: bool = False
+    #: A nonempty native slice was actually included in a post-reading splice.
+    native_text_spliced: bool = False
     text_ink_unread: bool = False
     text_coverage_unknown: bool = False
     #: #165: sparse, span-level coverage evidence from whichever recovery lane
@@ -1038,6 +1046,10 @@ class DocumentState:
                 )
                 ps.minus_as_digit_hits = getattr(pa, "minus_as_digit_hits", 0)
                 ps.minus_as_digit_scan_failed = getattr(pa, "minus_as_digit_scan_failed", False)
+                ps.native_numeric_defects = list(getattr(pa, "native_numeric_defects", ()) or ())
+                ps.native_numeric_defect_scan_failed = getattr(
+                    pa, "native_numeric_defect_scan_failed", False
+                )
                 ps.control_byte_digit_hits = getattr(pa, "control_byte_digit_hits", 0)
                 ps.control_byte_scan_failed = getattr(pa, "control_byte_scan_failed", False)
                 ps.invisible_text_over_raster = getattr(pa, "invisible_text_over_raster", False)

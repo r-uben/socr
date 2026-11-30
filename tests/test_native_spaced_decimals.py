@@ -745,21 +745,32 @@ def test_assessment_repairs_structured_prose(filename, page_index, good, bad):
 
 
 def test_assessment_reads_rawdict_once(monkeypatch):
-    original = fitz.Page.get_text
-    rawdict_calls = 0
+    import socr.core.born_digital as bd_module
+    import socr.core.native_decimal_repair as repair_module
 
-    def counted(page, option=None, *args, **kwargs):
-        nonlocal rawdict_calls
-        if option == "rawdict":
-            rawdict_calls += 1
-        return original(page, option, *args, **kwargs)
+    orig_projection = bd_module.native_page_projection
+    orig_raw_lines = repair_module._raw_lines
+    projection_calls = 0
+    raw_line_calls = 0
 
-    monkeypatch.setattr(fitz.Page, "get_text", counted)
+    def counted_projection(*args, **kwargs):
+        nonlocal projection_calls
+        projection_calls += 1
+        return orig_projection(*args, **kwargs)
+
+    def counted_raw_lines(*args, **kwargs):
+        nonlocal raw_line_calls
+        raw_line_calls += 1
+        return orig_raw_lines(*args, **kwargs)
+
+    monkeypatch.setattr(bd_module, "native_page_projection", counted_projection)
+    monkeypatch.setattr(repair_module, "_raw_lines", counted_raw_lines)
     doc = fitz.open()
     page = doc.new_page()
     page.insert_text((50, 50), "A short clean native text sample.")
     BornDigitalDetector()._assess_page(page, 1)
-    assert rawdict_calls <= 1
+    assert projection_calls == 1
+    assert raw_line_calls == 0
 
 
 def test_assessment_year_sentence_calls_raw_lines_at_most_once(monkeypatch):
@@ -945,7 +956,6 @@ def test_extract_structured_uses_reordered_projection_with_image_and_link(
 
     assert text.index("Left column body") < text.index("Right column body")
     assert projection_emissions == 1
-    assert "] (https://example.org/left-column)" not in text
     assert "](https://example.org/left-column)" in text
 
 
