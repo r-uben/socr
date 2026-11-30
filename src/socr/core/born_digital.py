@@ -21,7 +21,7 @@ import re
 import statistics
 import unicodedata
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 import fitz
@@ -38,8 +38,10 @@ from socr.core.native_decimal_repair import (
     native_page_text,
 )
 from socr.core.native_numeric_defects import (
+    NativeNumericDefect,
     NativeNumericDefectReport,
     detect_native_numeric_defects,
+    has_unresolved_native_numeric_defect,
 )
 from socr.core.pdf import apply_glyph_recovery, open_pdf
 
@@ -3991,25 +3993,47 @@ class BornDigitalDetector:
         assessment.dominant_text_direction = direction
         projection = self._native_projection_this_page
         if projection is not None and (
-            projection.repairs or projection.reordered or projection.unresolved_candidates
+            projection.repairs
+            or projection.reordered
+            or projection.unresolved_candidates
+            or projection.reorder_aborted
         ):
             assessment.notes.append(
                 "native projection: "
                 f"repaired_lines={len(projection.repairs)}, "
                 f"reordered_columns={projection.reordered}, "
-                f"unresolved_decimal_lines={len(projection.unresolved_candidates)}"
+                f"unresolved_decimal_lines={len(projection.unresolved_candidates)}, "
+                f"reorder_aborted={projection.reorder_aborted}"
             )
         assessment.native_numeric_defects = numeric_defects.to_dicts()
         assessment.native_numeric_defect_scan_failed = numeric_defects.scan_failed
-        if numeric_defects.has_unresolved or numeric_defects.scan_failed:
+        if projection is not None and projection.unresolved_candidates:
+            assessment.native_numeric_defects.extend(
+                asdict(
+                    NativeNumericDefect(
+                        code="unresolved_spaced_decimal",
+                        disposition="unresolved",
+                        locator=f"decimal_candidate:{index}",
+                        detail=f"Unresolved spaced decimal candidate: {line!r}",
+                    )
+                )
+                for index, line in enumerate(projection.unresolved_candidates, start=1)
+            )
+        if has_unresolved_native_numeric_defect(assessment):
             assessment.layer_refused_for_shape_alone = False
             if assessment.is_born_digital:
                 assessment.needs_ocr_enhancement = True
+            defect_codes = sorted(
+                {
+                    d["code"]
+                    for d in assessment.native_numeric_defects
+                    if isinstance(d, dict) and d.get("code")
+                }
+            )
             assessment.notes.append(
                 "Native numeric defect scan failed"
                 if numeric_defects.scan_failed
-                else "Unresolved native numeric defects: "
-                + ", ".join(sorted(numeric_defects.codes))
+                else "Unresolved native numeric defects: " + ", ".join(defect_codes)
             )
         # #1203: stamped for EVERY return site, the same single-stamping-point discipline
         # the direction and the GH-520 counts use below. Idempotent on the born-digital
@@ -4124,6 +4148,9 @@ class BornDigitalDetector:
         """
         try:
             if prior_ocr[0] or prior_ocr[1]:
+                return False
+            projection = getattr(self, "_native_projection_this_page", None)
+            if projection is not None and projection.unresolved_candidates:
                 return False
             if numeric_defects is None:
                 numeric_defects = detect_native_numeric_defects(page)

@@ -21,6 +21,7 @@ class NativePageProjection:
     repairs: dict[tuple[int, int], tuple[str, str]]
     reordered: bool
     unresolved_candidates: tuple[str, ...] = ()
+    reorder_aborted: bool = False
 
 
 def _raw_lines(page, fitz):
@@ -348,7 +349,8 @@ def _native_projection(page, fitz, *, has_tables=None):
                         line_index,
                     )
                 )
-    ordered = _reorder_columns(entries, page, has_tables=has_tables)
+    reorder_status = {}
+    ordered = _reorder_columns(entries, page, has_tables=has_tables, status=reorder_status)
     reordered = ordered is not entries
     return NativePageProjection(
         ordered,
@@ -356,6 +358,7 @@ def _native_projection(page, fitz, *, has_tables=None):
         repairs,
         reordered,
         tuple(unresolved_candidates),
+        bool(reorder_status.get("aborted", False)),
     )
 
 
@@ -412,7 +415,7 @@ def native_decimal_candidates(page) -> tuple[str, ...]:
     return tuple(candidates)
 
 
-def _reorder_columns(entries, page, *, has_tables=None):
+def _reorder_columns(entries, page, *, has_tables=None, status=None):
     """Reorder only a proven two-column stream emitted right side first."""
     if len(entries) < 6:
         return entries
@@ -512,6 +515,8 @@ def _reorder_columns(entries, page, *, has_tables=None):
         # Reordering around an unclassified line would strand part of a column
         # in stream order. Preserve the whole source order when the band cannot
         # be isolated cleanly.
+        if status is not None:
+            status["aborted"] = True
         return entries
     left_band = [e for e in participants if e[1][2] <= gutter]
     right_band = [e for e in participants if e[1][0] >= gutter]

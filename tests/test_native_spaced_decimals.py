@@ -48,7 +48,9 @@ def _line(chars):
     }
 
 
-def _page_projection(page, *, reordered=False, repairs=None, transform=None, unresolved=()):
+def _page_projection(
+    page, *, reordered=False, repairs=None, transform=None, unresolved=(), reorder_aborted=False
+):
     blocks = page.get_text("dict", flags=fitz.TEXTFLAGS_TEXT).get("blocks", [])
     entries = []
     text_block_index = 0
@@ -81,6 +83,7 @@ def _page_projection(page, *, reordered=False, repairs=None, transform=None, unr
         repairs or {},
         reordered,
         tuple(unresolved),
+        reorder_aborted,
     )
 
 
@@ -1037,6 +1040,96 @@ def test_projection_notes_report_repairs_reordering_and_unresolved(monkeypatch):
     )
 
 
+def test_unresolved_decimal_candidate_is_a_fail_closed_numeric_defect(monkeypatch):
+    import socr.core.born_digital as born_digital_module
+    from socr.core.native_numeric_defects import (
+        NativeNumericDefectReport,
+        has_unresolved_native_numeric_defect,
+    )
+
+    docs = []
+
+    def make_page(text):
+        doc = fitz.open()
+        page = doc.new_page()
+        page.insert_text((50, 50), text)
+        docs.append(doc)
+        return page
+
+    clean_page = make_page("Clean native prose has enough words to qualify as born digital.")
+    repaired_page = make_page(
+        "The measured value is 1 .3 percent, followed by sufficient clean prose for assessment."
+    )
+    unresolved_page = make_page(
+        "The measured value is 1 . 3 percent, followed by sufficient clean prose for assessment."
+    )
+
+    def projection_for(page, *, has_tables=None):
+        projection = _page_projection(page)
+        if page is repaired_page:
+            source = projection.lines[0][0]
+            corrected = source.replace("1 .3", "1.3")
+            lines = [(corrected, *projection.lines[0][1:])]
+            return NativePageProjection(lines, True, {(0, 0): (source, corrected)}, False)
+        if page is unresolved_page:
+            candidate = projection.lines[0][0]
+            return _page_projection(page, unresolved=(candidate,))
+        return projection
+
+    monkeypatch.setattr(born_digital_module, "native_page_projection", projection_for)
+    detector = BornDigitalDetector()
+    clean_assessment = detector._assess_page(clean_page, 1)
+    repaired_assessment = detector._assess_page(repaired_page, 2)
+    unresolved_assessment = detector._assess_page(unresolved_page, 3)
+
+    assert not has_unresolved_native_numeric_defect(clean_assessment)
+    assert not has_unresolved_native_numeric_defect(repaired_assessment)
+    assert unresolved_assessment.is_born_digital
+    assert unresolved_assessment.needs_ocr_enhancement is True
+    assert any(
+        defect["code"] == "unresolved_spaced_decimal"
+        and defect["disposition"] == "unresolved"
+        and defect["locator"] == "decimal_candidate:1"
+        for defect in unresolved_assessment.native_numeric_defects
+    )
+    assert has_unresolved_native_numeric_defect(unresolved_assessment) is True
+
+    detector._native_projection_this_page = NativePageProjection([], False, {}, False, ("1 . 3",))
+    assert not detector._shape_refusal_layer_is_clean(
+        unresolved_page,
+        "Enough clean text is available for this shape refusal check.",
+        (False, False),
+        numeric_defects=NativeNumericDefectReport(),
+    )
+
+
+def test_reorder_abort_is_recorded_in_projection_and_assessment(monkeypatch):
+    import socr.core.born_digital as born_digital_module
+    import socr.tables.column_gutter as gutter_module
+    from socr.core.native_decimal_repair import native_page_projection
+
+    monkeypatch.setattr(gutter_module, "detect_column_gutter", lambda _words: 300.0)
+    doc = fitz.open()
+    page = doc.new_page()
+    for index in range(3):
+        page.insert_text((320, 100 + index * 20), f"Right column body line {index}.")
+    page.insert_text((80, 400), "Left column detached line.")
+    for index in range(3):
+        page.insert_text((80, 100 + index * 20), f"Left column body line {index}.")
+
+    projection = native_page_projection(page, has_tables=False)
+    assert projection.reorder_aborted is True
+    assert projection.reordered is False
+    monkeypatch.setattr(
+        born_digital_module,
+        "native_page_projection",
+        lambda _page, *, has_tables=None: projection,
+    )
+    assessment = BornDigitalDetector()._assess_page(page, 1)
+
+    assert any("reorder_aborted=True" in note for note in assessment.notes)
+
+
 def test_projection_link_emission_falls_back_on_bad_line_keys():
     doc = fitz.open()
     page = doc.new_page()
@@ -1080,6 +1173,7 @@ def test_real_2024_projection_repairs_and_orders_page_74():
     with fitz.open(path) as doc:
         page = doc[73]
         text = native_page_text(page)
+        assessment = BornDigitalDetector()._assess_page(page, 74)
         positions = [
             text.index(term)
             for term in (
@@ -1110,6 +1204,9 @@ def test_real_2024_projection_repairs_and_orders_page_74():
         assert reflowed.index("Forecast Uncertainty") < reflowed.index("The economic projections")
         assert reflowed.index("the numbers") < reflowed.index("reported in table")
         assert "1.3 to 4.7" in re.sub(r"\s+", " ", reflowed)
+        from socr.core.native_numeric_defects import has_unresolved_native_numeric_defect
+
+        assert not has_unresolved_native_numeric_defect(assessment)
 
 
 def _tiny_png():
