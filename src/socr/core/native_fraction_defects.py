@@ -27,6 +27,7 @@ geometry of inline fractions.
 
 from __future__ import annotations
 
+import bisect
 import re
 from dataclasses import dataclass
 
@@ -688,6 +689,8 @@ def _greedy_pairs(
     painted: list[_Span] | None,
     require_identical: bool = False,
 ) -> list[tuple[_Span, _Span, float]]:
+    sorted_runs = sorted(all_runs, key=lambda r: r.perp_c)
+    perps = [r.perp_c for r in sorted_runs]
     scored: list[tuple[float, _Span, _Span, float]] = []
     for i in range(len(candidates)):
         for j in range(i + 1, len(candidates)):
@@ -716,7 +719,10 @@ def _greedy_pairs(
                 continue
             if lower.perp_c - upper.perp_c >= host:
                 continue
-            mates = _find_row_mates(spans, all_runs, upper, lower, host)
+            tol = 0.5 * max(upper.size, lower.size)
+            band_lo = bisect.bisect_left(perps, upper.perp_c - tol)
+            band_hi = bisect.bisect_right(perps, lower.perp_c + tol)
+            mates = _find_row_mates(spans, sorted_runs[band_lo:band_hi], upper, lower, host)
             if mates is not None and not has_rule:
                 painted_digits = (
                     _painted_are_digits(painted, upper, lower) if painted is not None else False
@@ -837,7 +843,13 @@ def _decode_cmap_dst(hex_str: str) -> str:
     return "".join(chr(b) for b in raw)
 
 
-def _parse_cmap_sources(data: bytes) -> dict[int, str]:
+_MAX_BFRANGE_SPAN = 4096
+_MAX_CMAP_ENTRIES = 65536
+_BFRANGE_TOKEN_RE = re.compile(rb"<([0-9A-Fa-f]+)>|\[([^\]]*)\]")
+_BFRANGE_HEX_RE = re.compile(rb"<([^>]*)>")
+
+
+def _parse_cmap_sources(data: bytes) -> dict[int, str] | None:
     stripped = re.sub(rb"%[^\n\r]*", b"", data or b"")
     mapping: dict[int, str] = {}
     for section in re.findall(rb"beginbfchar(.+?)endbfchar", stripped, re.DOTALL):
@@ -845,50 +857,61 @@ def _parse_cmap_sources(data: bytes) -> dict[int, str]:
             dst_str = _decode_cmap_dst(dst.decode("ascii"))
             if not dst_str:
                 continue
+            if len(mapping) >= _MAX_CMAP_ENTRIES:
+                return None
             try:
                 mapping[int(src.decode("ascii"), 16)] = dst_str
             except ValueError:
                 continue
     for section in re.findall(rb"beginbfrange(.+?)endbfrange", stripped, re.DOTALL):
-        for line in section.splitlines():
-            text = line.strip()
-            bracket = re.search(rb"\[(.+?)\]", text, re.DOTALL)
-            if bracket is not None:
-                pair = re.findall(rb"<([0-9A-Fa-f]+)>", text[: bracket.start()])
-                if len(pair) < 2:
-                    continue
-                try:
-                    lo = int(pair[0].decode("ascii"), 16)
-                    hi = int(pair[1].decode("ascii"), 16)
-                except ValueError:
-                    continue
-                if lo > hi:
-                    continue
-                dsts = re.findall(rb"<([0-9A-Fa-f]+)>", bracket.group(1))
+        tokens = list(_BFRANGE_TOKEN_RE.finditer(section))
+        i = 0
+        while i < len(tokens):
+            if tokens[i].group(1) is None:
+                i += 1
+                continue
+            if i + 1 >= len(tokens) or tokens[i + 1].group(1) is None:
+                break
+            try:
+                lo = int(tokens[i].group(1).decode("ascii"), 16)
+                hi = int(tokens[i + 1].group(1).decode("ascii"), 16)
+            except ValueError:
+                break
+            if i + 2 >= len(tokens):
+                break
+            dst_token = tokens[i + 2]
+            if dst_token.group(2) is not None:
+                dsts = _BFRANGE_HEX_RE.findall(dst_token.group(2) or b"")
                 if not dsts:
+                    i += 3
                     continue
+                if lo > hi or hi - lo > _MAX_BFRANGE_SPAN:
+                    return None
+                if len(mapping) + len(dsts) > _MAX_CMAP_ENTRIES:
+                    return None
                 for idx, dst in enumerate(dsts):
                     dst_str = _decode_cmap_dst(dst.decode("ascii"))
                     if not dst_str:
                         continue
                     mapping[lo + idx] = dst_str
-            else:
-                hexes = re.findall(rb"<([0-9A-Fa-f]+)>", text)
-                if len(hexes) < 3:
-                    continue
+                i += 3
+            elif dst_token.group(1) is not None:
                 try:
-                    lo = int(hexes[0].decode("ascii"), 16)
-                    hi = int(hexes[1].decode("ascii"), 16)
-                    dst_start = int(hexes[2].decode("ascii"), 16)
+                    dst_start = int(dst_token.group(1).decode("ascii"), 16)
                 except ValueError:
-                    continue
-                if lo > hi:
-                    continue
+                    break
+                if lo > hi or hi - lo > _MAX_BFRANGE_SPAN:
+                    return None
+                if len(mapping) + (hi - lo + 1) > _MAX_CMAP_ENTRIES:
+                    return None
                 for offset in range(hi - lo + 1):
                     point = dst_start + offset
                     if point > 0x10FFFF:
                         break
                     mapping[lo + offset] = chr(point)
+                i += 3
+            else:
+                i += 1
     return mapping
 
 
@@ -931,7 +954,7 @@ def _has_usable_tounicode(
 
 
 _TF_RE = re.compile(rb"/([A-Za-z0-9._+-]+)\s+[-+]?(?:\d+\.?\d*|\.\d+)\s+Tf\b")
-_SHOW_RE = re.compile(rb"(?:Tj|TJ|'|\")\b")
+_SHOW_RE = re.compile(rb"(?:\b(?:Tj|TJ)\b|['\"](?=\s|$|[(\[<%\/]))")
 _XOBJ_FONT_RE = re.compile(r"/Font\s*<<(.+?)>>", re.DOTALL)
 _FONT_ENTRY_RE = re.compile(r"/([A-Za-z0-9_.+-]+)\s+(\d+)\s+0\s+R")
 

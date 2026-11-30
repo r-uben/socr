@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 from pathlib import Path
@@ -21,7 +22,12 @@ PDF_DIR = Path(
     os.environ.get("SOCR_FED_PDF_DIR", "/Volumes/Main/Library/Databases/socr/inputs/fed/pdfs")
 )
 FED_PDFS = PDF_DIR
-SCAN_PATH = Path("/Volumes/Main/Library/socr-work/fullrun/audit/handcheck150/scan_patterns.json")
+SCAN_PATH = Path(
+    os.environ.get(
+        "SOCR_SCAN_PATTERNS_PATH",
+        "/Volumes/Main/Library/socr-work/fullrun/audit/handcheck150/scan_patterns.json",
+    )
+)
 
 
 def _new_page() -> tuple[fitz.Document, fitz.Page]:
@@ -367,7 +373,7 @@ def test_combined_api_shape_and_frozen():
     assert hit.locator.startswith("y=")
     assert " x=" in hit.locator
     assert hit.detail
-    with pytest.raises(Exception):
+    with pytest.raises(dataclasses.FrozenInstanceError):
         hit.code = "other"  # type: ignore[misc]
     doc.close()
 
@@ -858,9 +864,13 @@ def test_synthetic_inline_indirect_font_xobject():
     font_dict = outer.get_new_xref()
     outer.update_object(font_dict, f"<< /helv {helv_outer} 0 R /tibo {tibo_outer} 0 R >>")
     target_obj = outer.xref_object(target)
-    outer.update_object(
-        target, target_obj.replace("/Resources 7 0 R", f"/Resources << /Font {font_dict} 0 R >>")
-    )
+    res_kind, res_val = outer.xref_get_key(target, "Resources")
+    assert res_kind == "xref", (res_kind, res_val)
+    old_res = f"/Resources {res_val}"
+    assert old_res in target_obj
+    new_obj = target_obj.replace(old_res, f"/Resources << /Font {font_dict} 0 R >>")
+    assert new_obj != target_obj
+    outer.update_object(target, new_obj)
     hits = detect_native_fraction_defects(outer_page)
     assert any(h.code == "unmapped_wp_symbol_font" for h in hits)
     inner.close()
@@ -878,6 +888,64 @@ def test_synthetic_wp_mapped_third_comment_still_mapped():
     content_xref = page.get_contents()[0]
     doc.update_stream(content_xref, doc.xref_stream(content_xref) + b"\n% (note)\n")
     assert detect_native_fraction_defects(page) == ()
+    doc.close()
+
+
+def test_synthetic_wp_oversized_bfrange_fires():
+    doc, page = _page_with_font("EOLLFN+WPTypographicSymbols", text="a")
+    xref = page.get_fonts(full=True)[0][0]
+    tu_xref = doc.get_new_xref()
+    doc.update_object(tu_xref, "<< /Length 0 >>")
+    doc.update_stream(
+        tu_xref, b"begincmap\n1 beginbfrange\n<0000> <FFFFF> <0041>\nendbfrange\nendcmap\n"
+    )
+    obj = doc.xref_object(xref)
+    doc.update_object(xref, obj.replace("/Encoding", f"/ToUnicode {tu_xref} 0 R /Encoding"))
+    hits = detect_native_fraction_defects(page)
+    assert any(h.code == "unmapped_wp_symbol_font" for h in hits)
+    doc.close()
+
+
+def test_synthetic_wp_wrapped_bfrange_usable():
+    doc, page = _page_with_font("EOLLFN+WPTypographicSymbols", text="a")
+    xref = page.get_fonts(full=True)[0][0]
+    tu_xref = doc.get_new_xref()
+    doc.update_object(tu_xref, "<< /Length 0 >>")
+    doc.update_stream(
+        tu_xref, b"begincmap\n1 beginbfrange\n<61>\n<61> <0061>\nendbfrange\nendcmap\n"
+    )
+    obj = doc.xref_object(xref)
+    doc.update_object(xref, obj.replace("/Encoding", f"/ToUnicode {tu_xref} 0 R /Encoding"))
+    assert detect_native_fraction_defects(page) == ()
+    doc.close()
+
+
+@pytest.mark.parametrize(
+    "block",
+    [b"BT /helv 12 Tf (a) ' ET", b'BT /helv 12 Tf 0 0 (a) " ET'],
+)
+def test_synthetic_wp_quote_operators_invoke(block):
+    doc, page = _new_page()
+    page.insert_text((72.0, 100.0), "x", fontsize=12.0, fontname="helv")
+    page.insert_font(fontname="tibo")
+    fonts = page.get_fonts(full=True)
+    assert len(fonts) == 2
+    helv_xref = fonts[0][0]
+    tibo_xref = fonts[1][0]
+    obj = doc.xref_object(helv_xref)
+    doc.update_object(
+        helv_xref, obj.replace("/BaseFont /Helvetica", "/BaseFont /ABCDEF+WPTypographicSymbols")
+    )
+    tibo_obj = doc.xref_object(tibo_xref)
+    doc.update_object(
+        tibo_xref,
+        tibo_obj.replace("/BaseFont /Times-Bold", "/BaseFont /GHIJKL+WPTypographicSymbols"),
+    )
+    _attach_cmap(doc, tibo_xref)
+    content_xref = page.get_contents()[0]
+    doc.update_stream(content_xref, block)
+    hits = detect_native_fraction_defects(page)
+    assert any(h.code == "unmapped_wp_symbol_font" for h in hits)
     doc.close()
 
 
