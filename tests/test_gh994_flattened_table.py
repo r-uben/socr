@@ -142,7 +142,11 @@ def test_gh64_flag_with_caption_fires(tmp_path: Path, monkeypatch) -> None:
     pdf = _make(tmp_path / "p.pdf", **kw)
     no_cap = _make(tmp_path / "q.pdf", caption=False)
     with monkeypatch.context() as m:
-        m.setattr(BornDigitalDetector, "_detect_columnar_numbers", staticmethod(lambda page: True))
+        m.setattr(
+            BornDigitalDetector,
+            "_detect_columnar_numbers",
+            staticmethod(lambda page, **_kwargs: True),
+        )
         assert _analyze(pdf).pages[1].table_not_reconstructed is True
         assert _analyze(no_cap).pages[1].table_not_reconstructed is False
 

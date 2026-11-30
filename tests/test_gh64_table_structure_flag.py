@@ -503,7 +503,9 @@ class TestRoutingByteIdentical:
         # Force the new predicate to always answer False -- if has_tables
         # read it even indirectly, forcing it off would change has_tables.
         monkeypatch.setattr(
-            BornDigitalDetector, "_detect_columnar_numbers", staticmethod(lambda page: False)
+            BornDigitalDetector,
+            "_detect_columnar_numbers",
+            staticmethod(lambda page, **_kwargs: False),
         )
         forced_false = detector.detect(pdf_path).pages[0]
         assert forced_false.has_tables == baseline
@@ -514,7 +516,9 @@ class TestRoutingByteIdentical:
 
         # Force it to always answer True -- has_tables must still be untouched.
         monkeypatch.setattr(
-            BornDigitalDetector, "_detect_columnar_numbers", staticmethod(lambda page: True)
+            BornDigitalDetector,
+            "_detect_columnar_numbers",
+            staticmethod(lambda page, **_kwargs: True),
         )
         forced_true = detector.detect(pdf_path).pages[0]
         assert forced_true.has_tables == baseline, (

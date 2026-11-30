@@ -21,7 +21,7 @@ import re
 import statistics
 import unicodedata
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 import fitz
@@ -32,9 +32,16 @@ from socr.core.glyph_recovery import (
     count_minus_as_digit_hits,
 )
 from socr.core.native_paragraphs import page_paragraphs
+from socr.core.native_decimal_repair import (
+    NativePageProjection,
+    native_page_projection,
+    native_page_text,
+)
 from socr.core.native_numeric_defects import (
+    NativeNumericDefect,
     NativeNumericDefectReport,
     detect_native_numeric_defects,
+    has_unresolved_native_numeric_defect,
 )
 from socr.core.pdf import apply_glyph_recovery, open_pdf
 
@@ -1468,7 +1475,9 @@ def _line_baseline_bands(flat_lines: list[dict]) -> list[list[dict]]:
     return bands
 
 
-def _assemble_prose_with_aligned_runs(page: fitz.Page) -> str | None:
+def _assemble_prose_with_aligned_runs(
+    page: fitz.Page, *, line_repairs: dict[tuple[int, int], tuple[str, str]] | None = None
+) -> str | None:
     """Reconstruct the no-table-regions prose text, merging aligned runs.
 
     Returns ``None`` when no aligned run is found (or there isn't enough
@@ -1514,6 +1523,9 @@ def _assemble_prose_with_aligned_runs(page: fitz.Page) -> str | None:
         lines = block.get("lines", []) or []
         for li, line in enumerate(lines):
             text = "".join(s.get("text", "") for s in line.get("spans", []) or [])
+            repair = (line_repairs or {}).get((bi, li))
+            if repair and text == repair[0]:
+                text = repair[1]
             bbox = line.get("bbox")
             if not bbox:
                 continue
@@ -2304,6 +2316,38 @@ def _line_text(spans, links: list[tuple[object, str, str]]) -> str:
             text = text[:start_c] + _emit_run(anchor, uri) + text[end_c:]
         parts.append(text)
     return "".join(parts)
+
+
+def _spans_with_repair(spans, repair):
+    """Apply only projection-proven space deletions to dict spans."""
+    if not repair:
+        return spans
+    original, corrected = repair
+    source = "".join(span.get("text", "") for span in spans)
+    if source != original:
+        return spans
+    remove: set[int] = set()
+    target_index = 0
+    for source_index, char in enumerate(original):
+        if target_index < len(corrected) and char == corrected[target_index]:
+            target_index += 1
+        elif char == " ":
+            remove.add(source_index)
+        else:
+            return spans
+    if target_index != len(corrected):
+        return spans
+    out = []
+    offset = 0
+    for span in spans:
+        clone = dict(span)
+        value = span.get("text", "")
+        clone["text"] = "".join(
+            char for index, char in enumerate(value, offset) if index not in remove
+        )
+        offset += len(value)
+        out.append(clone)
+    return out
 
 
 def _cell_bbox(cell) -> "fitz.Rect | None":
@@ -3716,11 +3760,92 @@ class BornDigitalDetector:
         rather than raising out of the detector.
         """
         try:
-            raw, _zw, _spaces = clean_native_text(page.get_text("text"))
+            raw, _zw, _spaces = clean_native_text(self._native_projection_text(page))
         except Exception:
             logger.warning("#1203: the prior-OCR layer could not be retained", exc_info=True)
             return ""
         return raw
+
+    def _native_projection_text(self, page: fitz.Page) -> str:
+        """Use the projection already built for this assessment, when available."""
+        try:
+            projection = self._native_projection_for(page)
+        except Exception:
+            logger.debug("native text projection failed; using source text", exc_info=True)
+            return page.get_text("text")
+        if projection is None:
+            return page.get_text("text")
+        return native_page_text(page, projection=projection)
+
+    def _native_projection_for(
+        self, page: fitz.Page, *, has_tables: bool | None = None
+    ) -> NativePageProjection | None:
+        """Return this page's cached projection or build it once for direct calls."""
+        projection = getattr(self, "_native_projection_this_page", None)
+        same_page = getattr(self, "_native_projection_page_ref", None) is page
+        same_table_hint = (
+            has_tables is None or getattr(self, "_native_projection_has_tables", None) == has_tables
+        )
+        if same_page and same_table_hint:
+            if getattr(self, "_native_projection_failed", False):
+                return None
+            return projection
+        self._native_projection_page_ref = page
+        self._native_projection_has_tables = has_tables
+        self._native_projection_this_page = None
+        self._native_projection_failed = False
+        try:
+            projection = native_page_projection(page, has_tables=has_tables)
+            self._native_projection_this_page = projection
+        except Exception:
+            self._native_projection_failed = True
+            raise
+        return projection
+
+    def _safe_native_projection_for(
+        self, page: fitz.Page, *, has_tables: bool | None = None
+    ) -> NativePageProjection | None:
+        """Return a projection when available; extraction can fall back to source text."""
+        try:
+            return self._native_projection_for(page, has_tables=has_tables)
+        except Exception:
+            logger.debug("native text projection failed; using source text", exc_info=True)
+            return None
+
+    def _clear_native_projection_cache(self) -> None:
+        """Drop page references once an assessment finishes or before one starts."""
+        self._native_projection_this_page = None
+        self._native_projection_page_ref = None
+        self._native_projection_has_tables = None
+        self._native_projection_failed = False
+
+    def _native_projection_with_links(
+        self, page: fitz.Page, links: list, projection: NativePageProjection
+    ) -> str:
+        """Emit projection lines in geometry order and resolve each line's links locally."""
+        blocks = page.get_text("dict").get("blocks", [])
+        text_blocks = [block for block in blocks if block.get("type", 0) == 0]
+        rendered = []
+        for entry in projection.lines:
+            block_index, line_index = entry[2], entry[6]
+            if block_index >= len(text_blocks):
+                rendered.append(entry[0])
+                continue
+            block_lines = text_blocks[block_index].get("lines", [])
+            if line_index >= len(block_lines):
+                rendered.append(entry[0])
+                continue
+            spans = block_lines[line_index].get("spans", [])
+            repair = projection.repairs.get((block_index, line_index))
+            expected_source = repair[0] if repair else entry[0]
+            actual_source = "".join(span.get("text", "") for span in spans)
+            if actual_source != expected_source:
+                rendered.append(entry[0])
+                continue
+            repaired_spans = _spans_with_repair(spans, repair)
+            line = _line_text(repaired_spans, links).strip()
+            rendered.append(line if line else entry[0])
+        return "\n".join(rendered)
 
     def _own_layer_drop_reference(self, page: fitz.Page) -> str:
         """#1218: the table-row numbers the page's layer owes a reading.
@@ -3804,6 +3929,14 @@ class BornDigitalDetector:
             return None
 
     def _assess_page(self, page: fitz.Page, page_num: int) -> PageAssessment:
+        """Assess a page and always release the per-page projection cache."""
+        self._clear_native_projection_cache()
+        try:
+            return self._assess_page_impl(page, page_num)
+        finally:
+            self._clear_native_projection_cache()
+
+    def _assess_page_impl(self, page: fitz.Page, page_num: int) -> PageAssessment:
         """Assess a page and stamp its dominant text direction onto the result.
 
         ``_assess_page_signals`` has multiple early returns (encoding failures,
@@ -3835,6 +3968,10 @@ class BornDigitalDetector:
         # that the code did not actually make good on, plus a second full
         # detection pass on the hot path of every page in the corpus.
         self._detected_regions_this_page = self._detect_table_regions(page)
+        try:
+            self._native_projection_for(page, has_tables=bool(self._detected_regions_this_page[0]))
+        except Exception:
+            logger.debug("native text projection failed; keeping the source layer", exc_info=True)
         # #1203: computed HERE, before the signals body, because that body returns ten
         # times before its own #1156 check and a page rejected early recorded nothing.
         prior_ocr = self._assess_prior_ocr_layer(page)
@@ -3854,17 +3991,49 @@ class BornDigitalDetector:
         self._numeric_defects_this_page = numeric_defects
         assessment = self._assess_page_signals(page, page_num, direction)
         assessment.dominant_text_direction = direction
+        projection = self._native_projection_this_page
+        if projection is not None and (
+            projection.repairs
+            or projection.reordered
+            or projection.unresolved_candidates
+            or projection.reorder_aborted
+        ):
+            assessment.notes.append(
+                "native projection: "
+                f"repaired_lines={len(projection.repairs)}, "
+                f"reordered_columns={projection.reordered}, "
+                f"unresolved_decimal_lines={len(projection.unresolved_candidates)}, "
+                f"reorder_aborted={projection.reorder_aborted}"
+            )
         assessment.native_numeric_defects = numeric_defects.to_dicts()
         assessment.native_numeric_defect_scan_failed = numeric_defects.scan_failed
-        if numeric_defects.has_unresolved or numeric_defects.scan_failed:
+        if projection is not None and projection.unresolved_candidates:
+            assessment.native_numeric_defects.extend(
+                asdict(
+                    NativeNumericDefect(
+                        code="unresolved_spaced_decimal",
+                        disposition="unresolved",
+                        locator=f"decimal_candidate:{index}",
+                        detail=f"Unresolved spaced decimal candidate: {line!r}",
+                    )
+                )
+                for index, line in enumerate(projection.unresolved_candidates, start=1)
+            )
+        if has_unresolved_native_numeric_defect(assessment):
             assessment.layer_refused_for_shape_alone = False
             if assessment.is_born_digital:
                 assessment.needs_ocr_enhancement = True
+            defect_codes = sorted(
+                {
+                    d["code"]
+                    for d in assessment.native_numeric_defects
+                    if isinstance(d, dict) and d.get("code")
+                }
+            )
             assessment.notes.append(
                 "Native numeric defect scan failed"
                 if numeric_defects.scan_failed
-                else "Unresolved native numeric defects: "
-                + ", ".join(sorted(numeric_defects.codes))
+                else "Unresolved native numeric defects: " + ", ".join(defect_codes)
             )
         # #1203: stamped for EVERY return site, the same single-stamping-point discipline
         # the direction and the GH-520 counts use below. Idempotent on the born-digital
@@ -3894,7 +4063,9 @@ class BornDigitalDetector:
         # characters whichever return the signals body took.
         assessment.own_layer_text = self._retained_layer_text(page)
         if assessment.is_born_digital and assessment.native_text:
-            assessment.native_paragraphs = page_paragraphs(page)
+            assessment.native_paragraphs = page_paragraphs(
+                page, projection=self._native_projection_this_page
+            )
         assessment.native_table_unverifiable_ordinals = list(self._last_extraction_failed_ordinals)
         assessment.native_table_region_count = self._last_extraction_table_count
         assessment.native_table_region_identities = list(self._last_extraction_region_identities)
@@ -3934,7 +4105,7 @@ class BornDigitalDetector:
         """
         try:
             if raw_text is None:
-                raw_text, _zw, _sp = clean_native_text(page.get_text("text"))
+                raw_text, _zw, _sp = clean_native_text(self._native_projection_text(page))
             if self._garbage_ratio(raw_text) > self.MAX_GARBAGE_RATIO:
                 return False
             if "\ufffd" in raw_text:
@@ -3977,6 +4148,9 @@ class BornDigitalDetector:
         """
         try:
             if prior_ocr[0] or prior_ocr[1]:
+                return False
+            projection = getattr(self, "_native_projection_this_page", None)
+            if projection is not None and projection.unresolved_candidates:
                 return False
             if numeric_defects is None:
                 numeric_defects = detect_native_numeric_defects(page)
@@ -4045,7 +4219,7 @@ class BornDigitalDetector:
         # zero-width spaces / soft hyphens / exotic spaces must be removed here or
         # they ship verbatim (broken search, unreadable math). PUA glyphs survive
         # the clean and are detected separately as a math-glyph-loss signal.
-        raw_text = page.get_text("text")
+        raw_text = self._native_projection_text(page)
         raw_text, _zw_stripped, _spaces_normalized = clean_native_text(raw_text)
         pua_count = count_pua_chars(raw_text)
         # #1270: ``pua_count`` is every private-use codepoint, font-blind: a Wingdings or
@@ -4507,7 +4681,7 @@ class BornDigitalDetector:
         # recognises it as tabular. Guarded on ``not has_tables`` so a page
         # that DID route to table handling never double-reports (criterion 3).
         possible_table_structure_not_reconstructed = (
-            not has_tables and self._detect_columnar_numbers(page)
+            not has_tables and self._detect_columnar_numbers(page, raw_text=raw_text)
         )
         if possible_table_structure_not_reconstructed:
             notes.append(
@@ -4834,7 +5008,7 @@ class BornDigitalDetector:
             return False
 
     @staticmethod
-    def _detect_columnar_numbers(page: fitz.Page) -> bool:
+    def _detect_columnar_numbers(page: fitz.Page, *, raw_text: str | None = None) -> bool:
         """GH-64: the pre-PP-6 single-token-line-ratio heuristic, restored.
 
         AUDIT-ONLY. Never call this for routing -- ``_detect_tables`` above is
@@ -4852,7 +5026,11 @@ class BornDigitalDetector:
         lines are single-token AND there are at least 15 such lines, the page
         is almost certainly tabular.
         """
-        lines = page.get_text("text").splitlines()
+        try:
+            text = raw_text if raw_text is not None else native_page_text(page)
+        except Exception:
+            text = page.get_text("text")
+        lines = text.splitlines()
         nonempty = [ln.strip() for ln in lines if ln.strip()]
         if not nonempty:
             return False
@@ -5037,9 +5215,15 @@ class BornDigitalDetector:
         try:
             tables_result = page.find_tables()
         except Exception:
+            projection = self._safe_native_projection_for(page, has_tables=True)
+            if projection is not None and projection.reordered:
+                return self._native_projection_with_links(page, _links, projection)
             return _apply_links_to_flat_text(
-                page.get_text("text").strip(), _links, _flat_words_early
+                self._native_projection_text(page).strip(), _links, _flat_words_early
             )
+        projection = self._safe_native_projection_for(
+            page, has_tables=bool(getattr(tables_result, "tables", []))
+        )
 
         # Collect table bounding boxes and their markdown representations.
         # For each table returned by find_tables(), detect lane-stacking: a
@@ -5150,13 +5334,19 @@ class BornDigitalDetector:
             # byte-identical to before this ticket) unless it finds a run
             # whose geometry proves it is one, per
             # ALIGNED_RUN_GAP_MAX_WORD_SPACES.
+            if projection is not None and projection.reordered:
+                return self._native_projection_with_links(page, _links, projection)
             try:
-                assembled = _assemble_prose_with_aligned_runs(page)
+                assembled = _assemble_prose_with_aligned_runs(
+                    page, line_repairs=projection.repairs if projection is not None else None
+                )
             except Exception:
                 assembled = None
             if assembled is not None:
                 return _apply_links_to_flat_text(assembled, _links, _flat_words)
-            return _apply_links_to_flat_text(page.get_text("text").strip(), _links, _flat_words)
+            return _apply_links_to_flat_text(
+                self._native_projection_text(page).strip(), _links, _flat_words
+            )
 
         table_regions.sort(key=lambda tr: tr[0].y0)
         from socr.tables.label_canonical import canonicalize_table_labels
@@ -5190,6 +5380,7 @@ class BornDigitalDetector:
         the table paths unchanged.
         """
         _links = _uri_links(page)
+        projection = self._safe_native_projection_for(page, has_tables=True)
         try:
             _flat_words_early = page.get_text("words")
         except Exception:
@@ -5228,7 +5419,7 @@ class BornDigitalDetector:
             # GH-340: same recovery as the find_tables failure above. Losing the
             # dict walk costs layout, not links.
             return _apply_links_to_flat_text(
-                page.get_text("text").strip(), _links, _flat_words_early
+                self._native_projection_text(page).strip(), _links, _flat_words_early
             )
 
         blocks = page_dict.get("blocks", [])
@@ -5237,10 +5428,13 @@ class BornDigitalDetector:
         region_idx = 0
         dominant = dominant_text_direction(blocks)
 
+        text_block_index = 0
         for block in blocks:
             # Skip image blocks (type 1)
-            if block.get("type", 0) == 1:
+            if block.get("type", 0) != 0:
                 continue
+            block_index = text_block_index
+            text_block_index += 1
 
             # Step 0: text running against the page's prevailing direction is
             # RELEGATED to the end of the page, not deleted.
@@ -5254,10 +5448,16 @@ class BornDigitalDetector:
             # this module must not delete text it cannot prove is worthless.
             # Direction is evidence about layout, never about value (#145 review).
             if block_is_page_furniture(block, dominant):
-                for line in block.get("lines", []) or []:
+                for line_index, line in enumerate(block.get("lines", []) or []):
                     # GH-127: furniture carries links too -- a journal footer is
                     # exactly where a DOI lives, so it must not lose them.
-                    text = _line_text(line.get("spans", []) or [], _links)
+                    spans = _spans_with_repair(
+                        line.get("spans", []) or [],
+                        projection.repairs.get((block_index, line_index))
+                        if projection is not None
+                        else None,
+                    )
+                    text = _line_text(spans, _links)
                     if text.strip():
                         relegated_parts.append(text.strip())
                 continue
@@ -5350,7 +5550,7 @@ class BornDigitalDetector:
                     ):
                         covering = touching
 
-            lines = block.get("lines", []) or []
+            indexed_lines = list(enumerate(block.get("lines", []) or []))
             if covering:
                 # Mostly inside a region — but geometry alone must NOT decide. A
                 # region's rectangle routinely spans text its markdown never
@@ -5367,10 +5567,20 @@ class BornDigitalDetector:
                 # untouched: the region does not represent it, so nothing about it
                 # is a candidate for suppression.
                 covering_tokens = _region_token_index(covering)
-                lines = [ln for ln in lines if not _line_is_in_region_text(ln, covering_tokens)]
+                indexed_lines = [
+                    (line_index, line)
+                    for line_index, line in indexed_lines
+                    if not _line_is_in_region_text(line, covering_tokens)
+                ]
 
-            for line in lines:
+            for line_index, line in indexed_lines:
                 spans = line.get("spans", [])
+                spans = _spans_with_repair(
+                    spans,
+                    projection.repairs.get((block_index, line_index))
+                    if projection is not None
+                    else None,
+                )
                 line_text = _line_text(spans, _links)
                 if line_text.strip():
                     output_parts.append(line_text.strip())
@@ -5659,7 +5869,7 @@ class BornDigitalDetector:
         from socr.tables.source_evidence import text_layer_invisible_char_counts
 
         try:
-            text, _zw, _spaces = clean_native_text(page.get_text("text"))
+            text, _zw, _spaces = clean_native_text(self._native_projection_text(page))
             if len(text) < self.MIN_CHARS_FOR_TEXT_LAYER:
                 return False
             if len(text.split()) < self.MIN_WORDS_PER_PAGE:
