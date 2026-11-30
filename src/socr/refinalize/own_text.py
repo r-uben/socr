@@ -114,6 +114,8 @@ _ANALYSIS_FIELDS = (
     "minus_as_digit_hits",
     "minus_as_digit_scan_failed",
     "has_unrecovered_symbol_glyphs",
+    "native_numeric_defects",
+    "native_numeric_defect_scan_failed",
     "has_encoding_hygiene_suspect",
 )
 
@@ -173,6 +175,10 @@ def _page_state(sidecar: dict, pa):
             # Empty is "not checked", never "nothing dropped": an analysis without the
             # reference (a stand-in, or one older than #1218) simply gets no drop clause.
             setattr(p, name, getattr(pa, name, "") or "")
+        elif name == "native_numeric_defects":
+            setattr(p, name, getattr(pa, name, []))
+        elif name == "native_numeric_defect_scan_failed":
+            setattr(p, name, getattr(pa, name, False))
         else:
             setattr(p, name, getattr(pa, name))
     # #1270: tolerant of a stand-in analysis that predates the field; absent is "not shown".

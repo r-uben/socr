@@ -266,6 +266,7 @@ class Check(str, Enum):
     CHART_REGION = "chart_region"
     TABLE_STRUCTURE = "table_structure"
     NATIVE_GLYPHS = "native_glyphs"
+    NATIVE_NUMERIC_DEFECT = "native_numeric_defect"
     EQUATION_FIDELITY = "equation_fidelity"
     TABLE_LABEL = "table_label"
     PAGE_PROCESSED = "page_processed"
