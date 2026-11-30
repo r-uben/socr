@@ -49,6 +49,7 @@ from typing import Any
 from socr.core.html_tables import convert_html_tables
 from socr.core.marks import (
     DISPUTED_TABLE_MARK_RE,
+    MARK_FAMILIES,
     SOCR_MARKER_RE,
     UNVERIFIED_TABLE_MARK_RE,
     Check,
@@ -194,12 +195,24 @@ _FURNITURE_TAG_RE = re.compile(
     re.IGNORECASE,
 )
 _FAILED_TABLE_IMG_RE = re.compile(r"figures/failed_table_p\d+\.png$", re.IGNORECASE)
+_FAILED_TABLE_LINK_RE = re.compile(
+    r"\[page image\]\(figures/failed_table_p\d+\.png\)", re.IGNORECASE
+)
+_AUTO_FIGURE_HEADER_RE = re.compile(r"^\*\*Figure \d+\*\* \(page (\d+)\)$")
 _HTML_TABLE_RE = re.compile(r"<table\b[^>]*>.*?</table>", re.IGNORECASE | re.DOTALL)
 _MATH_BLOCK_RE = re.compile(
     r"\$\$.+?\$\$|\\\[.+?\\\]|\\begin\{[a-zA-Z*]+\}.*?\\end\{[a-zA-Z*]+\}",
     re.DOTALL,
 )
 _WORD_RE = re.compile(r"[A-Za-z]{4,}")
+#: Guards against a VLM wrapping real body prose or numeric footnotes inside
+#: ``<page_header>``/``<page_footer>`` tags and having ``_clean_reading_for_ship`` drop them.
+_MAX_FURNITURE_LINE_CHARS = 160
+_PROSE_SENTENCE_END_RE = re.compile(r"[a-z]{5,}[.!?](?:\s|$)")
+_FURNITURE_DISQUALIFIER_RE = re.compile(
+    r"\d+\.\d+|%|^\s*(?:foot)?notes?\b|^\s*source\s*:|^\s*\d+\.\s+[A-Z]",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -382,23 +395,62 @@ def _strip_table_marks_from_existing(text: str, page_num: int) -> str:
     return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
 
 
+def _is_socr_scaffolding_line(line: str, page_num: int) -> bool:
+    """True only for exact synthetic banners/callouts authored by socr, never document prose."""
+    from socr.core.manifest import LINE_ORDER_NOTICE
+    from socr.figures.chart_regions import unresolved_placement_prefix
+
+    if any(fn(page_num, line) for fn in MARK_FAMILIES.values()):
+        return True
+    if line == LINE_ORDER_NOTICE.format(page_num=page_num):
+        return True
+    if line.startswith(unresolved_placement_prefix(page_num)):
+        return True
+    m_fig = _AUTO_FIGURE_HEADER_RE.match(line)
+    if m_fig is not None and int(m_fig.group(1)) == page_num:
+        return True
+    return False
+
+
 def _extract_non_table_text(text: str, page_num: int) -> str:
     """Return prose, headings, footnotes, and equations outside tables, marks, and images."""
     cleaned = _strip_table_marks_from_existing(text, page_num)
     cleaned = _HTML_TABLE_RE.sub("", cleaned)
     cleaned = _IMAGE_REF_RE.sub("", cleaned)
+    cleaned = _FAILED_TABLE_LINK_RE.sub("", cleaned)
     cleaned = SOCR_MARKER_RE.sub("", cleaned)
     kept_lines: list[str] = []
     for line in cleaned.splitlines():
         s = line.strip()
         if not s:
             continue
-        if parse_canonical_mark(s, page_num) is not None:
+        if _is_socr_scaffolding_line(s, page_num):
             continue
         if s.startswith("|") and s.count("|") >= 2:
             continue
         kept_lines.append(s)
     return "\n".join(kept_lines)
+
+
+def _safe_stripped_furniture_text(raw_text: str) -> str:
+    """Return text from short single-line running headers/footers stripped by
+    :func:`_clean_reading_for_ship`, refusing any block that resembles body prose,
+    equations, percentages, decimal values, or footnotes (fail closed)."""
+    if not raw_text:
+        return ""
+    kept: list[str] = []
+    for match in _FURNITURE_BLOCK_RE.finditer(raw_text):
+        inner = _FURNITURE_TAG_RE.sub("", match.group(0)).strip()
+        if not inner or "\n" in inner or len(inner) > _MAX_FURNITURE_LINE_CHARS:
+            continue
+        if _MATH_BLOCK_RE.search(inner):
+            continue
+        if _PROSE_SENTENCE_END_RE.search(inner):
+            continue
+        if _FURNITURE_DISQUALIFIER_RE.search(inner):
+            continue
+        kept.append(inner)
+    return "\n".join(kept)
 
 
 def _find_table_spans(text: str) -> list[tuple[int, int]]:
@@ -459,6 +511,8 @@ def _corroborates_non_table_content(
     new_body: str,
     partner_raw: str,
     page_num: int,
+    *,
+    ship_raw: str = "",
 ) -> bool:
     """Two-way non-table content check for whole-page replacement (zero silent word/number
     loss from *old_text*, zero uncorroborated numbers or prose words beyond *partner_raw*
@@ -469,18 +523,22 @@ def _corroborates_non_table_content(
     partner_full = convert_html_tables(partner_unfenced)
 
     # 1. Old -> New: 100% of existing math, numbers, and 4+-letter words must survive.
+    #    Short single-line running headers/footers that ``_clean_reading_for_ship``
+    #    deliberately stripped from ``ship_raw`` still count as accounted for (never math).
     if old_prose.strip():
         new_compact = re.sub(r"\s+", "", new_body)
         for m in _MATH_BLOCK_RE.finditer(old_prose):
             if re.sub(r"\s+", "", m.group(0)) not in new_compact:
                 return False
+        safe_furn = _safe_stripped_furniture_text(ship_raw)
+        survival_corpus = f"{new_body}\n{safe_furn}" if safe_furn else new_body
         old_nums = Counter(row_numbers(old_prose))
-        new_all_nums = Counter(row_numbers(new_body))
+        new_all_nums = Counter(row_numbers(survival_corpus))
         for num, cnt in old_nums.items():
             if new_all_nums.get(num, 0) < cnt:
                 return False
         old_words = Counter(w.lower() for w in _WORD_RE.findall(old_prose))
-        new_all_words = Counter(w.lower() for w in _WORD_RE.findall(new_body))
+        new_all_words = Counter(w.lower() for w in _WORD_RE.findall(survival_corpus))
         for w, cnt in old_words.items():
             if new_all_words.get(w, 0) < cnt:
                 return False
@@ -510,9 +568,23 @@ def _preserve_figure_links(
     keep_failed_table_image: bool,
 ) -> str:
     """Preserve existing non-table figure image links so recovering tables never drops charts."""
+    from socr.figures.chart_regions import unresolved_placement_prefix
+
     page_num = sidecar.get("page_num", "")
     existing_targets = {m.group(2).strip() for m in _IMAGE_REF_RE.finditer(new_body)}
     to_append: list[str] = []
+
+    try:
+        pn_int: int | None = int(page_num)
+    except (TypeError, ValueError):
+        pn_int = None
+    if pn_int is not None:
+        placement_pfx = unresolved_placement_prefix(pn_int)
+        for line in old_text.splitlines():
+            s = line.strip()
+            if s.startswith(placement_pfx) and placement_pfx not in new_body:
+                to_append.append(s)
+                break
 
     for match in _IMAGE_REF_RE.finditer(old_text):
         full_md = match.group(0)
@@ -529,7 +601,7 @@ def _preserve_figure_links(
     for ref in sidecar.get("figure_refs") or []:
         if not isinstance(ref, dict):
             continue
-        rel = str(ref.get("path") or ref.get("rel_path") or "").strip()
+        rel = str(ref.get("path") or ref.get("rel_path") or ref.get("image_path") or "").strip()
         if not rel or rel in existing_targets:
             continue
         if _FAILED_TABLE_IMG_RE.search(rel):
@@ -537,7 +609,9 @@ def _preserve_figure_links(
                 continue
             caption = f"Page {page_num} image"
         else:
-            caption = str(ref.get("caption") or f"Figure on page {page_num}").strip()
+            caption = str(
+                ref.get("caption") or ref.get("description") or f"Figure on page {page_num}"
+            ).strip()
         existing_targets.add(rel)
         to_append.append(f"![{caption}]({rel})")
 
@@ -655,7 +729,9 @@ def verify_page_from_readings(
                 body_markdown=spliced,
                 keep_existing_body=True,
             )
-        if not _corroborates_non_table_content(old_text, cleaned, raw_partner, page_num):
+        if not _corroborates_non_table_content(
+            old_text, cleaned, raw_partner, page_num, ship_raw=raw_ship
+        ):
             return None
         return VerifiedTableMatch(
             tier=tier,
