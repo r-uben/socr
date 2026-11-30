@@ -1272,3 +1272,472 @@ def test_crash_safe_write_order_and_post_sidecar_recovery(tmp_path: Path, monkey
     assert reconciled["error"] is None
     assert reconciled["tables"]["withheld"] == 0
     assert reconciled["tables"]["verified_text"] == 1
+
+
+def _add_clean_page(doc_dir: Path, page_num: int, page_text: str) -> None:
+    """Append a clean terminal sidecar page so multi-page recurrence can be tested."""
+    pages_dir = doc_dir / "pages"
+    (pages_dir / f"{page_num:05d}.md").write_text(page_text, encoding="utf-8")
+    sidecar = {
+        "page_num": page_num,
+        "terminal": True,
+        "status": "success",
+        "failure_mode": "none",
+        "audit_passed": True,
+        "engine": "native",
+        "input_checksum": "sha256:abc123",
+        "figure_refs": [],
+        "verdict": {"page_num": page_num, "clauses": []},
+        "winning_output": {
+            "page_num": page_num,
+            "text": page_text,
+            "status": "success",
+            "engine": "native",
+            "failure_mode": "none",
+            "audit_passed": True,
+        },
+        "audit_events": [],
+    }
+    (pages_dir / f"{page_num:05d}.json").write_text(json.dumps(sidecar, indent=2), encoding="utf-8")
+    md_path = next(doc_dir.glob("*.md"))
+    md_path.write_text(
+        md_path.read_text(encoding="utf-8") + f"\n\n## Page {page_num}\n\n{page_text}\n",
+        encoding="utf-8",
+    )
+    meta_path = doc_dir / "metadata.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["pages"] = max(int(meta.get("pages") or 0), page_num)
+    meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+
+def test_withheld_prose_recovery_banners_and_running_headers_do_not_block_recovery(
+    tmp_path: Path,
+) -> None:
+    """Real withheld pages carry socr's prose-recovery banners, line-order notices, bare
+    ``[page image](...)`` links, auto-generated ``**Figure N** (page P)`` headers, chart
+    placement callouts, and running headers/footers that recur across >= 2 other pages;
+    all of those clear cleanly while preserving chart callouts and sanitizing alt text."""
+    from socr.core.manifest import (
+        BORN_DIGITAL_KEEP_SENTENCES_FLAG,
+        LINE_ORDER_NOTICE,
+        SCANNED_PROSE_RECOVERED_FLAG,
+    )
+    from socr.figures.chart_regions import unresolved_placement_note
+
+    body_prose = "Consumer spending rose moderately while inventory investment stabilized."
+    placement_line = unresolved_placement_note(1, [1])
+    old_page = "\n\n".join(
+        [
+            BORN_DIGITAL_KEEP_SENTENCES_FLAG.format(page_num=1),
+            LINE_ORDER_NOTICE.format(page_num=1),
+            "Domestic Developments I-5",
+            "[page 1 failed: unverifiable table — see image]",
+            "[page image](figures/failed_table_p1.png)",
+            body_prose,
+            "**Figure 3** (page 1)",
+            placement_line,
+            "Risks & Uncertainty",
+        ]
+    )
+    doc_dir = _make_finished_doc(
+        tmp_path / "out",
+        "fed-banners-and-header",
+        page_text=old_page,
+        status="error",
+        failure_mode="table_withheld",
+        clauses=[
+            {"check": "table_structure", "result": "FAIL", "scope": "table", "reason": "withheld"},
+            {"check": "chart_region", "result": "FAIL", "scope": "page", "reason": "unplaced"},
+        ],
+        audit_events=[
+            {"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}},
+            {"page_num": 1, "kind": "chart_region_preserved", "data": {}},
+        ],
+        trust_reasons=["table_ladder_withheld"],
+        figure_refs=[
+            {
+                "figure_num": 1,
+                "page_num": 1,
+                "description": "chart [region 1]\nsecond line",
+                "image_path": "figures/chart_region_p1_1.png",
+            }
+        ],
+    )
+    # With only 1 other page repeating the running header/footer, non-slot residue MUST fail closed.
+    _add_clean_page(
+        doc_dir,
+        2,
+        "Domestic Developments I-7\n\nBody text on page two.\n\n"
+        "Page 78 of 96 | Risks & Uncertainty",
+    )
+    ocria_text = (
+        "```markdown\n"
+        "<page_header>*Domestic Developments* <page_number>I-5</page_number></page_header>\n\n"
+        "# Inflation Summary\n"
+        "<table>\n"
+        '  <tr><th>Series</th><th colspan="2">2000</th></tr>\n'
+        "  <tr><th></th><th>Q1</th><th>Q2</th></tr>\n"
+        "  <tr><td>PCE inflation</td><td>1.6</td><td>-0.1</td></tr>\n"
+        "  <tr><td>Core PCE</td><td>1.2</td><td>-0.3</td></tr>\n"
+        "</table>\n\n"
+        f"{body_prose}\n\n"
+        "<page_footer>"
+        "Page <page_number>77</page_number> of 96 | Risks & Uncertainty"
+        "</page_footer>\n"
+        "```"
+    )
+    lighton_text = _HTML_REAL_TABLE_EXPANDED + f"\n\n{body_prose}"
+
+    readings = tmp_path / "readings"
+    _write_reading(
+        readings, "out_ocria", "fed-banners-and-header", 1, text=ocria_text, model="ocria-1"
+    )
+    _write_reading(
+        readings, "out_lighton", "fed-banners-and-header", 1, text=lighton_text, model="lighton-2"
+    )
+    res_one_other = refinalize_document(doc_dir, readings, apply=False)
+    assert len(res_one_other) == 1 and res_one_other[0].outcome == "unresolved"
+
+    # Once >= 2 other pages carry the same edge running header/footer, recovery succeeds cleanly.
+    _add_clean_page(
+        doc_dir,
+        3,
+        "Domestic Developments I-9\n\nBody text on page three.\n\n"
+        "Page 79 of 96 | Risks & Uncertainty",
+    )
+    res = refinalize_document(doc_dir, readings, apply=True)
+    assert len(res) == 1 and res[0].outcome == "verified"
+    assert res[0].after_status == "warning"  # chart_region=FAIL must never restamp SUCCESS
+
+    new_md = (doc_dir / "pages" / "00001.md").read_text(encoding="utf-8")
+    assert "| PCE inflation | 1.6 | -0.1 |" in new_md
+    assert body_prose in new_md
+    assert "unverified extraction" not in new_md
+    assert "band reading order" not in new_md
+    assert "<page_header>" not in new_md
+    assert "chart_region=FAIL" in new_md
+    assert placement_line in new_md
+    assert r"![chart \[region 1\] second line](figures/chart_region_p1_1.png)" in new_md
+
+    # Scanned prose-recovery banner + pure page/date/stamp furniture works on a 1-page doc.
+    doc_scan = _make_finished_doc(
+        tmp_path / "out_scan",
+        "fed-scan-banner",
+        page_text=(
+            f"{SCANNED_PROSE_RECOVERED_FLAG.format(page_num=1)}\n\n"
+            "Class II FOMC - Restricted (FR) June 10, 2015\n\n"
+            "[page 1 failed: unverifiable table — see image]\n\n"
+            f"{body_prose}\n\n"
+            "Page 3 of 96"
+        ),
+        status="error",
+        failure_mode="table_withheld",
+        clauses=[{"check": "table_structure", "result": "FAIL", "scope": "table", "reason": "x"}],
+        audit_events=[{"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}}],
+        trust_reasons=["table_ladder_withheld"],
+    )
+    ocria_pure_stamp = (
+        "<page_header>Class II FOMC - Restricted (FR) June 10, 2015</page_header>\n\n"
+        f"{_HTML_REAL_TABLE}\n\n{body_prose}\n\n"
+        "<page_footer>Page <page_number>3</page_number> of 96</page_footer>"
+    )
+    r_scan = tmp_path / "r_scan"
+    _write_reading(
+        r_scan, "out_ocria", "fed-scan-banner", 1, text=ocria_pure_stamp, model="ocria-1"
+    )
+    _write_reading(
+        r_scan, "out_lighton", "fed-scan-banner", 1, text=lighton_text, model="lighton-2"
+    )
+    res_scan = refinalize_document(doc_scan, r_scan, apply=True)
+    assert len(res_scan) == 1 and res_scan[0].outcome == "verified"
+    assert res_scan[0].after_status == "success"
+
+
+def test_furniture_tags_cannot_hide_dropped_body_prose_footnotes_or_math(tmp_path: Path) -> None:
+    """P0 silent-data-loss guard: wrapping captions, sources, notes, units, data integers,
+    watermarked lines, split paragraphs, interior lines, or off-page scaffolding into
+    furniture tags MUST fail closed."""
+    from socr.core.manifest import BORN_DIGITAL_KEEP_SENTENCES_FLAG
+
+    # 1. Single-page (<=4-line edge) attacks that MUST stay unresolved.
+    single_page_cases = [
+        (
+            "prose-sentence",
+            "Consumer spending decelerated sharply in the fourth quarter.",
+            "<page_header>"
+            "Consumer spending decelerated sharply in the fourth quarter."
+            "</page_header>",
+        ),
+        (
+            "table-caption",
+            "Table 3. Selected Balance Sheet Items",
+            "<page_header>Table 3. Selected Balance Sheet Items</page_header>",
+        ),
+        (
+            "sources-plural",
+            "Sources: Federal Reserve Board; Bureau of Economic Analysis",
+            "<page_footer>"
+            "Sources: Federal Reserve Board; Bureau of Economic Analysis"
+            "</page_footer>",
+        ),
+        (
+            "asterisk-note",
+            "* Seasonally adjusted annual rate excluding motor vehicles",
+            "<page_footer>* Seasonally adjusted annual rate excluding motor vehicles</page_footer>",
+        ),
+        (
+            "numbered-note-no-period",
+            "1 Excludes food and energy components",
+            "<page_footer>1 Excludes food and energy components</page_footer>",
+        ),
+        (
+            "short-heading",
+            "Consumer Spending and Housing Investment",
+            "<page_header>Consumer Spending and Housing Investment</page_header>",
+        ),
+        (
+            "integer-data-line",
+            "Total households 1,234 2,345 3,456",
+            "<page_footer>Total households 1,234 2,345 3,456</page_footer>",
+        ),
+        (
+            "unemployment-integer",
+            "Unemployment rate rose to 6 per cent",
+            "<page_footer>Unemployment rate rose to 6 per cent</page_footer>",
+        ),
+        (
+            "split-three-headers",
+            "Real spending grew steadily\nwhile core inflation remained\nsubdued in Q4.",
+            "<page_header>Real spending grew steadily</page_header>\n"
+            "<page_header>while core inflation remained</page_header>\n"
+            "<page_header>subdued in Q4.</page_header>",
+        ),
+        (
+            "marker-plus-units",
+            "Page 3 | All figures in billions of dollars",
+            "<page_footer>Page 3 | All figures in billions of dollars</page_footer>",
+        ),
+        (
+            "marker-plus-source",
+            "Page 4 | Source: Haver Analytics",
+            "<page_footer>Page 4 | Source: Haver Analytics</page_footer>",
+        ),
+        (
+            "confidential-plus-note",
+            "Confidential - Note: shaded areas are recessions",
+            "<page_footer>Confidential - Note: shaded areas are recessions</page_footer>",
+        ),
+        (
+            "marker-plus-2045-data",
+            "Page 3 | Reserve balances 2045",
+            "<page_header>Page 3 | Reserve balances 2045</page_header>",
+        ),
+        (
+            "watermark-units",
+            "All figures in billions of dollars",
+            "<watermark>All figures in billions of dollars</watermark>",
+        ),
+        (
+            "display-math",
+            "$$y_t = \\alpha + \\beta x_t$$",
+            "<page_header>$$y_t = \\alpha + \\beta x_t$$</page_header>",
+        ),
+    ]
+    for label, old_content, wrapped_furniture in single_page_cases:
+        doc_name = f"fed-hide-{label}"
+        old_page = (
+            f"{BORN_DIGITAL_KEEP_SENTENCES_FLAG.format(page_num=1)}\n\n"
+            "[page 1 failed: unverifiable table — see image]\n\n"
+            f"{old_content}"
+        )
+        doc_dir = _make_finished_doc(
+            tmp_path / f"out_{label}",
+            doc_name,
+            page_text=old_page,
+            status="error",
+            failure_mode="table_withheld",
+            clauses=[
+                {"check": "table_structure", "result": "FAIL", "scope": "table", "reason": "x"}
+            ],
+            audit_events=[
+                {"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}}
+            ],
+            trust_reasons=["table_ladder_withheld"],
+        )
+        readings = tmp_path / f"r_{label}"
+        _write_reading(
+            readings,
+            "out_ocria",
+            doc_name,
+            1,
+            text=f"{wrapped_furniture}\n\n{_HTML_REAL_TABLE}",
+            model="ocria-1",
+        )
+        _write_reading(
+            readings,
+            "out_lighton",
+            doc_name,
+            1,
+            text=_HTML_REAL_TABLE_EXPANDED,
+            model="lighton-2",
+        )
+        res = refinalize_document(doc_dir, readings, apply=True)
+        assert len(res) == 1 and res[0].outcome == "unresolved", f"Case {label} failed open!"
+
+    # 2. Single-trigger disqualifier & multi-line & non-slot-digit pins EVEN when the line
+    #    recurs on >= 2 other pages of the document (kills each individual disqualifier mutant).
+    recurring_forbidden = [
+        (
+            "rec-source",
+            "Page 4 | Source: Haver Analytics",
+            "<page_footer>Page 4 | Source: Haver Analytics</page_footer>",
+        ),
+        (
+            "rec-note",
+            "Confidential - Note: shaded areas are recessions",
+            "<page_footer>Confidential - Note: shaded areas are recessions</page_footer>",
+        ),
+        (
+            "rec-star-bullet",
+            "* Seasonally adjusted annual rate",
+            "<page_footer>* Seasonally adjusted annual rate</page_footer>",
+        ),
+        (
+            "rec-numbered-dot",
+            "1. Seasonally adjusted series",
+            "<page_footer>1. Seasonally adjusted series</page_footer>",
+        ),
+        (
+            "rec-table-ref",
+            "Page 3 | Table 3 Summary",
+            "<page_header>Page 3 | Table 3 Summary</page_header>",
+        ),
+        (
+            "rec-bare-year-data",
+            "Page 3 | Reserve balances 2045",
+            "<page_header>Page 3 | Reserve balances 2045</page_header>",
+        ),
+        (
+            "rec-multiline-block",
+            "Domestic Developments I-5\nSecondary line",
+            "<page_header>Domestic Developments I-5\nSecondary line</page_header>",
+        ),
+    ]
+    for label, line_txt, wrapped in recurring_forbidden:
+        doc_name = f"fed-{label}"
+        doc_dir = _make_finished_doc(
+            tmp_path / f"out_{label}",
+            doc_name,
+            page_text=(
+                f"{BORN_DIGITAL_KEEP_SENTENCES_FLAG.format(page_num=1)}\n\n"
+                "[page 1 failed: unverifiable table — see image]\n\n"
+                f"{line_txt}"
+            ),
+            status="error",
+            failure_mode="table_withheld",
+            clauses=[
+                {"check": "table_structure", "result": "FAIL", "scope": "table", "reason": "x"}
+            ],
+            audit_events=[
+                {"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}}
+            ],
+            trust_reasons=["table_ladder_withheld"],
+        )
+        _add_clean_page(doc_dir, 2, f"{line_txt}\n\nOther page two prose.")
+        _add_clean_page(doc_dir, 3, f"{line_txt}\n\nOther page three prose.")
+        r_dir = tmp_path / f"r_{label}"
+        _write_reading(
+            r_dir,
+            "out_ocria",
+            doc_name,
+            1,
+            text=f"{wrapped}\n\n{_HTML_REAL_TABLE}",
+            model="ocria-1",
+        )
+        _write_reading(
+            r_dir, "out_lighton", doc_name, 1, text=_HTML_REAL_TABLE_EXPANDED, model="lighton-2"
+        )
+        res = refinalize_document(doc_dir, r_dir, apply=True)
+        assert len(res) == 1 and res[0].outcome == "unresolved", f"Recurring {label} failed open!"
+
+    # 3. Interior body line smuggled into a recurring running header MUST fail closed.
+    interior_lines = [
+        "Lead line one",
+        "Lead line two",
+        "Domestic Developments",
+        "Tail line one",
+        "Tail line two",
+    ]
+    doc_int = _make_finished_doc(
+        tmp_path / "out_interior",
+        "fed-hide-interior",
+        page_text=(
+            f"{BORN_DIGITAL_KEEP_SENTENCES_FLAG.format(page_num=1)}\n\n"
+            "[page 1 failed: unverifiable table — see image]\n\n" + "\n".join(interior_lines)
+        ),
+        status="error",
+        failure_mode="table_withheld",
+        clauses=[{"check": "table_structure", "result": "FAIL", "scope": "table", "reason": "x"}],
+        audit_events=[{"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}}],
+        trust_reasons=["table_ladder_withheld"],
+    )
+    _add_clean_page(doc_int, 2, "Domestic Developments I-7\n\nPage two body.")
+    _add_clean_page(doc_int, 3, "Domestic Developments I-9\n\nPage three body.")
+    kept_edges = "\n".join(interior_lines[:2] + interior_lines[3:])
+    r_int = tmp_path / "r_interior"
+    _write_reading(
+        r_int,
+        "out_ocria",
+        "fed-hide-interior",
+        1,
+        text=(
+            "<page_header>Domestic Developments I-5</page_header>\n\n"
+            f"{_HTML_REAL_TABLE}\n\n{kept_edges}"
+        ),
+        model="ocria-1",
+    )
+    _write_reading(
+        r_int,
+        "out_lighton",
+        "fed-hide-interior",
+        1,
+        text=f"{_HTML_REAL_TABLE_EXPANDED}\n\n{kept_edges}",
+        model="lighton-2",
+    )
+    res_int = refinalize_document(doc_int, r_int, apply=True)
+    assert len(res_int) == 1 and res_int[0].outcome == "unresolved"
+
+    # 4. Page-scoping pins: off-page figure stub and off-page failed-table link on page 1
+    #    MUST remain in old_prose and fail closed when omitted by the replacement.
+    for label, off_page_line in (
+        ("off-page-figure-stub", "**Figure 3** (page 2)"),
+        ("off-page-failed-link", "[page image](figures/failed_table_p2.png)"),
+    ):
+        doc_off = _make_finished_doc(
+            tmp_path / f"out_{label}",
+            f"fed-{label}",
+            page_text=f"[page 1 failed: unverifiable table — see image]\n\n{off_page_line}",
+            status="error",
+            failure_mode="table_withheld",
+            clauses=[
+                {"check": "table_structure", "result": "FAIL", "scope": "table", "reason": "x"}
+            ],
+            audit_events=[
+                {"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}}
+            ],
+            trust_reasons=["table_ladder_withheld"],
+        )
+        r_off = tmp_path / f"r_{label}"
+        _write_reading(
+            r_off, "out_ocria", f"fed-{label}", 1, text=_HTML_REAL_TABLE, model="ocria-1"
+        )
+        _write_reading(
+            r_off,
+            "out_lighton",
+            f"fed-{label}",
+            1,
+            text=_HTML_REAL_TABLE_EXPANDED,
+            model="lighton-2",
+        )
+        res_off = refinalize_document(doc_off, r_off, apply=True)
+        assert len(res_off) == 1 and res_off[0].outcome == "unresolved", f"{label} was stripped!"
