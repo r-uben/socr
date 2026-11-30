@@ -3820,15 +3820,22 @@ class BornDigitalDetector:
         for entry in projection.lines:
             block_index, line_index = entry[2], entry[6]
             if block_index >= len(text_blocks):
+                rendered.append(entry[0])
                 continue
             block_lines = text_blocks[block_index].get("lines", [])
             if line_index >= len(block_lines):
+                rendered.append(entry[0])
                 continue
             spans = block_lines[line_index].get("spans", [])
-            spans = _spans_with_repair(spans, projection.repairs.get((block_index, line_index)))
-            line = _line_text(spans, links).strip()
-            if line:
-                rendered.append(line)
+            repair = projection.repairs.get((block_index, line_index))
+            expected_source = repair[0] if repair else entry[0]
+            actual_source = "".join(span.get("text", "") for span in spans)
+            if actual_source != expected_source:
+                rendered.append(entry[0])
+                continue
+            repaired_spans = _spans_with_repair(spans, repair)
+            line = _line_text(repaired_spans, links).strip()
+            rendered.append(line if line else entry[0])
         return "\n".join(rendered)
 
     def _own_layer_drop_reference(self, page: fitz.Page) -> str:
@@ -3973,6 +3980,16 @@ class BornDigitalDetector:
         self._prior_ocr_this_page = prior_ocr
         assessment = self._assess_page_signals(page, page_num, direction)
         assessment.dominant_text_direction = direction
+        projection = self._native_projection_this_page
+        if projection is not None and (
+            projection.repairs or projection.reordered or projection.unresolved_candidates
+        ):
+            assessment.notes.append(
+                "native projection: "
+                f"repaired_lines={len(projection.repairs)}, "
+                f"reordered_columns={projection.reordered}, "
+                f"unresolved_decimal_lines={len(projection.unresolved_candidates)}"
+            )
         # #1203: stamped for EVERY return site, the same single-stamping-point discipline
         # the direction and the GH-520 counts use below. Idempotent on the born-digital
         # path, which read the same pair from the side channel above.
@@ -4609,23 +4626,9 @@ class BornDigitalDetector:
         # rows -- ``has_tables`` is False) but the pre-PP-6 heuristic still
         # recognises it as tabular. Guarded on ``not has_tables`` so a page
         # that DID route to table handling never double-reports (criterion 3).
-        cached_columnar_text = getattr(page, "_socr_columnar_detection_text", None)
-        try:
-            page._socr_columnar_detection_text = raw_text
-        except Exception:
-            pass
-        try:
-            possible_table_structure_not_reconstructed = (
-                not has_tables and self._detect_columnar_numbers(page)
-            )
-        finally:
-            try:
-                if cached_columnar_text is None:
-                    del page._socr_columnar_detection_text
-                else:
-                    page._socr_columnar_detection_text = cached_columnar_text
-            except Exception:
-                pass
+        possible_table_structure_not_reconstructed = (
+            not has_tables and self._detect_columnar_numbers(page, raw_text=raw_text)
+        )
         if possible_table_structure_not_reconstructed:
             notes.append(
                 "born-digital: page has the shape of a borderless label|value table "
@@ -4951,7 +4954,7 @@ class BornDigitalDetector:
             return False
 
     @staticmethod
-    def _detect_columnar_numbers(page: fitz.Page) -> bool:
+    def _detect_columnar_numbers(page: fitz.Page, *, raw_text: str | None = None) -> bool:
         """GH-64: the pre-PP-6 single-token-line-ratio heuristic, restored.
 
         AUDIT-ONLY. Never call this for routing -- ``_detect_tables`` above is
@@ -4970,12 +4973,10 @@ class BornDigitalDetector:
         is almost certainly tabular.
         """
         try:
-            raw_text = getattr(page, "_socr_columnar_detection_text", None)
-            if raw_text is None:
-                raw_text = native_page_text(page)
+            text = raw_text if raw_text is not None else native_page_text(page)
         except Exception:
-            raw_text = page.get_text("text")
-        lines = raw_text.splitlines()
+            text = page.get_text("text")
+        lines = text.splitlines()
         nonempty = [ln.strip() for ln in lines if ln.strip()]
         if not nonempty:
             return False

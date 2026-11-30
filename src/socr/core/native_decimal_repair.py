@@ -20,6 +20,7 @@ class NativePageProjection:
     changed: bool
     repairs: dict[tuple[int, int], tuple[str, str]]
     reordered: bool
+    unresolved_candidates: tuple[str, ...] = ()
 
 
 def _raw_lines(page, fitz):
@@ -246,23 +247,21 @@ def _has_spaced_decimal_candidate(line):
         box = char.get("bbox", (0, 0, 1, 0))
         if char.get("c") != "." or abs(box[2] - box[0]) > 0.01:
             continue
-        left = chars[index - 1].get("c", "") if index else ""
-        right = chars[index + 1].get("c", "") if index + 1 < len(chars) else ""
-        post_dot = (
-            index > 0
-            and index + 2 < len(chars)
-            and left.isdigit()
-            and right == " "
-            and chars[index + 2].get("c", "").isdigit()
-        )
-        pre_dot = (
-            index >= 2
-            and index + 1 < len(chars)
-            and left == " "
-            and chars[index - 2].get("c", "").isdigit()
-            and right.isdigit()
-        )
-        if post_dot or pre_dot:
+        left_index, right_index = index - 1, index + 1
+        had_space = False
+        while left_index >= 0 and chars[left_index].get("c") == " ":
+            had_space = True
+            left_index -= 1
+        while right_index < len(chars) and chars[right_index].get("c") == " ":
+            had_space = True
+            right_index += 1
+        if (
+            had_space
+            and left_index >= 0
+            and right_index < len(chars)
+            and chars[left_index].get("c", "").isdigit()
+            and chars[right_index].get("c", "").isdigit()
+        ):
             return True
     return False
 
@@ -294,6 +293,7 @@ def _native_projection(page, fitz, *, has_tables=None):
         sentence_dot_gaps = _sentence_dot_gaps(blocks)
     entries = []
     repairs: dict[tuple[int, int], tuple[str, str]] = {}
+    unresolved_candidates: list[str] = []
     decimal_changed = False
     text_block_index = 0
     for block in blocks:
@@ -306,11 +306,15 @@ def _native_projection(page, fitz, *, has_tables=None):
             other_lines = other.get("lines", [])
             other_line = other_lines[line_index] if line_index < len(other_lines) else {}
             original_line = _line_text(line) if textual_candidate else _dict_line_text(line)
-            text = (
-                _repair_line(line, other_line, word_space, sentence_dot_gaps)
-                if needs_decimal_check and _has_spaced_decimal_candidate(line)
-                else original_line
-            )
+            if needs_decimal_check and _has_spaced_decimal_candidate(line):
+                text, unresolved = _repair_line_with_candidates(
+                    line, other_line, word_space, sentence_dot_gaps
+                )
+                for candidate in unresolved:
+                    if candidate not in unresolved_candidates:
+                        unresolved_candidates.append(candidate)
+            else:
+                text = original_line
             decimal_changed |= text != original_line
             if text != original_line:
                 repairs[(block_index, line_index)] = (original_line, text)
@@ -346,7 +350,13 @@ def _native_projection(page, fitz, *, has_tables=None):
                 )
     ordered = _reorder_columns(entries, page, has_tables=has_tables)
     reordered = ordered is not entries
-    return NativePageProjection(ordered, decimal_changed or reordered, repairs, reordered)
+    return NativePageProjection(
+        ordered,
+        decimal_changed or reordered,
+        repairs,
+        reordered,
+        tuple(unresolved_candidates),
+    )
 
 
 def native_page_projection(page, *, has_tables=None):
@@ -450,19 +460,59 @@ def _reorder_columns(entries, page, *, has_tables=None):
     participants = {
         e for e in entries if e not in barriers and e[1][3] > band_y0 and e[1][1] < band_y1
     }
-    left_start_y = min(e[1][1] for e in left_run)
-    above = [
-        e
-        for e in entries
-        if e not in participants
-        and e not in barriers
-        and e[1][2] <= gutter
-        and 0 < len(e[0].split()) <= 5
-        and 0 <= left_start_y - e[1][3] <= max(e[1][3] - e[1][1], 1.0)
+    confined = [
+        e for e in entries if e not in barriers and (e[1][2] <= gutter or e[1][0] >= gutter)
     ]
-    if above:
-        heading = max(above, key=lambda e: e[1][3])
-        participants.add(heading)
+    measured_line_height = statistics.median(e[1][3] - e[1][1] for e in candidates)
+
+    # Extend the proven overlap through adjacent lines in either column. This
+    # captures a longer column tail and a heading immediately above either
+    # column while leaving full-width lines outside the reordered band.
+    while True:
+        extension = None
+        extension_side = None
+        extension_gap = float("inf")
+        for entry in confined:
+            if entry in participants:
+                continue
+            y0, y1 = entry[1][1], entry[1][3]
+            if y1 <= band_y0:
+                gap = band_y0 - y1
+                blocked = any(
+                    barrier[1][1] < band_y0 and barrier[1][3] > y1 for barrier in barriers
+                )
+                side = "above"
+            elif y0 >= band_y1:
+                gap = y0 - band_y1
+                blocked = any(
+                    barrier[1][1] < y0 and barrier[1][3] > band_y1 for barrier in barriers
+                )
+                side = "below"
+            else:
+                continue
+            if not blocked and gap <= measured_line_height and gap < extension_gap:
+                extension, extension_side, extension_gap = entry, side, gap
+        if extension is None:
+            break
+        participants.add(extension)
+        if extension_side == "above":
+            band_y0 = extension[1][1]
+        else:
+            band_y1 = extension[1][3]
+
+    participants.update(e for e in confined if e[1][3] > band_y0 and e[1][1] < band_y1)
+    participant_indexes = [i for i, entry in enumerate(entries) if entry in participants]
+    if not participant_indexes:
+        return entries
+    first_participant, last_participant = min(participant_indexes), max(participant_indexes)
+    if any(
+        entry not in participants and first_participant < i < last_participant
+        for i, entry in enumerate(entries)
+    ):
+        # Reordering around an unclassified line would strand part of a column
+        # in stream order. Preserve the whole source order when the band cannot
+        # be isolated cleanly.
+        return entries
     left_band = [e for e in participants if e[1][2] <= gutter]
     right_band = [e for e in participants if e[1][0] >= gutter]
     # Keep every line in its column, including short numeric labels that were

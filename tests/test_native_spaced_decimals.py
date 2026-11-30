@@ -48,6 +48,42 @@ def _line(chars):
     }
 
 
+def _page_projection(page, *, reordered=False, repairs=None, transform=None, unresolved=()):
+    blocks = page.get_text("dict", flags=fitz.TEXTFLAGS_TEXT).get("blocks", [])
+    entries = []
+    text_block_index = 0
+    for block in blocks:
+        if block.get("type", 0) != 0:
+            continue
+        for line_index, line in enumerate(block.get("lines", [])):
+            spans = line.get("spans", [])
+            text = "".join(span.get("text", "") for span in spans)
+            if transform:
+                text = transform(text)
+            main = max(spans, key=lambda span: len(span.get("text", "")), default={})
+            entries.append(
+                (
+                    text,
+                    tuple(line.get("bbox", (0, 0, 0, 0))),
+                    text_block_index,
+                    float(main.get("size", 0.0)),
+                    str(main.get("font", "")),
+                    float((main.get("origin") or (0.0, 0.0))[1]),
+                    line_index,
+                )
+            )
+        text_block_index += 1
+    if reordered:
+        entries.sort(key=lambda entry: (entry[1][0], entry[1][1]))
+    return NativePageProjection(
+        entries,
+        reordered or bool(repairs) or bool(transform),
+        repairs or {},
+        reordered,
+        tuple(unresolved),
+    )
+
+
 def _legacy_page_paragraphs(page):
     from socr.core.born_digital import (
         _median_word_space_width,
@@ -104,6 +140,12 @@ def test_post_dot_synthetic_space_is_removed():
 def test_pre_dot_space_uses_exact_space_advance():
     chars = _chars("1 .3", [6.0, 2.8, 0.0, 6.0])
     assert _repair_line(_line(chars), _line(chars), 2.8) == "1.3"
+
+
+def test_both_sides_of_zero_width_period_remain_unresolved():
+    text = "1 . 3"
+    chars = _chars(text, [6.0, 2.8, 0.0, 2.8, 6.0])
+    assert _repair_line(_line(chars), _line(chars), 2.8) == text
 
 
 def test_sentence_reference_period_is_not_joined_even_if_inhibition_removes_space():
@@ -499,6 +541,28 @@ def test_short_numeric_lines_stay_mid_column_after_reorder(monkeypatch):
     ]
 
 
+def test_reorder_includes_long_left_tail_and_right_column_heading(monkeypatch):
+    import socr.tables.column_gutter as gutter_module
+
+    monkeypatch.setattr(gutter_module, "detect_column_gutter", lambda _words: 300.0)
+    page = SimpleNamespace(
+        rect=SimpleNamespace(height=800.0, width=600.0),
+        get_text=lambda _kind: [],
+        find_tables=lambda: SimpleNamespace(tables=[]),
+    )
+
+    def entry(text, x0, x1, y):
+        return (text, (x0, y, x1, y + 10), 0, 10.0, "Body", y + 10)
+
+    heading = entry("Right column heading", 320, 500, 80)
+    right = [entry(f"R{i} right prose line", 320, 520, 100 + i * 10) for i in range(4)]
+    left = [entry(f"L{i} left prose line", 80, 260, 100 + i * 10) for i in range(8)]
+    result = _reorder_columns([heading, *right, *left], page)
+    labels = [line[0].split()[0] for line in result]
+
+    assert labels == [*(f"L{i}" for i in range(8)), "Right", *(f"R{i}" for i in range(4))]
+
+
 def test_line_crossing_gutter_is_a_barrier(monkeypatch):
     import socr.tables.column_gutter as gutter_module
 
@@ -668,12 +732,16 @@ def test_assessment_repairs_structured_prose(filename, page_index, good, bad):
     if not path.exists():
         pytest.skip("Fed source PDFs are not mounted")
     with fitz.open(path) as doc:
-        assessment = BornDigitalDetector()._assess_page(doc[page_index], page_index + 1)
+        detector = BornDigitalDetector()
+        assessment = detector._assess_page(doc[page_index], page_index + 1)
+        structured = detector.extract_structured(doc[page_index]) if page_index == 52 else None
     assert assessment.has_tables
     for value in good:
         assert value in assessment.native_text
     for value in bad:
         assert value not in assessment.native_text
+    if structured is not None:
+        assert re.search(r"\d\s+\.\s*\d|\d\.\s+\d", structured) is None
 
 
 def test_assessment_reads_rawdict_once(monkeypatch):
@@ -741,6 +809,53 @@ def test_projection_cache_refreshes_for_table_hint_and_page_identity(monkeypatch
     assert detector._native_projection_page_ref is next_page
 
 
+def test_projection_cache_uses_page_identity_across_public_read_paths(monkeypatch):
+    import socr.core.born_digital as born_digital_module
+
+    monkeypatch.setattr(born_digital_module, "id", lambda _page: 7, raising=False)
+    docs = []
+
+    def make_page(text):
+        doc = fitz.open()
+        page = doc.new_page()
+        page.insert_text((50, 50), text)
+        docs.append(doc)
+        return page
+
+    first_page = make_page(
+        "First page rate 1 .3 percent has enough source text for the assessment path."
+    )
+    second_page = make_page("Second page prose must remain distinct in structured extraction.")
+    third_page = make_page("Third page prose must remain distinct in signal assessment.")
+    fourth_page = make_page("Fourth page prose must remain distinct in retained layer text.")
+    original_builder = born_digital_module.native_page_projection
+
+    def changed_projection(page, *, has_tables=None):
+        projection = _page_projection(page)
+        if page is first_page:
+            transformed = [(line[0].replace("1 .3", "1.3"), *line[1:]) for line in projection.lines]
+            repairs = {(0, 0): (projection.lines[0][0], transformed[0][0])}
+            return NativePageProjection(transformed, True, repairs, False)
+        # Mark each independent page as a changed projection so a stale page
+        # result cannot hide behind native_page_text's unchanged fast path.
+        return NativePageProjection(projection.lines, True, {}, False)
+
+    monkeypatch.setattr(born_digital_module, "native_page_projection", changed_projection)
+    detector = BornDigitalDetector()
+
+    first = detector._assess_page(first_page, 1)
+    second = detector.extract_structured(second_page)
+    third = detector._assess_page_signals(third_page, 3, (1.0, 0.0))
+    fourth = detector._retained_layer_text(fourth_page)
+
+    assert "1.3 percent" in first.native_text
+    assert "Second page prose" in second and "First page rate" not in second
+    assert "Third page prose" in third.native_text and "Second page prose" not in third.native_text
+    assert "Fourth page prose" in fourth and "Third page prose" not in fourth
+    assert detector._native_projection_page_ref is fourth_page
+    monkeypatch.setattr(born_digital_module, "native_page_projection", original_builder)
+
+
 def test_assessment_falls_back_to_source_text_when_projection_fails(monkeypatch):
     import socr.core.born_digital as born_digital_module
 
@@ -759,6 +874,177 @@ def test_assessment_falls_back_to_source_text_when_projection_fails(monkeypatch)
     assert source_text in assessment.native_text
     assert detector._native_projection_page_ref is None
     assert detector._native_projection_this_page is None
+
+
+def test_assessment_signals_ship_projection_backed_text(monkeypatch):
+    import socr.core.born_digital as born_digital_module
+
+    doc = fitz.open()
+    page = doc.new_page()
+    source = "The estimated rate was 1 .3 percent in the quarterly summary, based on several observations."
+    page.insert_text((50, 50), source)
+    monkeypatch.setattr(
+        born_digital_module,
+        "native_page_projection",
+        lambda current, *, has_tables=None: _page_projection(
+            current, transform=lambda text: text.replace("1 .3", "1.3")
+        ),
+    )
+
+    assessment = BornDigitalDetector()._assess_page(page, 1)
+
+    assert "1.3 percent" in assessment.native_text
+    assert "1 .3" not in assessment.native_text
+
+
+@pytest.mark.parametrize("find_tables_raises", [False, True])
+def test_extract_structured_uses_reordered_projection_with_image_and_link(
+    monkeypatch, find_tables_raises
+):
+    import socr.core.born_digital as born_digital_module
+
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_image(fitz.Rect(2, 2, 6, 6), stream=_tiny_png())
+    page.insert_text((320, 100), "Right column body appears first in source order.")
+    page.insert_text((80, 100), "Left column body appears second in source order.")
+    page.insert_link(
+        {
+            "kind": fitz.LINK_URI,
+            "from": page.search_for("Left column body")[0],
+            "uri": "https://example.org/left-column",
+        }
+    )
+    reopened = fitz.open(stream=doc.tobytes(), filetype="pdf")
+    page = reopened[0]
+    projection = _page_projection(page, reordered=True)
+    monkeypatch.setattr(
+        born_digital_module,
+        "native_page_projection",
+        lambda _page, *, has_tables=None: projection,
+    )
+    projection_emissions = 0
+    emit_projection = BornDigitalDetector._native_projection_with_links
+
+    def observed_projection_emission(detector, current_page, links, current_projection):
+        nonlocal projection_emissions
+        projection_emissions += 1
+        return emit_projection(detector, current_page, links, current_projection)
+
+    monkeypatch.setattr(
+        BornDigitalDetector, "_native_projection_with_links", observed_projection_emission
+    )
+    if find_tables_raises:
+
+        def raise_tables(_page):
+            raise RuntimeError("table scan unavailable")
+
+        monkeypatch.setattr(fitz.Page, "find_tables", raise_tables)
+
+    text = BornDigitalDetector().extract_structured(page)
+
+    assert text.index("Left column body") < text.index("Right column body")
+    assert projection_emissions == 1
+    assert "] (https://example.org/left-column)" not in text
+    assert "](https://example.org/left-column)" in text
+
+
+def test_extract_structured_passes_repairs_to_aligned_run_assembly(monkeypatch):
+    import socr.core.born_digital as born_digital_module
+
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((50, 50), "The source line is long enough for aligned prose assembly.")
+    source = _page_projection(page).lines[0][0]
+    projection = _page_projection(page, repairs={(0, 0): (source, source + " repaired")})
+    monkeypatch.setattr(
+        born_digital_module,
+        "native_page_projection",
+        lambda _page, *, has_tables=None: projection,
+    )
+    captured = {}
+
+    def assemble(_page, *, line_repairs=None):
+        captured["line_repairs"] = line_repairs
+        return "assembled prose"
+
+    monkeypatch.setattr(born_digital_module, "_assemble_prose_with_aligned_runs", assemble)
+
+    assert BornDigitalDetector().extract_structured(page) == "assembled prose"
+    assert captured["line_repairs"] == {(0, 0): (source, source + " repaired")}
+
+
+def test_interleave_applies_projection_line_repairs(monkeypatch):
+    import socr.core.born_digital as born_digital_module
+
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((50, 50), "The measured value is 1 .3 percent in this paragraph.")
+    source = _page_projection(page).lines[0][0]
+    corrected = source.replace("1 .3", "1.3")
+    projection = _page_projection(page, repairs={(0, 0): (source, corrected)})
+    monkeypatch.setattr(
+        born_digital_module,
+        "native_page_projection",
+        lambda _page, *, has_tables=None: projection,
+    )
+
+    text = BornDigitalDetector().interleave_table_regions_into_page(
+        page, [(fitz.Rect(20, 700, 300, 740), "| table region |")]
+    )
+
+    assert "1.3 percent" in text
+    assert "1 .3" not in text
+    assert "| table region |" in text
+
+
+def test_projection_notes_report_repairs_reordering_and_unresolved(monkeypatch):
+    import socr.core.born_digital as born_digital_module
+
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((50, 50), "Native prose is sufficient to assess this page safely.")
+    source = _page_projection(page).lines[0][0]
+    projection = _page_projection(
+        page,
+        reordered=True,
+        repairs={(0, 0): (source, source + " repaired")},
+        unresolved=("4. 1 and 5. 2",),
+    )
+    monkeypatch.setattr(
+        born_digital_module,
+        "native_page_projection",
+        lambda _page, *, has_tables=None: projection,
+    )
+
+    assessment = BornDigitalDetector()._assess_page(page, 1)
+
+    assert any(
+        "repaired_lines=1" in note
+        and "reordered_columns=True" in note
+        and "unresolved_decimal_lines=1" in note
+        for note in assessment.notes
+    )
+
+
+def test_projection_link_emission_falls_back_on_bad_line_keys():
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((50, 50), "A source line that does not match projection text.")
+    projection = NativePageProjection(
+        [
+            ("fallback for missing block", (0, 0, 0, 0), 99, 10, "Body", 0, 0),
+            ("fallback for mismatched line", (0, 0, 0, 0), 0, 10, "Body", 0, 0),
+        ],
+        True,
+        {},
+        True,
+    )
+
+    text = BornDigitalDetector()._native_projection_with_links(page, [], projection)
+
+    assert "fallback for missing block" in text
+    assert "fallback for mismatched line" in text
 
 
 def test_linked_2024_page_keeps_reordered_text_and_uri():
@@ -855,9 +1141,11 @@ def test_real_2026_page_69_repairs_every_decimal_occurrence():
     with fitz.open(path) as doc:
         page = doc[68]
         text = re.sub(r"\s+", " ", native_page_text(page))
+        structured = BornDigitalDetector().extract_structured(page)
         for number in ("1.3 to 4.7", "1.2 to 4.8", "1.0 to 3.0", "0.4 to 3.6", "0.6 to 3.4"):
             assert number in text
         assert native_decimal_candidates(page) == ()
+        assert re.search(r"\d\s+\.\s*\d|\d\.\s+\d", structured) is None
 
 
 @pytest.mark.parametrize(
