@@ -195,9 +195,6 @@ _FURNITURE_TAG_RE = re.compile(
     re.IGNORECASE,
 )
 _FAILED_TABLE_IMG_RE = re.compile(r"figures/failed_table_p\d+\.png$", re.IGNORECASE)
-_FAILED_TABLE_LINK_RE = re.compile(
-    r"\[page image\]\(figures/failed_table_p\d+\.png\)", re.IGNORECASE
-)
 _AUTO_FIGURE_HEADER_RE = re.compile(r"^\*\*Figure \d+\*\* \(page (\d+)\)$")
 _HTML_TABLE_RE = re.compile(r"<table\b[^>]*>.*?</table>", re.IGNORECASE | re.DOTALL)
 _MATH_BLOCK_RE = re.compile(
@@ -205,40 +202,35 @@ _MATH_BLOCK_RE = re.compile(
     re.DOTALL,
 )
 _WORD_RE = re.compile(r"[A-Za-z]{4,}")
-#: Guards against a VLM wrapping real body prose or numeric footnotes inside
-#: ``<page_header>``/``<page_footer>`` tags and having ``_clean_reading_for_ship`` drop them.
-#: Only blocks matching a POSITIVE running-furniture signature with every digit confined to
-#: recognized furniture slots (page numbers, dates, years, part/section/class labels) may
-#: satisfy edge-line content survival.
-_MAX_FURNITURE_LINE_CHARS = 160
-_PROSE_SENTENCE_END_RE = re.compile(r"[a-z]{5,}[.!?](?:\s|$)")
-_FURNITURE_DISQUALIFIER_RE = re.compile(
-    r"\d+\.\d+|%|^\s*(?:foot)?notes?\b|^\s*source\s*:|^\s*\d+\.\s+\S",
+#: Guards against a VLM wrapping real body prose, captions, sources, or footnotes inside
+#: ``<page_header>``/``<page_footer>``/``<watermark>`` tags and having
+#: ``_clean_reading_for_ship`` drop them.
+#: Non-slot alphabetic text is accepted ONLY when it recurs on >= 2 other pages of the
+#: same document as an edge line and carries no caption/source/note markers or non-slot digits.
+_FURNITURE_CONTENT_DISQUALIFIER_RE = re.compile(
+    r"\b(?:foot)?notes?\s*[:.]"
+    r"|\bsources?\s*:"
+    r"|^\s*[*†‡§]\s+",
     re.IGNORECASE,
 )
-_POSITIVE_FURNITURE_MARKER_RE = re.compile(
-    r"\bPage\s+\d+(?:\s+of\s+\d+)?\b"
-    r"|\b(?:[IVX]{1,5}|[A-Z])-\d+\b"
-    r"|^\s*-?\s*\d+\s*-?\s*$"
-    r"|\bAuthorized\s+for\s+Public\s+Release\b"
-    r"|\bClass\s+[IVX0-9]+\s+FOMC\b"
-    r"|\bRestricted\s*\(FR\)"
-    r"|\b(?:Strictly\s+)?Confidential\b",
-    re.IGNORECASE,
-)
-_ALLOWED_FURNITURE_NUMBER_SLOT_RE = re.compile(
+_FURNITURE_SLOT_RE = re.compile(
     r"\bPage\s+\d+(?:\s+of\s+\d+)?\b"
     r"|\b(?:[IVX]{1,5}|[A-Z])-\d+\b"
     r"|^\s*-?\s*\d+\s*-?\s*$"
     r"|\b(?:January|February|March|April|May|June|July|August|September|October|November|December"
     r"|Jan\.?|Feb\.?|Mar\.?|Apr\.?|Jun\.?|Jul\.?|Aug\.?|Sept?\.?|Oct\.?|Nov\.?|Dec\.?)"
     r"\s+\d{1,2}(?:\s*[-–—]\s*\d{1,2})?(?:,\s*(?:19|20)\d{2})?\b"
-    r"|\b(?:Part|Section|Class|Volume|Vol\.|Chapter|Appendix)\s+\d+\b"
-    r"|\b(?:19|20)\d{2}\b",
+    r"|\bClass\s+[IVX0-9]+\s+FOMC\b"
+    r"|\b(?:Part|Section|Class|Volume|Vol\.|Chapter|Appendix)\s+(?:\d+|[IVX]{1,5})\b"
+    r"|\bAuthorized\s+for\s+Public\s+Release\b"
+    r"|\bRestricted\s*\(FR\)"
+    r"|\b(?:Strictly\s+)?Confidential(?:\s*\(FR\))?\b",
     re.IGNORECASE,
 )
 _PAGE_NUMBER_BLOCK_RE = re.compile(r"<page_number(?:\s[^>]*)?>.*?</page_number>", re.I | re.S)
+_SIMPLE_PAGE_NUM_RE = re.compile(r"-?\s*(?:[IVX]{1,5}-|[A-Z]-)?\d+\s*-?", re.I)
 _FURNITURE_EDGE_LINE_COUNT = 2
+_MIN_OTHER_PAGES_FOR_RUNNING_FURNITURE = 2
 
 
 @dataclass(frozen=True)
@@ -443,7 +435,12 @@ def _extract_non_table_text(text: str, page_num: int) -> str:
     cleaned = _strip_table_marks_from_existing(text, page_num)
     cleaned = _HTML_TABLE_RE.sub("", cleaned)
     cleaned = _IMAGE_REF_RE.sub("", cleaned)
-    cleaned = _FAILED_TABLE_LINK_RE.sub("", cleaned)
+    cleaned = re.sub(
+        rf"\[page image\]\(figures/failed_table_p{page_num}\.png\)",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
     cleaned = SOCR_MARKER_RE.sub("", cleaned)
     kept_lines: list[str] = []
     for line in cleaned.splitlines():
@@ -458,52 +455,98 @@ def _extract_non_table_text(text: str, page_num: int) -> str:
     return "\n".join(kept_lines)
 
 
-def _safe_stripped_furniture_text(raw_text: str) -> str:
-    """Return text from positively classified running headers/footers stripped by
+def _edge_lines(prose: str) -> list[str]:
+    """Return leading and trailing non-empty edge lines of *prose*."""
+    lines = [ln.strip() for ln in prose.splitlines() if ln.strip()]
+    if len(lines) <= 2 * _FURNITURE_EDGE_LINE_COUNT:
+        return lines
+    return lines[:_FURNITURE_EDGE_LINE_COUNT] + lines[-_FURNITURE_EDGE_LINE_COUNT:]
+
+
+def _furniture_residue_skeleton(text: str, *, raw_block: str = "") -> tuple[bool, bool, str]:
+    """Strip recognized page-furniture slots from *text*.
+
+    Returns ``(digits_ok, matched_slot, skeleton)`` where ``digits_ok`` is False if any
+    digit survives outside recognized slots (page numbers, section-page codes, full
+    calendar dates, structural Part/Section/Class labels, or FOMC release stamps).
+    """
+    inner = _FURNITURE_TAG_RE.sub("", text).strip()
+    residual, slot_hits = _FURNITURE_SLOT_RE.subn("", inner)
+    matched_slot = slot_hits > 0
+    if raw_block and re.search(r"\d", residual):
+        for pn_m in _PAGE_NUMBER_BLOCK_RE.finditer(raw_block):
+            pn_val = _FURNITURE_TAG_RE.sub("", pn_m.group(0)).strip()
+            if _SIMPLE_PAGE_NUM_RE.fullmatch(pn_val):
+                residual = residual.replace(pn_val, "", 1)
+                matched_slot = True
+    if re.search(r"\d", residual):
+        return False, matched_slot, ""
+    skeleton = " ".join(re.findall(r"[a-z]+", residual.lower()))
+    return True, matched_slot, skeleton
+
+
+def _doc_running_furniture_pages(
+    loaded_sidecars: list[tuple[Path, dict]],
+) -> dict[str, frozenset[int]]:
+    """Index normalized edge-line skeletons across every page of a document so genuine
+    running headers/footers can be distinguished from one-off captions or table notes."""
+    pages_by_skel: dict[str, set[int]] = {}
+    for sc_path, sc in loaded_sidecars:
+        pn = int(sc.get("page_num") or int(sc_path.stem))
+        old_text = str((sc.get("winning_output") or {}).get("text") or "")
+        prose = _extract_non_table_text(old_text, pn)
+        for line in _edge_lines(prose):
+            digits_ok, _matched, skel = _furniture_residue_skeleton(line)
+            if digits_ok and skel:
+                pages_by_skel.setdefault(skel, set()).add(pn)
+    return {k: frozenset(v) for k, v in pages_by_skel.items()}
+
+
+def _safe_stripped_furniture_text(
+    raw_text: str,
+    *,
+    old_prose: str,
+    page_num: int,
+    running_furniture_pages: dict[str, frozenset[int]] | None = None,
+) -> str:
+    """Return text from verified running headers/footers stripped by
     :func:`_clean_reading_for_ship`.
 
     Fail-closed requirements on every candidate furniture block:
-      * single line within ``_MAX_FURNITURE_LINE_CHARS``, no math/prose/footnote forms;
-      * carries an explicit POSITIVE running-furniture signature (``<page_number>`` or
-        ``<watermark>`` tag, ``Page N [of M]``, section-page ``I-5``/``A-5``, standalone
-        page number, or FOMC/confidentiality release stamp);
-      * EVERY digit in the block belongs strictly to a recognized furniture slot
-        (``<page_number>``, ``Page N [of M]``, section-page code, calendar date/year, or
-        ``Part/Section/Class N``) — any other integer/decimal rejects the whole block.
+      * single line with no caption/source/note/bullet markers and no non-slot digits;
+      * either pure page-number/date/release-stamp furniture (empty non-slot alphabetic
+        residue with at least one matched slot), OR its exact non-slot skeleton matches
+        an edge line of *old_prose* AND recurs as an edge line on >= 2 other pages of
+        the same document.
     """
     if not raw_text:
         return ""
+    old_edge_skeletons: set[str] = set()
+    for line in _edge_lines(old_prose):
+        d_ok, _m, skel = _furniture_residue_skeleton(line)
+        if d_ok and skel:
+            old_edge_skeletons.add(skel)
+    running = running_furniture_pages or {}
     kept: list[str] = []
     for match in _FURNITURE_BLOCK_RE.finditer(raw_text):
-        tag_name = match.group(1).lower()
         raw_block = match.group(0)
         inner = _FURNITURE_TAG_RE.sub("", raw_block).strip()
-        if not inner or "\n" in inner or len(inner) > _MAX_FURNITURE_LINE_CHARS:
+        if not inner or "\n" in inner:
             continue
-        if _MATH_BLOCK_RE.search(inner):
+        if _FURNITURE_CONTENT_DISQUALIFIER_RE.search(inner):
             continue
-        if _PROSE_SENTENCE_END_RE.search(inner):
+        digits_ok, matched_slot, skel = _furniture_residue_skeleton(inner, raw_block=raw_block)
+        if not digits_ok:
             continue
-        if _FURNITURE_DISQUALIFIER_RE.search(inner):
-            continue
-        has_positive_marker = (
-            tag_name in ("page_number", "watermark")
-            or bool(_PAGE_NUMBER_BLOCK_RE.search(raw_block))
-            or bool(_POSITIVE_FURNITURE_MARKER_RE.search(inner))
-        )
-        if not has_positive_marker:
-            continue
-        # Strip recognized furniture numeric slots on ``inner`` first (so forms like
-        # ``Page <page_number>77</page_number> of 96`` match as a single unit), then also
-        # allow simple page-number tokens that were explicitly wrapped in ``<page_number>``.
-        residual = _ALLOWED_FURNITURE_NUMBER_SLOT_RE.sub("", inner)
-        if re.search(r"\d", residual):
-            for pn_m in _PAGE_NUMBER_BLOCK_RE.finditer(raw_block):
-                pn_val = _FURNITURE_TAG_RE.sub("", pn_m.group(0)).strip()
-                if re.fullmatch(r"-?\s*(?:[IVX]{1,5}-|[A-Z]-)?\d+\s*-?", pn_val, re.I):
-                    residual = residual.replace(pn_val, "", 1)
-        if re.search(r"\d", residual):
-            continue
+        if not skel:
+            if not matched_slot:
+                continue
+        else:
+            if skel not in old_edge_skeletons:
+                continue
+            other_pages = running.get(skel, frozenset()) - {page_num}
+            if len(other_pages) < _MIN_OTHER_PAGES_FOR_RUNNING_FURNITURE:
+                continue
         kept.append(inner)
     return "\n".join(kept)
 
@@ -568,6 +611,7 @@ def _corroborates_non_table_content(
     page_num: int,
     *,
     ship_raw: str = "",
+    running_furniture_pages: dict[str, frozenset[int]] | None = None,
 ) -> bool:
     """Two-way non-table content check for whole-page replacement (zero silent word/number
     loss from *old_text*, zero uncorroborated numbers or prose words beyond *partner_raw*
@@ -579,8 +623,8 @@ def _corroborates_non_table_content(
 
     # 1. Old -> New: 100% of existing math, numbers, and 4+-letter words must survive.
     #    Interior lines of ``old_prose`` MUST survive verbatim in shipped ``new_body``.
-    #    Only leading/trailing edge lines may additionally be accounted for by positively
-    #    classified running headers/footers that ``_clean_reading_for_ship`` stripped.
+    #    Only leading/trailing edge lines may additionally be accounted for by verified
+    #    running headers/footers that ``_clean_reading_for_ship`` stripped.
     if old_prose.strip():
         new_compact = re.sub(r"\s+", "", new_body)
         for m in _MATH_BLOCK_RE.finditer(old_prose):
@@ -599,7 +643,12 @@ def _corroborates_non_table_content(
             for w, cnt in Counter(w.lower() for w in _WORD_RE.findall(interior_prose)).items():
                 if body_words.get(w, 0) < cnt:
                     return False
-        safe_furn = _safe_stripped_furniture_text(ship_raw)
+        safe_furn = _safe_stripped_furniture_text(
+            ship_raw,
+            old_prose=old_prose,
+            page_num=page_num,
+            running_furniture_pages=running_furniture_pages,
+        )
         survival_corpus = f"{new_body}\n{safe_furn}" if safe_furn else new_body
         old_nums = Counter(row_numbers(old_prose))
         new_all_nums = Counter(row_numbers(survival_corpus))
@@ -678,9 +727,10 @@ def _preserve_figure_links(
                 continue
             caption = f"Page {page_num} image"
         else:
-            caption = str(
+            raw_caption = str(
                 ref.get("caption") or ref.get("description") or f"Figure on page {page_num}"
             ).strip()
+            caption = " ".join(raw_caption.split()).replace("[", "\\[").replace("]", "\\]")
         existing_targets.add(rel)
         to_append.append(f"![{caption}]({rel})")
 
@@ -726,6 +776,7 @@ def verify_page_from_readings(
     readings_dir: Path,
     min_tables: int = 1,
     rel_doc: str = "",
+    running_furniture_pages: dict[str, frozenset[int]] | None = None,
 ) -> VerifiedTableMatch | None:
     """Run live strict bidirectional verification across independent vision readers.
 
@@ -799,7 +850,12 @@ def verify_page_from_readings(
                 keep_existing_body=True,
             )
         if not _corroborates_non_table_content(
-            old_text, cleaned, raw_partner, page_num, ship_raw=raw_ship
+            old_text,
+            cleaned,
+            raw_partner,
+            page_num,
+            ship_raw=raw_ship,
+            running_furniture_pages=running_furniture_pages,
         ):
             return None
         return VerifiedTableMatch(
@@ -1337,6 +1393,7 @@ def refinalize_document(
     planned: list[
         tuple[Path, str, dict, dict, dict]
     ] = []  # (sc_path, new_text, new_sc, ev, log_rec)
+    running_furniture_pages: dict[str, frozenset[int]] | None = None
 
     for sc_path, sidecar in loaded_sidecars:
         page_num = int(sidecar.get("page_num") or int(sc_path.stem))
@@ -1344,6 +1401,8 @@ def refinalize_document(
         if sel is None:
             continue
         bucket, min_tables = sel
+        if bucket == "withheld" and running_furniture_pages is None:
+            running_furniture_pages = _doc_running_furniture_pages(loaded_sidecars)
 
         page_checksum = str(sidecar.get("input_checksum") or checksum)
         match = verify_page_from_readings(
@@ -1355,6 +1414,7 @@ def refinalize_document(
             readings_dir=readings_dir,
             min_tables=min_tables,
             rel_doc=rel_doc,
+            running_furniture_pages=running_furniture_pages,
         )
         before_status = str(sidecar.get("status") or "")
         if match is None:
