@@ -207,12 +207,38 @@ _MATH_BLOCK_RE = re.compile(
 _WORD_RE = re.compile(r"[A-Za-z]{4,}")
 #: Guards against a VLM wrapping real body prose or numeric footnotes inside
 #: ``<page_header>``/``<page_footer>`` tags and having ``_clean_reading_for_ship`` drop them.
+#: Only blocks matching a POSITIVE running-furniture signature with every digit confined to
+#: recognized furniture slots (page numbers, dates, years, part/section/class labels) may
+#: satisfy edge-line content survival.
 _MAX_FURNITURE_LINE_CHARS = 160
 _PROSE_SENTENCE_END_RE = re.compile(r"[a-z]{5,}[.!?](?:\s|$)")
 _FURNITURE_DISQUALIFIER_RE = re.compile(
-    r"\d+\.\d+|%|^\s*(?:foot)?notes?\b|^\s*source\s*:|^\s*\d+\.\s+[A-Z]",
+    r"\d+\.\d+|%|^\s*(?:foot)?notes?\b|^\s*source\s*:|^\s*\d+\.\s+\S",
     re.IGNORECASE,
 )
+_POSITIVE_FURNITURE_MARKER_RE = re.compile(
+    r"\bPage\s+\d+(?:\s+of\s+\d+)?\b"
+    r"|\b(?:[IVX]{1,5}|[A-Z])-\d+\b"
+    r"|^\s*-?\s*\d+\s*-?\s*$"
+    r"|\bAuthorized\s+for\s+Public\s+Release\b"
+    r"|\bClass\s+[IVX0-9]+\s+FOMC\b"
+    r"|\bRestricted\s*\(FR\)"
+    r"|\b(?:Strictly\s+)?Confidential\b",
+    re.IGNORECASE,
+)
+_ALLOWED_FURNITURE_NUMBER_SLOT_RE = re.compile(
+    r"\bPage\s+\d+(?:\s+of\s+\d+)?\b"
+    r"|\b(?:[IVX]{1,5}|[A-Z])-\d+\b"
+    r"|^\s*-?\s*\d+\s*-?\s*$"
+    r"|\b(?:January|February|March|April|May|June|July|August|September|October|November|December"
+    r"|Jan\.?|Feb\.?|Mar\.?|Apr\.?|Jun\.?|Jul\.?|Aug\.?|Sept?\.?|Oct\.?|Nov\.?|Dec\.?)"
+    r"\s+\d{1,2}(?:\s*[-–—]\s*\d{1,2})?(?:,\s*(?:19|20)\d{2})?\b"
+    r"|\b(?:Part|Section|Class|Volume|Vol\.|Chapter|Appendix)\s+\d+\b"
+    r"|\b(?:19|20)\d{2}\b",
+    re.IGNORECASE,
+)
+_PAGE_NUMBER_BLOCK_RE = re.compile(r"<page_number(?:\s[^>]*)?>.*?</page_number>", re.I | re.S)
+_FURNITURE_EDGE_LINE_COUNT = 2
 
 
 @dataclass(frozen=True)
@@ -433,14 +459,25 @@ def _extract_non_table_text(text: str, page_num: int) -> str:
 
 
 def _safe_stripped_furniture_text(raw_text: str) -> str:
-    """Return text from short single-line running headers/footers stripped by
-    :func:`_clean_reading_for_ship`, refusing any block that resembles body prose,
-    equations, percentages, decimal values, or footnotes (fail closed)."""
+    """Return text from positively classified running headers/footers stripped by
+    :func:`_clean_reading_for_ship`.
+
+    Fail-closed requirements on every candidate furniture block:
+      * single line within ``_MAX_FURNITURE_LINE_CHARS``, no math/prose/footnote forms;
+      * carries an explicit POSITIVE running-furniture signature (``<page_number>`` or
+        ``<watermark>`` tag, ``Page N [of M]``, section-page ``I-5``/``A-5``, standalone
+        page number, or FOMC/confidentiality release stamp);
+      * EVERY digit in the block belongs strictly to a recognized furniture slot
+        (``<page_number>``, ``Page N [of M]``, section-page code, calendar date/year, or
+        ``Part/Section/Class N``) — any other integer/decimal rejects the whole block.
+    """
     if not raw_text:
         return ""
     kept: list[str] = []
     for match in _FURNITURE_BLOCK_RE.finditer(raw_text):
-        inner = _FURNITURE_TAG_RE.sub("", match.group(0)).strip()
+        tag_name = match.group(1).lower()
+        raw_block = match.group(0)
+        inner = _FURNITURE_TAG_RE.sub("", raw_block).strip()
         if not inner or "\n" in inner or len(inner) > _MAX_FURNITURE_LINE_CHARS:
             continue
         if _MATH_BLOCK_RE.search(inner):
@@ -448,6 +485,24 @@ def _safe_stripped_furniture_text(raw_text: str) -> str:
         if _PROSE_SENTENCE_END_RE.search(inner):
             continue
         if _FURNITURE_DISQUALIFIER_RE.search(inner):
+            continue
+        has_positive_marker = (
+            tag_name in ("page_number", "watermark")
+            or bool(_PAGE_NUMBER_BLOCK_RE.search(raw_block))
+            or bool(_POSITIVE_FURNITURE_MARKER_RE.search(inner))
+        )
+        if not has_positive_marker:
+            continue
+        # Strip recognized furniture numeric slots on ``inner`` first (so forms like
+        # ``Page <page_number>77</page_number> of 96`` match as a single unit), then also
+        # allow simple page-number tokens that were explicitly wrapped in ``<page_number>``.
+        residual = _ALLOWED_FURNITURE_NUMBER_SLOT_RE.sub("", inner)
+        if re.search(r"\d", residual):
+            for pn_m in _PAGE_NUMBER_BLOCK_RE.finditer(raw_block):
+                pn_val = _FURNITURE_TAG_RE.sub("", pn_m.group(0)).strip()
+                if re.fullmatch(r"-?\s*(?:[IVX]{1,5}-|[A-Z]-)?\d+\s*-?", pn_val, re.I):
+                    residual = residual.replace(pn_val, "", 1)
+        if re.search(r"\d", residual):
             continue
         kept.append(inner)
     return "\n".join(kept)
@@ -523,13 +578,27 @@ def _corroborates_non_table_content(
     partner_full = convert_html_tables(partner_unfenced)
 
     # 1. Old -> New: 100% of existing math, numbers, and 4+-letter words must survive.
-    #    Short single-line running headers/footers that ``_clean_reading_for_ship``
-    #    deliberately stripped from ``ship_raw`` still count as accounted for (never math).
+    #    Interior lines of ``old_prose`` MUST survive verbatim in shipped ``new_body``.
+    #    Only leading/trailing edge lines may additionally be accounted for by positively
+    #    classified running headers/footers that ``_clean_reading_for_ship`` stripped.
     if old_prose.strip():
         new_compact = re.sub(r"\s+", "", new_body)
         for m in _MATH_BLOCK_RE.finditer(old_prose):
             if re.sub(r"\s+", "", m.group(0)) not in new_compact:
                 return False
+        old_lines = [ln for ln in old_prose.splitlines() if ln.strip()]
+        if len(old_lines) > 2 * _FURNITURE_EDGE_LINE_COUNT:
+            interior_prose = "\n".join(
+                old_lines[_FURNITURE_EDGE_LINE_COUNT:-_FURNITURE_EDGE_LINE_COUNT]
+            )
+            body_nums = Counter(row_numbers(new_body))
+            for num, cnt in Counter(row_numbers(interior_prose)).items():
+                if body_nums.get(num, 0) < cnt:
+                    return False
+            body_words = Counter(w.lower() for w in _WORD_RE.findall(new_body))
+            for w, cnt in Counter(w.lower() for w in _WORD_RE.findall(interior_prose)).items():
+                if body_words.get(w, 0) < cnt:
+                    return False
         safe_furn = _safe_stripped_furniture_text(ship_raw)
         survival_corpus = f"{new_body}\n{safe_furn}" if safe_furn else new_body
         old_nums = Counter(row_numbers(old_prose))

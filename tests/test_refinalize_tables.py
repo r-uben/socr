@@ -1300,6 +1300,7 @@ def test_withheld_prose_recovery_banners_and_running_headers_do_not_block_recove
             body_prose,
             "**Figure 3** (page 1)",
             placement_line,
+            "Risks & Uncertainty",
         ]
     )
     doc_dir = _make_finished_doc(
@@ -1336,7 +1337,10 @@ def test_withheld_prose_recovery_banners_and_running_headers_do_not_block_recove
         "  <tr><td>PCE inflation</td><td>1.6</td><td>-0.1</td></tr>\n"
         "  <tr><td>Core PCE</td><td>1.2</td><td>-0.3</td></tr>\n"
         "</table>\n\n"
-        f"{body_prose}\n"
+        f"{body_prose}\n\n"
+        "<page_footer>"
+        "Page <page_number>77</page_number> of 96 | Risks & Uncertainty"
+        "</page_footer>\n"
         "```"
     )
     lighton_text = _HTML_REAL_TABLE_EXPANDED + f"\n\n{body_prose}"
@@ -1407,6 +1411,26 @@ def test_furniture_tags_cannot_hide_dropped_body_prose_footnotes_or_math(tmp_pat
             "<page_footer>Footnote 1: benchmark revision adds 42.5 points</page_footer>",
         ),
         (
+            "lowercase-numbered-footnote",
+            "1. revised in March to 450",
+            "<page_footer>1. revised in March to 450</page_footer>",
+        ),
+        (
+            "short-unpunctuated-table-note",
+            "See table 2 for GDP data",
+            "<page_footer>See table 2 for GDP data</page_footer>",
+        ),
+        (
+            "short-unpunctuated-units-line",
+            "All figures in billions of dollars",
+            "<page_footer>All figures in billions of dollars</page_footer>",
+        ),
+        (
+            "page-marker-plus-arbitrary-data-integer",
+            "Page 3: benchmark shifted by 450",
+            "<page_header>Page 3: benchmark shifted by 450</page_header>",
+        ),
+        (
             "display-math",
             "$$y_t = \\alpha + \\beta x_t$$",
             "<page_header>$$y_t = \\alpha + \\beta x_t$$</page_header>",
@@ -1452,3 +1476,48 @@ def test_furniture_tags_cannot_hide_dropped_body_prose_footnotes_or_math(tmp_pat
         )
         res = refinalize_document(doc_dir, readings, apply=True)
         assert len(res) == 1 and res[0].outcome == "unresolved", f"Case {label} failed open!"
+
+    # Interior body line smuggled into a positive-marker <page_header> must also fail closed.
+    interior_lines = [
+        "Lead line one",
+        "Lead line two",
+        "Critical interior economic finding",
+        "Tail line one",
+        "Tail line two",
+    ]
+    doc_int = _make_finished_doc(
+        tmp_path / "out_interior",
+        "fed-hide-interior",
+        page_text=(
+            f"{BORN_DIGITAL_KEEP_SENTENCES_FLAG.format(page_num=1)}\n\n"
+            "[page 1 failed: unverifiable table — see image]\n\n" + "\n".join(interior_lines)
+        ),
+        status="error",
+        failure_mode="table_withheld",
+        clauses=[{"check": "table_structure", "result": "FAIL", "scope": "table", "reason": "x"}],
+        audit_events=[{"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}}],
+        trust_reasons=["table_ladder_withheld"],
+    )
+    kept_edges = "\n".join(interior_lines[:2] + interior_lines[3:])
+    r_int = tmp_path / "r_interior"
+    _write_reading(
+        r_int,
+        "out_ocria",
+        "fed-hide-interior",
+        1,
+        text=(
+            "<page_header>Page 3 | Critical interior economic finding</page_header>\n\n"
+            f"{_HTML_REAL_TABLE}\n\n{kept_edges}"
+        ),
+        model="ocria-1",
+    )
+    _write_reading(
+        r_int,
+        "out_lighton",
+        "fed-hide-interior",
+        1,
+        text=f"{_HTML_REAL_TABLE_EXPANDED}\n\n{kept_edges}",
+        model="lighton-2",
+    )
+    res_int = refinalize_document(doc_int, r_int, apply=True)
+    assert len(res_int) == 1 and res_int[0].outcome == "unresolved"
