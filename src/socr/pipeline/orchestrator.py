@@ -748,6 +748,10 @@ _RESUME_REPLAYED: dict[str, str] = {
         "bidirectionally on a page's tables; in RESOLVING_KINDS so dropping it un-verifies "
         "a refinalized page on resume"
     ),
+    "native_coverage_two_reader_verified": (
+        "emitted by socr-refinalize-ncfail when two independent vision readers verify a "
+        "native_coverage=FAIL / text_ink_unread page; must survive resume replay"
+    ),
     "chart_table_arbitration": (
         "GH-150 B1: emitted inside the page loop when chart+table arbitration decides lane "
         "ownership; a terminal resumed page skips that step"
