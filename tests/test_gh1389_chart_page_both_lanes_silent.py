@@ -225,4 +225,4 @@ def test_a_page_the_chart_region_lane_will_crop_is_not_marked_for_its_inline_tic
     for inventory in ([], _REGION):
         _inventory(monkeypatch, inventory)
         kinds.append(_live_kind(tmp_path, P002_BODY, arbitrated=False, has_tables=True))
-    assert kinds == [CHART_SKELETON_KIND, ""]
+    assert kinds == [UNCAPTIONED_CROP_KIND, ""]

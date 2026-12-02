@@ -186,12 +186,17 @@ def _settled(sidecar: dict) -> bool:
 
     #1225 (PR #1239 review): ``NOT_FOUND`` shipped and marked nothing, so deciding such a page
     again can only ADD a statement -- and a run finished under #1187 records it on every
-    cross-reference-shaped label, which the chart-skeleton branch now answers. Every other
-    kind changed the page and stays final. Still "answered" for the document's note and audit
-    log (:func:`_answered_sidecars`), so a page that re-decides to ``NOT_FOUND`` again keeps
-    its event and changes nothing.
+    cross-reference-shaped label, which the chart-skeleton branch now answers. A
+    ``CHART_SKELETON`` page with no shipped picture is likewise revisited so a finished run can
+    upgrade it to a whole-page PNG under ``UNCAPTIONED_CROP_KIND``; if rendering fails it
+    re-decides to the same kind and changes 0 bytes. Every other kind stays final.
     """
-    return _already_answered(sidecar) and sidecar.get("unshipped_figure_kind") != NOT_FOUND_KIND
+    kind = sidecar.get("unshipped_figure_kind")
+    if kind == NOT_FOUND_KIND:
+        return False
+    if kind == CHART_SKELETON_KIND and not sidecar.get("unshipped_figure_refs"):
+        return False
+    return _already_answered(sidecar)
 
 
 def _page_state(sidecar: dict):
@@ -231,7 +236,13 @@ def _resolve_pdf(pdf_dir: Path | None, meta: dict) -> tuple[Path | None, str | N
     return pdf, None
 
 
-def _published_verdict(sidecar: dict, page_num: int, new_records: tuple[dict, ...]):
+def _published_verdict(
+    sidecar: dict,
+    page_num: int,
+    new_records: tuple[dict, ...],
+    *,
+    drop_records: tuple[dict, ...] = (),
+):
     """The verdict the page must now publish: what the run recorded, plus this lane's.
 
     Built here rather than recomputed from the page state, and deliberately: a sidecar's verdict
@@ -247,28 +258,29 @@ def _published_verdict(sidecar: dict, page_num: int, new_records: tuple[dict, ..
     """
     from socr.core.verdict import PageVerdict, VerdictClause
 
-    # #1187 (merge with #1185): this lane's clauses go AHEAD of a ``text_layer_numbers``
-    # clause, because ``verdict._clauses_ahead_of_text_layer_numbers`` puts them there on a
-    # fresh run. Appending them would order the two marks one way when this tool runs after
-    # ``socr-refinalize-own-text`` and the other way round when it runs before -- and neither
-    # would match a fresh run on a page both lanes touch.
+    drop_keys = {
+        (
+            str(r.get("check") or ""),
+            str(r.get("result") or ""),
+            str(r.get("scope") or ""),
+            str(r.get("reason") or ""),
+        )
+        for r in drop_records
+    }
     recorded_all = (sidecar.get("verdict") or {}).get("clauses") or []
-    # The published list is SORTED into fresh-run order (``in_fresh_run_order``, at the end of
-    # this function), not inserted at a slot. Round 3 partitioned by check instead -- "not
-    # numbers" ahead, "numbers" behind -- which on a page that ALSO carries a
-    # status-dependent clause (a judge refusal, a table label) lifted that status clause
-    # ABOVE this lane's. Round 4 replaced the partition with the sort, because a slot is a
-    # position and the thing being pinned is an ORDER: two tools each inserting at their own
-    # slot record two orders for one clause set (owner item 4, Fable P2). What the sort does
-    # NOT yet get right is a status clause's rank -- #1228.
     clauses: list = []
     seen: set[tuple[str, str, str, str]] = set()
-    for record in [*recorded_all, *new_records]:
+    for is_recorded, record in [
+        *((True, r) for r in recorded_all),
+        *((False, r) for r in new_records),
+    ]:
         try:
             clause = VerdictClause.from_dict(record)
         except Exception:  # noqa: BLE001 -- an unreadable record states nothing
             continue
         key = (clause.check.value, clause.result.value, clause.scope, clause.reason)
+        if is_recorded and key in drop_keys:
+            continue
         if key in seen:
             continue
         seen.add(key)
@@ -363,15 +375,34 @@ def refinalize_page(
         chart_region_crops=lane[1],
         chart_region_uncovered=lane[2],
     )
-    if decision is None or decision.kind == NOT_FOUND_KIND:
+    prev_kind = sidecar.get("unshipped_figure_kind")
+    if decision is None or decision.kind == NOT_FOUND_KIND or decision.kind == prev_kind:
         return None
+    drop_records: tuple[dict, ...] = ()
+    if prev_kind == CHART_SKELETON_KIND and decision.kind == UNCAPTIONED_CROP_KIND:
+        from dataclasses import replace
+
+        from socr.core.marks import page_unchecked_clause_mark
+        from socr.figures.unshipped_figures import CHART_SKELETON_LABEL
+
+        drop_records = clause_records(page_num, (CHART_SKELETON_LABEL,), CHART_SKELETON_KIND)
+        drop_lines = {
+            page_unchecked_clause_mark(page_num, r["check"], r["result"], r["scope"], r["reason"])
+            for r in drop_records
+        }
+        kept_lines = [ln for ln in body.splitlines() if ln.strip() not in drop_lines]
+        cleaned_body = re.sub(r"\n{3,}", "\n\n", "\n".join(kept_lines)).lstrip("\n")
+        output = replace(output, text=cleaned_body)
     for name, value in decision.state_fields.items():
         setattr(p, name, value)
     # #1251: this lane's clause is another clause on the page, so a page_judge clause an earlier
     # pass wrote is dropped (a live run gives the judge-only clause to a page nothing else marks).
     published = with_judge_only_clause(
         _published_verdict(
-            sidecar, page_num, clause_records(page_num, decision.unlocated, decision.kind)
+            sidecar,
+            page_num,
+            clause_records(page_num, decision.unlocated, decision.kind),
+            drop_records=drop_records,
         ),
         output,
         sidecar.get("checks"),

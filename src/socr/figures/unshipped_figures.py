@@ -483,15 +483,42 @@ class FigureDecision:
 
 
 def _chart_skeleton_decision(
-    body: str, captions: tuple[str, ...], strict: tuple[str, ...], *, inline: bool = False
+    body: str,
+    captions: tuple[str, ...],
+    strict: tuple[str, ...],
+    *,
+    inline: bool = False,
+    render=None,
+    page_box=None,
 ) -> FigureDecision | None:
-    """#1225: the MARK for a chart whose axis ticks the body carries and whose picture no
-    branch can give. ``None`` when the body carries no axis. *inline* (#1389) also reads a
-    labelled inline tick list, which :func:`decide` asks only AFTER the picture branch, so a
-    page the locator can picture keeps its picture."""
+    """#1225: a chart whose axis ticks the body carries and whose picture no locator branch
+    supplied. ``None`` when the body carries no axis.
+
+    When the caller supplies a whole-page *page_box* and *render* saves a picture of the full
+    page, ships that picture under :data:`UNCAPTIONED_CROP_KIND` (still MARKED: a picture is
+    not a verified reading). Otherwise — no ``page_box``, empty box, or render failure — falls
+    back to the mark-only :data:`CHART_SKELETON_KIND` so nothing is claimed to ship that did
+    not. *inline* (#1389) also reads a labelled inline tick list, which :func:`decide` asks
+    only AFTER the locator branch, so a page the locator can picture keeps its picture."""
     ticks = tick_run(body, inline=inline)
     if ticks < MIN_TICK_RUN:
         return None
+    if page_box is not None and render is not None:
+        box = page_box()
+        if box:
+            refs = tuple(render(list(box)))
+            if refs:
+                return FigureDecision(
+                    captions,
+                    strict,
+                    0,
+                    refs,
+                    (CHART_SKELETON_LABEL,),
+                    UNCAPTIONED_CROP_KIND,
+                    f"this page names no figure it can show, and its text carries a run of "
+                    f"{ticks} evenly spaced axis ticks; a picture of the full page ships, "
+                    "cut from the source; nothing in the picture was read or verified",
+                )
     return FigureDecision(
         captions,
         strict,
@@ -735,7 +762,7 @@ def decide(
     """
     captions = figure_captions(body)
     if not captions:
-        skeleton = _chart_skeleton_decision(body, (), ())
+        skeleton = _chart_skeleton_decision(body, (), (), render=render, page_box=page_box)
         if skeleton is not None:
             return skeleton
         # #1385: not on a page the chart-region lane owns. That lane puts its crop at the
@@ -750,14 +777,15 @@ def decide(
             return crop
         # #1389: no picture could be given, and the reading wrote its axes as a labelled inline
         # list (``Y-axis ticks: 80, 60, 40``). That is model-read chart content, never
-        # transcribed, and it is evidence that the page has a chart: the page is marked.
+        # transcribed, and it is evidence that the page has a chart: the page is marked (and
+        # pictured whole when ``page_box`` + ``render`` succeed).
         # Reached on the page the locator cannot picture (p002: 0 regions) and on the page the
         # chart-region lane claims and then cannot crop (p074), so no page leaves both lanes
         # silent while its body describes a chart.
         # Not when the chart-region lane WILL crop the page: its picture ships at assembly.
         if chart_region_crops:
             return None
-        return _chart_skeleton_decision(body, (), (), inline=True)
+        return _chart_skeleton_decision(body, (), (), inline=True, render=render, page_box=page_box)
     strict = figure_captions(body, strict=True)
     bboxes = locate()
     regions = len(bboxes)
@@ -768,7 +796,9 @@ def decide(
             # #1225: a cross-reference-shaped label ("Chart 3 Selected yields") with no region
             # owes nothing on its caption alone, but the ticks are evidence of their own, and
             # the same evidence on a page with no label at all marks it (advisor, diff review).
-            skeleton = _chart_skeleton_decision(body, captions, strict)
+            skeleton = _chart_skeleton_decision(
+                body, captions, strict, render=render, page_box=page_box
+            )
             if skeleton is not None:
                 return skeleton
             return FigureDecision(

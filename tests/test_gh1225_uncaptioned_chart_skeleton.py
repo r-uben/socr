@@ -38,6 +38,7 @@ from socr.figures.unshipped_figures import (
     EVENT_KINDS,
     MARKED_KINDS,
     MIN_TICK_RUN,
+    UNCAPTIONED_CROP_KIND,
     UNLOCATED_KIND,
     clause_records,
     decide,
@@ -302,23 +303,26 @@ def test_the_tool_marks_a_skeleton_page_and_a_second_run_changes_nothing(
     if not ticks:
         assert changes == [] and _tree(out) == before, "no ticks, no change at all"
         return
-    assert [c.kind for c in changes] == [CHART_SKELETON_KIND]
-    assert changes[0].crops == 0 and "axis ticks" in changes[0].outcome
+    assert [c.kind for c in changes] == [UNCAPTIONED_CROP_KIND]
+    assert changes[0].crops == 1 and "uncaptioned chart" in changes[0].outcome
     after = _tree(out)
     fragment = (doc_dir / "pages" / "00001.md").read_text(encoding="utf-8")
     assert leading_marks(fragment, 1)
     assert body in fragment
     assert fragment in (doc_dir / f"{pdf.stem}.md").read_text(encoding="utf-8")
-    assert not list(doc_dir.rglob("*.png")), "a mark, never a crop"
+    pngs = list(doc_dir.rglob("*.png"))
+    assert len(pngs) == 1, "skeleton chart page now ships a whole-page PNG"
+    assert f"](figures/{pngs[0].name})" in fragment
     sidecar = json.loads((doc_dir / "pages" / "00001.json").read_text())
-    assert sidecar["unshipped_figure_kind"] == CHART_SKELETON_KIND
+    assert sidecar["unshipped_figure_kind"] == UNCAPTIONED_CROP_KIND
     assert sidecar["unshipped_figure_unlocated"] == [CHART_SKELETON_LABEL]
+    assert sidecar["unshipped_figure_refs"] == [f"figures/{pngs[0].name}"]
     assert sidecar["status"] == "warning"
     assert sidecar["failure_mode"] == FailureMode.FIGURE_NOT_SHOWN.value
     meta = json.loads((doc_dir / "metadata.json").read_text())
-    assert "page(s) 1 carry a chart's axis ticks" in meta["error"]
+    assert "picture of the full page" in meta["error"]
     audit = json.loads((doc_dir / "audit_log.json").read_text())
-    assert [e["kind"] for e in audit["events"]] == [CHART_SKELETON_KIND]
+    assert [e["kind"] for e in audit["events"]] == [UNCAPTIONED_CROP_KIND]
 
     assert tool.refinalize_document(doc_dir, pdf_dir=tmp_path) == []
     assert _tree(out) == after, "a second run changes 0 bytes"
@@ -381,14 +385,15 @@ def test_the_tool_re_decides_a_page_a_finished_run_answered_not_found(
     if not ticks:
         assert changes == [] and _tree(out) == before, "the same answer changes 0 bytes"
         return
-    assert [c.kind for c in changes] == [CHART_SKELETON_KIND]
+    assert [c.kind for c in changes] == [UNCAPTIONED_CROP_KIND]
     sidecar = json.loads((doc_dir / "pages" / "00001.json").read_text())
-    assert sidecar["unshipped_figure_kind"] == CHART_SKELETON_KIND
+    assert sidecar["unshipped_figure_kind"] == UNCAPTIONED_CROP_KIND
     assert sidecar["unshipped_figure_captions"] == ["Chart 3"]
+    assert sidecar["unshipped_figure_refs"], "whole-page PNG shipped"
     assert sidecar["status"] == "warning"
-    assert [e["kind"] for e in sidecar["audit_events"]] == [CHART_SKELETON_KIND]
+    assert [e["kind"] for e in sidecar["audit_events"]] == [UNCAPTIONED_CROP_KIND]
     audit = json.loads((doc_dir / "audit_log.json").read_text())
-    assert [e["kind"] for e in audit["events"]] == [CHART_SKELETON_KIND], (
+    assert [e["kind"] for e in audit["events"]] == [UNCAPTIONED_CROP_KIND], (
         "one page, one answer: the superseded NOT_FOUND event is gone"
     )
     assert leading_marks((doc_dir / "pages" / "00001.md").read_text(encoding="utf-8"), 1)
@@ -506,13 +511,14 @@ def test_process_marks_a_skeleton_page_and_the_same_page_without_ticks_is_clean(
     plain, plain_text, plain_meta, _ = _process(tmp_path, monkeypatch, "plain", pdf=pdf)
 
     assert skel["engine"] == plain["engine"] == "qwen", "a MODEL-read page, the lane's scope"
-    assert skel["unshipped_figure_kind"] == CHART_SKELETON_KIND
+    assert skel["unshipped_figure_kind"] == UNCAPTIONED_CROP_KIND
     assert skel["unshipped_figure_unlocated"] == [CHART_SKELETON_LABEL]
-    assert skel["unshipped_figure_refs"] == [], "a mark, never a crop"
+    assert len(skel["unshipped_figure_refs"]) == 1, "skeleton chart page ships a whole-page PNG"
+    assert f"]({skel['unshipped_figure_refs'][0]})" in skel_text
     assert leading_marks(skel_text, 1)
     assert SKELETON in skel_text
     assert skel["status"] == "warning"
-    assert "carry a chart's axis ticks" in (skel_meta.get("error") or "")
+    assert "picture of the full page" in (skel_meta.get("error") or "")
     # Bot, PR #1239: the live note goes through ``_unshipped_figure_note``, not the tool's
     # ``_lane_pages``; a skeleton page must never be told it names a figure there either.
     assert "name a figure" not in (skel_meta.get("error") or "")
@@ -526,7 +532,7 @@ def test_process_marks_a_skeleton_page_and_the_same_page_without_ticks_is_clean(
     # so both documents are partial now and the status cannot discriminate. What the lane adds
     # is its named reason, which the control must not carry.
     plain_error = plain_meta.get("error") or ""
-    assert "carry a chart's axis ticks" not in plain_error, (
+    assert "picture of the full page" not in plain_error, (
         "a document whose only defect is the dropped chart must be named for it"
     )
     # The control's allowed outcomes, as the metadata states them: completed with no note, or
@@ -544,7 +550,9 @@ def test_the_cli_reports_a_skeleton_page(tmp_path: Path, monkeypatch, capsys) ->
         tmp_path, monkeypatch, "cli", quiet=False, pdf=_pdf_holding(tmp_path / "c.pdf", SKELETON)
     )
     printed = " ".join(capsys.readouterr().out.split())  # the console wraps long lines
-    # The CLI line's own wording. The document note (also printed) says "carry a chart's axis
-    # ticks" too, so asserting that phrase passed with the CLI line deleted (mutation check).
-    assert "with no picture of it; the page is marked: [1]" in printed, printed[-1500:]
+    # The CLI line's own wording.
+    assert (
+        "picture of the full page ships, nothing in it read or verified; the page is marked: [1]"
+        in printed
+    ), printed[-1500:]
     assert "named a figure" not in printed, "a skeleton page names no figure"
