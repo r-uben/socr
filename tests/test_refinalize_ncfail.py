@@ -457,7 +457,7 @@ def test_bounded_header_exemption_accepts_edge_page_number_and_rejects_body_smug
             "overlapping native lines reusing a single 'was' token in replacement",
         ),
         (
-            {"body": (f"{_PROSE_ONLY_NATIVE}\n\nLabel sup table")},
+            {"body": (f"{_PROSE_ONLY_NATIVE}\n\nLabel sup 1")},
             {
                 "ocria_text": (
                     "<page_header><page_number>II-7</page_number></page_header>\n\n"
@@ -466,6 +466,54 @@ def test_bounded_header_exemption_accepts_edge_page_number_and_rejects_body_smug
                 "lighton_text": (f"II-7\n\n{_PROSE_ONLY_TEXT}\n\nLabel <sup>1</sup>"),
             },
             "HTML tag name <sup> must not satisfy dropped native word 'sup'",
+        ),
+        (
+            {"body": f"{_PROSE_ONLY_NATIVE}\n\nGrowth < 2 percent, not > 3."},
+            {
+                "ocria_text": (
+                    "<page_header><page_number>II-7</page_number></page_header>\n\n"
+                    f"{_PROSE_ONLY_TEXT}\n\nGrowth < 2 percent, > 3."
+                ),
+                "lighton_text": f"II-7\n\n{_PROSE_ONLY_TEXT}\n\nGrowth < 2 percent, > 3.",
+            },
+            "inequality prose '< 2 percent, not > 3' must not be stripped as an HTML tag",
+        ),
+        (
+            {"body": f"{_PROSE_ONLY_NATIVE}\n\nGrowth was -4.0 percent."},
+            {
+                "ocria_text": (
+                    "<page_header><page_number>II-7</page_number></page_header>\n\n"
+                    f"{_PROSE_ONLY_TEXT}\n\nGrowth was 4.0 percent."
+                ),
+                "lighton_text": f"II-7\n\n{_PROSE_ONLY_TEXT}\n\nGrowth was 4.0 percent.",
+            },
+            "dropped minus sign (-4.0 -> 4.0) must fail native anchor",
+        ),
+        (
+            {"body": f"{_PROSE_ONLY_NATIVE}\n\nGrowth was -4.0 then 4.0 percent."},
+            {
+                "ocria_text": (
+                    "<page_header><page_number>II-7</page_number></page_header>\n\n"
+                    f"{_PROSE_ONLY_TEXT}\n\nGrowth was 4.0 then -4.0 percent."
+                ),
+                "lighton_text": (
+                    f"II-7\n\n{_PROSE_ONLY_TEXT}\n\nGrowth was 4.0 then -4.0 percent."
+                ),
+            },
+            "swapped minus sign (-4.0 then 4.0 -> 4.0 then -4.0) must fail ordered token anchor",
+        ),
+        (
+            {"body": f"{_PROSE_ONLY_NATIVE}\n\nOutput rose before inflation fell."},
+            {
+                "ocria_text": (
+                    "<page_header><page_number>II-7</page_number></page_header>\n\n"
+                    f"{_PROSE_ONLY_TEXT}\n\nInflation fell before output rose."
+                ),
+                "lighton_text": (
+                    f"II-7\n\n{_PROSE_ONLY_TEXT}\n\nInflation fell before output rose."
+                ),
+            },
+            "reordered tokens with identical multiset must fail contiguous sequence anchor",
         ),
         (
             {"body": f"{_PROSE_ONLY_NATIVE}\n\nOutput did not fall in May."},

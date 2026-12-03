@@ -15,9 +15,10 @@ Safety invariants (fail closed):
     - Equal parsed table count (blocks multi-panel charts where one reader hallucinates tables).
     - Strict bidirectional table agreement when tables are present.
     - Native partial-witness preservation (``old_native ⊆ replacement``): every display math block,
-      number, and 4+-letter word in the old non-banner text must survive in the replacement (only
-      verified running headers/footers on edge lines may be accounted for by stripped furniture),
-      blocking shared omissions by both vision readers.
+      number, and non-empty native line's ordered word/signed-number token sequence must survive
+      contiguously with matching multiplicity in the replacement (only verified running
+      headers/footers on edge lines may be accounted for by stripped furniture), blocking shared
+      omissions by both vision readers.
     - Zero uncorroborated or dropped prose numbers between the two readers (header/footer number
       exemption is strictly bounded to validated running furniture AND edge lines of LightOn).
     - High prose word overlap (``MIN_PROSE_JACCARD_WITH_TABLE`` / ``MIN_PROSE_JACCARD_PROSE_ONLY``).
@@ -44,6 +45,7 @@ from pathlib import Path
 from typing import Any
 
 from socr.core.cache import BlobStore
+from socr.core.html_tables import strip_html_tags
 from socr.core.manifest import apply_verdict_marks
 from socr.core.marks import Check, CheckResult, SOCR_MARKER_RE, parse_canonical_mark
 from socr.core.page_files import (
@@ -111,14 +113,14 @@ _NCFAIL_FAILURE_MODES: frozenset[FailureMode] = frozenset(
 _ASSET_SUBDIRS = ("figures", "equations")
 _URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 _FAILED_TABLE_IMG_RE = re.compile(r"figures/failed_table_p\d+\.png$", re.IGNORECASE)
-_ORDERED_TOKEN_RE = re.compile(r"[A-Za-z]+|(?:(?<!\w)[-−])?\d+(?:,\d{3})*(?:\.\d+)?")
-_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_ORDERED_TOKEN_RE = re.compile(r"[A-Za-z]+|(?:(?<![A-Za-z0-9])[-−])?\d+(?:,\d{3})*(?:\.\d+)?")
 
 
 def _ordered_tokens(text: str) -> tuple[str, ...]:
     """Extract ordered lowercase word and signed-number tokens (including short words such as
-    ``not``, ``GDP``, ``CPI``, ``PCE``, ``Fed``), stripping HTML tags and numeric commas."""
-    plain = _HTML_TAG_RE.sub(" ", text)
+    ``not``, ``GDP``, ``CPI``, ``PCE``, ``Fed``), stripping allowlisted HTML tags and numeric
+    commas without stripping inequality prose such as ``< 2 percent, not > 3``."""
+    plain = strip_html_tags(text)
     out: list[str] = []
     for raw in _ORDERED_TOKEN_RE.findall(plain):
         if raw[0].isalpha():
