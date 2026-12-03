@@ -22,7 +22,12 @@ from test_gh1187_unshipped_figure_pages import (
 from test_gh1225_uncaptioned_chart_skeleton import NO_TICKS, SKELETON, _pdf_holding
 
 from socr.core.config import EngineType, PipelineConfig
-from socr.core.marks import Check, CheckResult, leading_marks, page_unchecked_clause_mark
+from socr.core.marks import (
+    Check,
+    CheckResult,
+    leading_mark_blocks,
+    page_unchecked_clause_mark,
+)
 from socr.core.providers import PROFILE_QWEN_LOCAL
 from socr.core.result import FailureMode
 from socr.figures.unshipped_figures import (
@@ -265,6 +270,12 @@ def test_process_does_not_suppress_save_figures_phase_on_drawn_chart_page(
     assert not list((dir_on / "figures").glob("unshipped_figure_p1_*.png"))
     assert "unshipped_figure_p1_" not in text_on
     assert side_on["unshipped_figure_refs"] == []
+    # Running socr-refinalize-unshipped-figures on the save_figures=True output must also
+    # be a 0-change no-op (never adding unshipped_figure_p1_* beside the figure-phase asset).
+    before_tool = _tree(dir_on)
+    assert tool.refinalize_document(dir_on, pdf_dir=tmp_path) == []
+    assert _tree(dir_on) == before_tool
+    assert not list((dir_on / "figures").glob("unshipped_figure_p1_*.png"))
 
     # Difference arm (save_figures=False): unshipped_figure whole-page PNG ships instead.
     assert list((dir_off / "figures").glob("unshipped_figure_p1_*.png"))
@@ -289,7 +300,8 @@ def test_refinalize_upgrades_legacy_chart_skeleton_sidecar_including_older_wordi
     old_banner = page_unchecked_clause_mark(
         1, old_clause["check"], old_clause["result"], old_clause["scope"], old_clause["reason"]
     )
-    legacy_body = f"{old_banner}\n\n{SKELETON}"
+    unaccepted_banner = "> [page unaccepted: prior model output was unverified]"
+    legacy_body = f"{unaccepted_banner}\n\n{old_banner}\n\n{SKELETON}"
 
     out, doc_dir = _run_dir(tmp_path, pdf, legacy_body)
     side_path = doc_dir / "pages" / "00001.json"
@@ -327,9 +339,11 @@ def test_refinalize_upgrades_legacy_chart_skeleton_sidecar_including_older_wordi
     assert [c.kind for c in applied] == [UNCAPTIONED_CROP_KIND] and applied[0].crops == 1
 
     frag = (doc_dir / "pages" / "00001.md").read_text(encoding="utf-8")
+    assert unaccepted_banner in frag, "non-canonical leading banner must survive"
     assert old_banner not in frag, "superseded legacy banner must be removed"
-    assert len(leading_marks(frag, 1)) == 1
-    assert "picture of the full page" in leading_marks(frag, 1)[0]
+    canonical_marks = [m for m in leading_mark_blocks(frag, 1) if "figure_text=UNKNOWN" in m]
+    assert len(canonical_marks) == 1
+    assert "picture of the full page" in canonical_marks[0]
     assert SKELETON in frag
     pngs = list((doc_dir / "figures").glob("*.png"))
     assert len(pngs) == 1 and f"](figures/{pngs[0].name})" in frag

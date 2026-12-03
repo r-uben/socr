@@ -337,7 +337,7 @@ def refinalize_page(
         return None
     output = PageOutput.from_dict(winning)
     body = output.text or ""
-    if not body.strip() or body_shows_a_picture(body):
+    if not body.strip() or body_shows_a_picture(body) or sidecar.get("figure_refs"):
         return None
     # Same scope as the live lane: model-read pages only (see
     # ``unshipped_figures.page_was_read_by_a_model``). A finished run's sidecar records the
@@ -382,14 +382,21 @@ def refinalize_page(
     if prev_kind == CHART_SKELETON_KIND and decision.kind == UNCAPTIONED_CROP_KIND:
         from dataclasses import replace
 
-        from socr.core.marks import Check, CheckResult, parse_canonical_mark, region_scope
+        from socr.core.marks import (
+            Check,
+            CheckResult,
+            line_is_mark,
+            parse_canonical_mark,
+            region_scope,
+        )
         from socr.figures.unshipped_figures import CHART_SKELETON_LABEL, caption_alt
 
         skeleton_scope = region_scope("figure", 1)
         skeleton_prefix = f"{caption_alt(CHART_SKELETON_LABEL)}:"
-        # Match by check/result/scope + uncaptioned-chart prefix on the sidecar's ACTUAL
-        # recorded clauses and leading mark lines so legacy runs whose wording predates
-        # today's _CLAUSE_REASON string are cleanly replaced instead of leaving two banners.
+        # Match by check/result/scope + uncaptioned-chart reason prefix on the sidecar's
+        # ACTUAL recorded clauses and leading mark lines so legacy runs whose wording
+        # predates today's _CLAUSE_REASON string are cleanly replaced instead of leaving
+        # two banners. Continue past non-canonical leading marks (e.g. ``> [page unaccepted: …]``).
         recorded_clauses = (sidecar.get("verdict") or {}).get("clauses") or ()
         matched_clauses = [
             r
@@ -405,6 +412,7 @@ def refinalize_page(
             if matched_clauses
             else clause_records(page_num, (CHART_SKELETON_LABEL,), CHART_SKELETON_KIND)
         )
+        reason_re = re.compile(r";\s*reason=([^\]]+)\]$")
         kept_lines: list[str] = []
         in_leading = True
         for ln in body.splitlines():
@@ -416,12 +424,17 @@ def refinalize_page(
                 parsed = parse_canonical_mark(s, page_num)
                 if parsed is not None:
                     chk, scope = parsed
+                    rm = reason_re.search(s)
                     if (
                         chk is Check.FIGURE_TEXT
                         and scope == skeleton_scope
-                        and skeleton_prefix in s
+                        and rm is not None
+                        and rm.group(1).strip().startswith(skeleton_prefix)
                     ):
                         continue
+                    kept_lines.append(ln)
+                    continue
+                if line_is_mark(s, page_num):
                     kept_lines.append(ln)
                     continue
                 in_leading = False
