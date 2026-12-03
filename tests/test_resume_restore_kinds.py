@@ -181,6 +181,7 @@ EXPECTED_RESUME_KINDS = frozenset(
         "candidate_truncated",
         "table_escalation_accepted",
         "table_two_reader_verified",
+        "native_coverage_two_reader_verified",
         "chart_table_arbitration",
         "paid_reading_lifted_floor",
         "uncovered_text_in_chart_picture",
@@ -256,4 +257,5 @@ def test_the_hard_coded_set_has_the_expected_size() -> None:
     # 99 with P0 data-integrity replay of skipped page-loop TABLE_DISTRUST_KINDS,
     # table_escalation_accepted, and recent page-loop/second-reader kinds.
     # 100 with table_two_reader_verified (RESOLVING_KINDS member for socr-refinalize-tables).
-    assert len(EXPECTED_RESUME_KINDS) == 100
+    # 101 with native_coverage_two_reader_verified (socr-refinalize-ncfail).
+    assert len(EXPECTED_RESUME_KINDS) == 101

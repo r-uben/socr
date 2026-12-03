@@ -748,6 +748,10 @@ _RESUME_REPLAYED: dict[str, str] = {
         "bidirectionally on a page's tables; in RESOLVING_KINDS so dropping it un-verifies "
         "a refinalized page on resume"
     ),
+    "native_coverage_two_reader_verified": (
+        "emitted by socr-refinalize-ncfail when two independent vision readers verify a "
+        "native_coverage=FAIL / text_ink_unread page; must survive resume replay"
+    ),
     "chart_table_arbitration": (
         "GH-150 B1: emitted inside the page loop when chart+table arbitration decides lane "
         "ownership; a terminal resumed page skips that step"
@@ -20934,6 +20938,17 @@ class UnifiedPipeline:
                 setattr(ps, _name, [str(v) for v in _value] if isinstance(_value, list) else [])
             _kind = meta.get(_UNSHIPPED_FIGURE_KIND_FIELD)
             ps.unshipped_figure_kind = _kind if isinstance(_kind, str) else ""
+            # Preserve offline two-reader native_coverage verification across resume:
+            # _phase_analyze re-runs text_coverage on the PDF and sets
+            # text_coverage_verdict="flagged" / text_ink_unread=True, which would
+            # otherwise overwrite sidecar["text_coverage"] on the assemble-time re-flush.
+            if meta.get("text_coverage") == "verified_two_reader" and any(
+                isinstance(e, dict) and e.get("kind") == "native_coverage_two_reader_verified"
+                for e in (meta.get("audit_events") or ())
+            ):
+                ps.text_coverage_verdict = "verified_two_reader"
+                ps.text_ink_unread = False
+                ps.text_coverage_unknown = False
             _summary = meta.get("attempts_summary")
             ps.attempts_summary_restored = _summary if isinstance(_summary, list) else None
             ps.chart_asset_render_failed = bool(meta.get("chart_asset_render_failed", False))
