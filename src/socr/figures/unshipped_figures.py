@@ -483,15 +483,42 @@ class FigureDecision:
 
 
 def _chart_skeleton_decision(
-    body: str, captions: tuple[str, ...], strict: tuple[str, ...], *, inline: bool = False
+    body: str,
+    captions: tuple[str, ...],
+    strict: tuple[str, ...],
+    *,
+    inline: bool = False,
+    render=None,
+    page_box=None,
 ) -> FigureDecision | None:
-    """#1225: the MARK for a chart whose axis ticks the body carries and whose picture no
-    branch can give. ``None`` when the body carries no axis. *inline* (#1389) also reads a
-    labelled inline tick list, which :func:`decide` asks only AFTER the picture branch, so a
-    page the locator can picture keeps its picture."""
+    """#1225: a chart whose axis ticks the body carries and whose picture no locator branch
+    supplied. ``None`` when the body carries no axis.
+
+    When the caller supplies a whole-page *page_box* and *render* saves a picture of the full
+    page, ships that picture under :data:`UNCAPTIONED_CROP_KIND` (still MARKED: a picture is
+    not a verified reading). Otherwise — no ``page_box``, empty box, or render failure — falls
+    back to the mark-only :data:`CHART_SKELETON_KIND` so nothing is claimed to ship that did
+    not. *inline* (#1389) also reads a labelled inline tick list, which :func:`decide` asks
+    only AFTER the locator branch, so a page the locator can picture keeps its picture."""
     ticks = tick_run(body, inline=inline)
     if ticks < MIN_TICK_RUN:
         return None
+    if page_box is not None and render is not None:
+        box = page_box()
+        if box:
+            refs = tuple(render(list(box)))
+            if refs:
+                return FigureDecision(
+                    captions,
+                    strict,
+                    0,
+                    refs,
+                    (CHART_SKELETON_LABEL,),
+                    UNCAPTIONED_CROP_KIND,
+                    f"this page names no figure it can show, and its text carries a run of "
+                    f"{ticks} evenly spaced axis ticks; a picture of the full page ships, "
+                    "cut from the source; nothing in the picture was read or verified",
+                )
     return FigureDecision(
         captions,
         strict,
@@ -505,14 +532,16 @@ def _chart_skeleton_decision(
 
 
 def _uncaptioned_crop_decision(locate, render, page_box, uncovered=()) -> FigureDecision | None:
-    """#1385: the body names no figure and carries no axis ticks. ``None`` when the locator
-    finds no region, or when the caller supplies no whole-page box.
+    """#1385: the body names no figure and carries no non-inline axis ticks. ``None`` when the
+    locator finds no region, or when the caller supplies no whole-page box.
 
-    The locator's regions are EVIDENCE that the page has a figure (owner ruling 2026-11-19);
-    they are not the crop geometry. Round 1 cropped the located regions and the census showed
-    that clips axis labels and misses panels (Fed p28: 1 of 6, p51: 2 of 6), so a page shipped
-    one crop of six charts under a mark that said a figure shipped. The picture is of the WHOLE
-    page, cut from the source, which cannot miss a panel or a label. Nothing in it is read.
+    Emits :data:`UNCAPTIONED_CROP_KIND` (shared with :func:`_chart_skeleton_decision` when a
+    tick-skeleton page ships a whole-page PNG without an owning lane). The locator's regions are
+    EVIDENCE that the page has a figure (owner ruling 2026-11-19); they are not the crop geometry.
+    Round 1 cropped the located regions and the census showed that clips axis labels and misses
+    panels (Fed p28: 1 of 6, p51: 2 of 6), so a page shipped one crop of six charts under a mark
+    that said a figure shipped. The picture is of the WHOLE page, cut from the source, which
+    cannot miss a panel or a label. Nothing in it is read.
     """
     # #1393: a chart the chart-region lane's crops do not cover is evidence of its own. It is
     # what the lane found, so it is asked first, and it is why the locator's silence does not
@@ -719,12 +748,15 @@ def decide(
     The branches, and what makes each of them positive evidence:
 
     * **No caption at all** -> ``None``, unless the body carries a chart's axis ticks
-      (:func:`tick_run` >= :data:`MIN_TICK_RUN`): then the MARK branch, ``CHART_SKELETON_KIND``
-      (#1225). A VLM that drops a plot keeps its panel titles and tick labels, so the ticks are
-      positive evidence of a chart the page shows and the body does not. Marked, never
-      cropped, and the locator is not called: on the Fed calibration copy one such page has no
-      region the locator finds (greenbook-part2 2004-09 p12), and the crop would be the
-      weaker of two answers to the same page anyway. Measured in
+      (:func:`tick_run` >= :data:`MIN_TICK_RUN`): then :func:`_chart_skeleton_decision` (#1225).
+      A VLM that drops a plot keeps its panel titles and tick labels, so the ticks are positive
+      evidence of a chart the page shows and the body does not. The locator is not called (on
+      the Fed calibration copy one such page has no region the locator finds: greenbook-part2
+      2004-09 p12). When neither the chart-region lane nor ``--save-figures`` owns the page
+      (``not (chart_region_owns or chart_region_crops)``) and ``page_box`` + ``render`` return
+      a ref, the page ships that whole-page picture and stays marked under
+      :data:`UNCAPTIONED_CROP_KIND`; otherwise it stays mark-only (:data:`CHART_SKELETON_KIND`)
+      so it never displaces an owning lane's figures. Measured in
       ``docs/log/2026-10-24_1225-uncaptioned-charts.md``.
     * **No region located** -> the page may be marked only on the STRICT matcher, because the
       only evidence here is the caption's own shape and the loose one also fires on a
@@ -735,7 +767,17 @@ def decide(
     """
     captions = figure_captions(body)
     if not captions:
-        skeleton = _chart_skeleton_decision(body, (), ())
+        # Gate the whole-page picture (not the mark) on lane ownership: if the chart-region
+        # lane or ``--save-figures`` owns the page, setting ``unshipped_figure_refs`` would
+        # cause those owning lanes to skip the page and lose their own crops/descriptions.
+        owns_page = chart_region_owns or chart_region_crops
+        skeleton = _chart_skeleton_decision(
+            body,
+            (),
+            (),
+            render=None if owns_page else render,
+            page_box=None if owns_page else page_box,
+        )
         if skeleton is not None:
             return skeleton
         # #1385: not on a page the chart-region lane owns. That lane puts its crop at the
@@ -750,14 +792,15 @@ def decide(
             return crop
         # #1389: no picture could be given, and the reading wrote its axes as a labelled inline
         # list (``Y-axis ticks: 80, 60, 40``). That is model-read chart content, never
-        # transcribed, and it is evidence that the page has a chart: the page is marked.
+        # transcribed, and it is evidence that the page has a chart: the page is marked (and
+        # pictured whole when ``page_box`` + ``render`` succeed).
         # Reached on the page the locator cannot picture (p002: 0 regions) and on the page the
         # chart-region lane claims and then cannot crop (p074), so no page leaves both lanes
         # silent while its body describes a chart.
         # Not when the chart-region lane WILL crop the page: its picture ships at assembly.
         if chart_region_crops:
             return None
-        return _chart_skeleton_decision(body, (), (), inline=True)
+        return _chart_skeleton_decision(body, (), (), inline=True, render=render, page_box=page_box)
     strict = figure_captions(body, strict=True)
     bboxes = locate()
     regions = len(bboxes)
@@ -768,6 +811,8 @@ def decide(
             # #1225: a cross-reference-shaped label ("Chart 3 Selected yields") with no region
             # owes nothing on its caption alone, but the ticks are evidence of their own, and
             # the same evidence on a page with no label at all marks it (advisor, diff review).
+            # Stays mark-only: emitting UNCAPTIONED_CROP_KIND with a non-empty loose caption
+            # would bind an unlocated label to a whole-page picture and claim "names no figure".
             skeleton = _chart_skeleton_decision(body, captions, strict)
             if skeleton is not None:
                 return skeleton
