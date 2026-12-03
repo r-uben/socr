@@ -1759,7 +1759,8 @@ def test_preserve_figure_links_relativizes_and_deduplicates_absolute_paths(tmp_p
         "[page 1 failed: unverifiable table — see image]\n\n"
         "Note. Quarterly data.\n\n"
         "![Figure 14](figures/figure_14_page1.png)\n\n"
-        f"![Legacy chart](/scratch/3179349/old-run/{doc_name}/figures/chart_p1.png)"
+        f"![Legacy chart](/scratch/3179349/old-run/{doc_name}/figures/chart_p1.png)\n\n"
+        "![CDN chart](//cdn.example/chart.png)"
     )
     doc_dir = _make_finished_doc(
         out_root,
@@ -1826,3 +1827,69 @@ def test_preserve_figure_links_relativizes_and_deduplicates_absolute_paths(tmp_p
         assert "![Figure on page 1](figures/figure_15_page1.png)" in text
         # Absolute link already in old_text is also normalized to doc-relative.
         assert "![Legacy chart](figures/chart_p1.png)" in text
+        # Protocol-relative URLs are preserved verbatim (never mangled into figures/).
+        assert "![CDN chart](//cdn.example/chart.png)" in text
+
+
+def test_preserve_figure_links_rewrites_absolute_target_inside_new_body(tmp_path: Path) -> None:
+    """When ``new_body`` itself carries an absolute host path (for instance on an
+    unverified page whose existing body is spliced/kept), ``_preserve_figure_links``
+    must rewrite the target in ``new_body`` rather than only normalizing it for
+    deduplication."""
+    doc_name = "fed-body-abs"
+    out_root = tmp_path / "out"
+    abs_path = f"/scratch/3179349/run/{doc_name}/figures/spliced_chart_p1.png"
+    old_page = (
+        f"{_EXISTING_UNVERIFIED_MD}\n\n"
+        f"![Spliced chart]({abs_path})\n\n"
+        "![CDN chart](//cdn.example/spliced.png)"
+    )
+    doc_dir = _make_finished_doc(
+        out_root,
+        doc_name,
+        page_text=old_page,
+        status="warning",
+        failure_mode="table_unverified",
+        clauses=[
+            {"check": "source_evidence", "result": "UNKNOWN", "scope": "table", "reason": "x"}
+        ],
+        audit_events=[
+            {"page_num": 1, "kind": "table_unverified_witness", "data": {"table_id": "t0"}},
+        ],
+        trust_reasons=["table_unverified_witness"],
+        tables_meta={"shipped_text": 1, "verified_text": 0, "unverified_text": 1, "withheld": 0},
+    )
+    readings = tmp_path / "readings"
+    _write_reading(readings, "out_ocria", doc_name, 1, text=_HTML_REAL_TABLE, model="ocria-1")
+    _write_reading(
+        readings, "out_lighton", doc_name, 1, text=_HTML_REAL_TABLE_EXPANDED, model="lighton-2"
+    )
+
+    res = refinalize_document(doc_dir, readings, apply=True)
+    assert len(res) == 1 and res[0].outcome == "verified"
+
+    frag_md = (doc_dir / "pages" / "00001.md").read_text(encoding="utf-8")
+    doc_md = (doc_dir / f"{doc_name}.md").read_text(encoding="utf-8")
+    sidecar_text = json.loads((doc_dir / "pages" / "00001.json").read_text(encoding="utf-8"))[
+        "winning_output"
+    ]["text"]
+
+    for label, text in (("page_md", frag_md), ("doc_md", doc_md), ("sidecar", sidecar_text)):
+        assert "/scratch/" not in text, f"host path leaked in {label}: {text}"
+        assert "![Spliced chart](figures/spliced_chart_p1.png)" in text
+        assert "![CDN chart](//cdn.example/spliced.png)" in text
+
+    # Also pin _preserve_figure_links directly when new_body itself carries an absolute target.
+    from socr.refinalize.tables import _preserve_figure_links
+
+    rebuilt = _preserve_figure_links(
+        f"Summary.\n\n![Body chart]({abs_path})\n\n![CDN](//cdn.example/a.png)",
+        old_text="",
+        sidecar={"page_num": 1, "figure_refs": [{"image_path": abs_path}]},
+        keep_failed_table_image=False,
+        doc_dir=doc_dir,
+    )
+    assert "/scratch/" not in rebuilt
+    assert rebuilt.count("figures/spliced_chart_p1.png") == 1
+    assert "![Body chart](figures/spliced_chart_p1.png)" in rebuilt
+    assert "![CDN](//cdn.example/a.png)" in rebuilt

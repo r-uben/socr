@@ -692,7 +692,7 @@ def _normalize_figure_target(raw_path: str, doc_dir: Path | None = None) -> str:
     raw = raw_path.strip()
     if not raw:
         return ""
-    if "://" in raw:
+    if "://" in raw or raw.startswith("//"):
         return raw
     p = Path(raw)
     if p.is_absolute():
@@ -710,6 +710,19 @@ def _normalize_figure_target(raw_path: str, doc_dir: Path | None = None) -> str:
     return p.as_posix()
 
 
+def _normalize_body_image_links(body: str, doc_dir: Path | None = None) -> str:
+    """Rewrite absolute filesystem image targets in *body* to doc-relative paths."""
+
+    def _rewrite(match: re.Match[str]) -> str:
+        raw_target = match.group(2).strip()
+        target = _normalize_figure_target(raw_target, doc_dir=doc_dir)
+        if not target or target == raw_target:
+            return match.group(0)
+        return f"![{match.group(1)}]({target})"
+
+    return _IMAGE_REF_RE.sub(_rewrite, body)
+
+
 def _preserve_figure_links(
     new_body: str,
     old_text: str,
@@ -722,6 +735,7 @@ def _preserve_figure_links(
     from socr.figures.chart_regions import unresolved_placement_prefix
 
     page_num = sidecar.get("page_num", "")
+    new_body = _normalize_body_image_links(new_body, doc_dir=doc_dir)
     existing_targets = {
         _normalize_figure_target(m.group(2), doc_dir=doc_dir)
         for m in _IMAGE_REF_RE.finditer(new_body)
@@ -1096,6 +1110,8 @@ def _rebuild_page(
         body = _preserve_figure_links(
             body, old_text, sidecar, keep_failed_table_image=keep_failed_img, doc_dir=doc_dir
         )
+    else:
+        body = _normalize_body_image_links(body, doc_dir=doc_dir)
 
     # Carry non-table (or unrecognized!) failure modes / statuses untouched so table
     # verification never restamps SUCCESS over a non-table failure.
