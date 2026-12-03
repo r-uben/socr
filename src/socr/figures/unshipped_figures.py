@@ -746,12 +746,13 @@ def decide(
     The branches, and what makes each of them positive evidence:
 
     * **No caption at all** -> ``None``, unless the body carries a chart's axis ticks
-      (:func:`tick_run` >= :data:`MIN_TICK_RUN`): then the MARK branch, ``CHART_SKELETON_KIND``
-      (#1225). A VLM that drops a plot keeps its panel titles and tick labels, so the ticks are
-      positive evidence of a chart the page shows and the body does not. Marked, never
-      cropped, and the locator is not called: on the Fed calibration copy one such page has no
-      region the locator finds (greenbook-part2 2004-09 p12), and the crop would be the
-      weaker of two answers to the same page anyway. Measured in
+      (:func:`tick_run` >= :data:`MIN_TICK_RUN`): then ``CHART_SKELETON_KIND`` (#1225). A VLM
+      that drops a plot keeps its panel titles and tick labels, so the ticks are positive
+      evidence of a chart the page shows and the body does not. The locator is not called (on
+      the Fed calibration copy one such page has no region the locator finds: greenbook-part2
+      2004-09 p12). When ``page_box`` is provided and ``render([page_box])`` returns a ref,
+      the page ships that whole-page picture and stays marked (``RENDERED_KIND`` with
+      ``chart_skeleton`` reason); otherwise it falls back to mark-only. Measured in
       ``docs/log/2026-10-24_1225-uncaptioned-charts.md``.
     * **No region located** -> the page may be marked only on the STRICT matcher, because the
       only evidence here is the caption's own shape and the loose one also fires on a
