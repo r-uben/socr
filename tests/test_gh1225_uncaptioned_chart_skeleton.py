@@ -385,15 +385,14 @@ def test_the_tool_re_decides_a_page_a_finished_run_answered_not_found(
     if not ticks:
         assert changes == [] and _tree(out) == before, "the same answer changes 0 bytes"
         return
-    assert [c.kind for c in changes] == [UNCAPTIONED_CROP_KIND]
+    assert [c.kind for c in changes] == [CHART_SKELETON_KIND]
     sidecar = json.loads((doc_dir / "pages" / "00001.json").read_text())
-    assert sidecar["unshipped_figure_kind"] == UNCAPTIONED_CROP_KIND
+    assert sidecar["unshipped_figure_kind"] == CHART_SKELETON_KIND
     assert sidecar["unshipped_figure_captions"] == ["Chart 3"]
-    assert sidecar["unshipped_figure_refs"], "whole-page PNG shipped"
     assert sidecar["status"] == "warning"
-    assert [e["kind"] for e in sidecar["audit_events"]] == [UNCAPTIONED_CROP_KIND]
+    assert [e["kind"] for e in sidecar["audit_events"]] == [CHART_SKELETON_KIND]
     audit = json.loads((doc_dir / "audit_log.json").read_text())
-    assert [e["kind"] for e in audit["events"]] == [UNCAPTIONED_CROP_KIND], (
+    assert [e["kind"] for e in audit["events"]] == [CHART_SKELETON_KIND], (
         "one page, one answer: the superseded NOT_FOUND event is gone"
     )
     assert leading_marks((doc_dir / "pages" / "00001.md").read_text(encoding="utf-8"), 1)

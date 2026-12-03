@@ -382,15 +382,50 @@ def refinalize_page(
     if prev_kind == CHART_SKELETON_KIND and decision.kind == UNCAPTIONED_CROP_KIND:
         from dataclasses import replace
 
-        from socr.core.marks import page_unchecked_clause_mark
-        from socr.figures.unshipped_figures import CHART_SKELETON_LABEL
+        from socr.core.marks import Check, CheckResult, parse_canonical_mark, region_scope
+        from socr.figures.unshipped_figures import CHART_SKELETON_LABEL, caption_alt
 
-        drop_records = clause_records(page_num, (CHART_SKELETON_LABEL,), CHART_SKELETON_KIND)
-        drop_lines = {
-            page_unchecked_clause_mark(page_num, r["check"], r["result"], r["scope"], r["reason"])
-            for r in drop_records
-        }
-        kept_lines = [ln for ln in body.splitlines() if ln.strip() not in drop_lines]
+        skeleton_scope = region_scope("figure", 1)
+        skeleton_prefix = f"{caption_alt(CHART_SKELETON_LABEL)}:"
+        # Match by check/result/scope + uncaptioned-chart prefix on the sidecar's ACTUAL
+        # recorded clauses and leading mark lines so legacy runs whose wording predates
+        # today's _CLAUSE_REASON string are cleanly replaced instead of leaving two banners.
+        recorded_clauses = (sidecar.get("verdict") or {}).get("clauses") or ()
+        matched_clauses = [
+            r
+            for r in recorded_clauses
+            if isinstance(r, dict)
+            and r.get("check") == Check.FIGURE_TEXT.value
+            and r.get("result") == CheckResult.UNKNOWN.value
+            and r.get("scope") == skeleton_scope
+            and str(r.get("reason") or "").startswith(skeleton_prefix)
+        ]
+        drop_records = (
+            tuple(matched_clauses)
+            if matched_clauses
+            else clause_records(page_num, (CHART_SKELETON_LABEL,), CHART_SKELETON_KIND)
+        )
+        kept_lines: list[str] = []
+        in_leading = True
+        for ln in body.splitlines():
+            s = ln.strip()
+            if in_leading and not s:
+                kept_lines.append(ln)
+                continue
+            if in_leading:
+                parsed = parse_canonical_mark(s, page_num)
+                if parsed is not None:
+                    chk, scope = parsed
+                    if (
+                        chk is Check.FIGURE_TEXT
+                        and scope == skeleton_scope
+                        and skeleton_prefix in s
+                    ):
+                        continue
+                    kept_lines.append(ln)
+                    continue
+                in_leading = False
+            kept_lines.append(ln)
         cleaned_body = re.sub(r"\n{3,}", "\n\n", "\n".join(kept_lines)).lstrip("\n")
         output = replace(output, text=cleaned_body)
     for name, value in decision.state_fields.items():

@@ -1,8 +1,9 @@
 """Regression tests: uncaptioned chart-skeleton pages ship a whole-page PNG while staying marked.
 
-Hermetic: no live provider or ollama. Drives both ``decide()``, real ``UnifiedPipeline.process()``
-(including ``save_figures=True``), and ``socr-refinalize-unshipped-figures`` upgrade from legacy
-mark-only ``CHART_SKELETON_KIND`` sidecars.
+Hermetic: no live provider or ollama. Drives ``decide()``, real ``UnifiedPipeline.process()``
+(including the chart-region lane and ``save_figures=True`` on a PDF with a drawn chart), and
+``socr-refinalize-unshipped-figures`` upgrade from legacy mark-only ``CHART_SKELETON_KIND``
+sidecars (including older banner wording).
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import fitz
 from test_gh1187_unshipped_figure_pages import (
     _Engine,
     _Judge,
@@ -37,7 +39,80 @@ from socr.refinalize import unshipped_figures as tool
 _PAGE = [(0.0, 0.0, 612.0, 792.0)]
 
 
-def test_skeleton_ships_whole_page_png_without_locator_and_falls_back_on_render_failure() -> None:
+def _pdf_with_drawn_chart_no_caption(path: Path) -> Path:
+    """Single-page PDF with an actual drawn vector bar chart and prose (no figure caption)."""
+    doc = fitz.open()
+    page = doc.new_page(width=612, height=792)
+    y = 600
+    for _ in range(6):
+        page.insert_text(
+            (72, y),
+            "Quarterly inflation and real activity remained near trend throughout the year. ",
+            fontname="helv",
+            fontsize=10,
+        )
+        y += 14
+    shape = page.new_shape()
+    shape.draw_rect(fitz.Rect(100, 120, 500, 420))
+    shape.finish(color=(0, 0, 0), width=1.5)
+    for i in range(8):
+        x = 120 + i * 45
+        shape.draw_rect(fitz.Rect(x, 400 - (i + 1) * 30, x + 30, 410))
+        shape.finish(color=(0.8, 0.1, 0.1), fill=(0.8, 0.1, 0.1), width=1.5)
+    shape.commit()
+    doc.save(path)
+    doc.close()
+    return path
+
+
+def _run_process(
+    tmp_path: Path,
+    monkeypatch,
+    pdf: Path,
+    name: str,
+    body: str,
+    *,
+    save_figures: bool = False,
+    force_table_signal: bool = False,
+) -> tuple[dict, str, dict, Path, dict]:
+    out = tmp_path / f"out-{name}"
+    with monkeypatch.context() as m:
+        m.setattr(_Engine, "BODY", body)
+        m.setattr(orch, "get_engine", lambda engine_type: _Engine())
+        m.setattr(UnifiedPipeline, "_is_chart_asset_page", lambda self, *a, **k: False)
+        m.setattr(UnifiedPipeline, "_is_agentic_trusted_native", lambda self, *a, **k: False)
+        if force_table_signal:
+            m.setattr(UnifiedPipeline, "_page_has_tables", lambda self, *a, **k: True)
+        pipe = UnifiedPipeline(
+            PipelineConfig(
+                agentic=True,
+                quiet=True,
+                primary_engine=EngineType.QWEN,
+                local_engine=EngineType.QWEN,
+                enabled_engines=[EngineType.QWEN],
+                native_first=True,
+                write_manifest=False,
+                judge_backend="heuristic",
+                dual_pass_tables=False,
+                detect_equations=False,
+                save_figures=save_figures,
+            )
+        )
+        pipe._available_engines_for_agentic = lambda: [PROFILE_QWEN_LOCAL]
+        pipe._build_page_judge = lambda state: _Judge()
+        pipe._resolve_crop_vlm_model = lambda: None
+        pipe._resolve_judge_model = lambda *a, **k: ""
+        pipe.process(pdf, output_dir=out)
+    doc_dir = out / pdf.stem
+    side = json.loads((doc_dir / "pages" / "00001.json").read_text(encoding="utf-8"))
+    text = (doc_dir / "pages" / "00001.md").read_text(encoding="utf-8")
+    meta = json.loads((doc_dir / "metadata.json").read_text(encoding="utf-8"))
+    audit_path = doc_dir / "audit_log.json"
+    audit = json.loads(audit_path.read_text(encoding="utf-8")) if audit_path.is_file() else {}
+    return side, text, meta, doc_dir, audit
+
+
+def test_skeleton_ships_whole_page_png_without_locator_and_falls_back_cleanly() -> None:
     def boom():
         raise AssertionError("tick-skeleton branch must not call locator")
 
@@ -68,58 +143,48 @@ def test_skeleton_ships_whole_page_png_without_locator_and_falls_back_on_render_
     assert no_box.kind == CHART_SKELETON_KIND
     assert no_box.refs == ()
 
+    # When chart-region lane or --save-figures owns the page, skeleton stays mark-only
+    # (no unshipped_figure_refs that would displace the owning lane's crops).
+    owned = decide(
+        SKELETON,
+        boom,
+        ok_render,
+        page_box=lambda: _PAGE,
+        chart_region_owns=True,
+        chart_region_crops=True,
+    )
+    assert owned is not None
+    assert owned.kind == CHART_SKELETON_KIND
+    assert owned.refs == ()
 
-def test_process_with_save_figures_ships_one_whole_page_png_and_stays_warning(
+    # Captioned cross-reference branch (loose caption, 0 located regions) stays mark-only:
+    # must NOT attach a loose caption name to a whole-page UNCAPTIONED_CROP_KIND picture.
+    xref_body = f"Chart 3 Selected yields\n\n{SKELETON}"
+    xref_dec = decide(xref_body, lambda: [], ok_render, page_box=lambda: _PAGE)
+    assert xref_dec is not None
+    assert xref_dec.kind == CHART_SKELETON_KIND
+    assert xref_dec.refs == ()
+
+
+def test_process_without_owning_lane_ships_whole_page_png_and_stays_warning(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """With ``--save-figures`` on, a model-read uncaptioned chart-skeleton page (Fed p8 shape)
-    ships exactly one whole-page PNG, stays WARNING (figure_text=UNKNOWN), and never restamps
-    SUCCESS. Difference check against identical PDF with no ticks."""
+    """When no other figure lane owns the page (default ``save_figures=False`` and no table
+    signal), a model-read uncaptioned chart-skeleton page ships a whole-page PNG, stays WARNING
+    (``figure_text=UNKNOWN``), and never restamps SUCCESS."""
     pdf = _pdf_holding(tmp_path / "fed_chart.pdf", SKELETON)
-
-    def run_arm(name: str, body: str) -> tuple[dict, str, dict, Path]:
-        out = tmp_path / f"out-{name}"
-        with monkeypatch.context() as m:
-            m.setattr(_Engine, "BODY", body)
-            m.setattr(orch, "get_engine", lambda engine_type: _Engine())
-            m.setattr(UnifiedPipeline, "_is_chart_asset_page", lambda self, *a, **k: False)
-            m.setattr(UnifiedPipeline, "_is_agentic_trusted_native", lambda self, *a, **k: False)
-            pipe = UnifiedPipeline(
-                PipelineConfig(
-                    agentic=True,
-                    quiet=True,
-                    primary_engine=EngineType.QWEN,
-                    local_engine=EngineType.QWEN,
-                    enabled_engines=[EngineType.QWEN],
-                    native_first=True,
-                    write_manifest=False,
-                    judge_backend="heuristic",
-                    dual_pass_tables=False,
-                    detect_equations=False,
-                    save_figures=True,
-                )
-            )
-            pipe._available_engines_for_agentic = lambda: [PROFILE_QWEN_LOCAL]
-            pipe._build_page_judge = lambda state: _Judge()
-            pipe._resolve_crop_vlm_model = lambda: None
-            pipe._resolve_judge_model = lambda *a, **k: ""
-            pipe.process(pdf, output_dir=out)
-        doc_dir = out / pdf.stem
-        side = json.loads((doc_dir / "pages" / "00001.json").read_text(encoding="utf-8"))
-        text = (doc_dir / "pages" / "00001.md").read_text(encoding="utf-8")
-        meta = json.loads((doc_dir / "metadata.json").read_text(encoding="utf-8"))
-        return side, text, meta, doc_dir
-
-    skel_side, skel_text, skel_meta, skel_dir = run_arm("skel", SKELETON)
-    plain_side, plain_text, _plain_meta, _plain_dir = run_arm("plain", NO_TICKS)
+    skel_side, skel_text, skel_meta, skel_dir, _ = _run_process(
+        tmp_path, monkeypatch, pdf, "skel", SKELETON, save_figures=False
+    )
+    plain_side, plain_text, _plain_meta, _plain_dir, _ = _run_process(
+        tmp_path, monkeypatch, pdf, "plain", NO_TICKS, save_figures=False
+    )
 
     assert skel_side["unshipped_figure_kind"] == UNCAPTIONED_CROP_KIND
     assert len(skel_side["unshipped_figure_refs"]) == 1
     ref = skel_side["unshipped_figure_refs"][0]
     assert f"]({ref})" in skel_text
     assert (skel_dir / ref).is_file(), "whole-page chart PNG must exist on disk"
-    img_lines = [ln for ln in skel_text.splitlines() if ln.lstrip().startswith("![")]
-    assert len(img_lines) == 1, f"must not duplicate image under --save-figures: {img_lines}"
     assert skel_side["status"] == "warning"
     assert skel_side["failure_mode"] == FailureMode.FIGURE_NOT_SHOWN.value
     fig_clauses = [
@@ -133,12 +198,94 @@ def test_process_with_save_figures_ships_one_whole_page_png_and_stays_warning(
     assert "![" not in plain_text
 
 
-def test_refinalize_upgrades_legacy_chart_skeleton_sidecar_cleanly(tmp_path: Path) -> None:
+def test_process_does_not_displace_chart_region_lane_on_table_plus_chart_page(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Blocker 1a: on a page with a drawn chart and a table signal, the chart-region lane owns
+    the page and must ship its own ``chart_region_p1_*`` asset + ``chart_region_preserved`` event
+    rather than being skipped by ``unshipped_figure_refs``."""
+    pdf = _pdf_with_drawn_chart_no_caption(tmp_path / "table_chart.pdf")
+    table_and_skeleton = (
+        "| Series | 2001 | 2002 |\n|---|---|---|\n| GDP | 1.2 | 2.4 |\n\n" + SKELETON
+    )
+    side_owned, text_owned, _meta_owned, dir_owned, audit_owned = _run_process(
+        tmp_path,
+        monkeypatch,
+        pdf,
+        "owned-table",
+        table_and_skeleton,
+        save_figures=False,
+        force_table_signal=True,
+    )
+    side_free, text_free, _meta_free, dir_free, _ = _run_process(
+        tmp_path,
+        monkeypatch,
+        pdf,
+        "free-no-table",
+        SKELETON,
+        save_figures=False,
+        force_table_signal=False,
+    )
+
+    # Owned by chart-region lane: chart_region_p1_* ships, no unshipped_figure_p1_*.png.
+    assert "chart_region_p1_1.png" in text_owned
+    assert list((dir_owned / "figures").glob("chart_region_p1_*.png"))
+    assert not list((dir_owned / "figures").glob("unshipped_figure_p1_*.png"))
+    assert "unshipped_figure_p1_" not in text_owned
+    assert side_owned["unshipped_figure_refs"] == []
+    ev_kinds = {e.get("kind") for e in audit_owned.get("events", [])}
+    assert "chart_region_preserved" in ev_kinds
+
+    # Difference arm (no table signal): unshipped_figure whole-page PNG ships instead.
+    assert "unshipped_figure_p1_1.png" in text_free
+    assert list((dir_free / "figures").glob("unshipped_figure_p1_*.png"))
+    assert side_free["unshipped_figure_kind"] == UNCAPTIONED_CROP_KIND
+
+
+def test_process_does_not_suppress_save_figures_phase_on_drawn_chart_page(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Blocker 1b/2: with ``save_figures=True`` on a PDF containing a real drawn chart, the
+    figure phase must extract and ship its own figure asset rather than being skipped via
+    ``skip_pages`` by ``unshipped_figure_refs``."""
+    pdf = _pdf_with_drawn_chart_no_caption(tmp_path / "drawn_save_figs.pdf")
+
+    side_on, text_on, _meta_on, dir_on, _ = _run_process(
+        tmp_path, monkeypatch, pdf, "save-on", SKELETON, save_figures=True
+    )
+    side_off, text_off, _meta_off, dir_off, _ = _run_process(
+        tmp_path, monkeypatch, pdf, "save-off", SKELETON, save_figures=False
+    )
+
+    # save_figures=True: ordinary figure phase ships its own figure_1_page1.png asset,
+    # and NO unshipped_figure_p1_*.png is written.
+    fig_pngs = list((dir_on / "figures").glob("figure_*_page1.png"))
+    assert fig_pngs, f"figure phase must ship its own crop under --save-figures; text={text_on}"
+    assert f"](figures/{fig_pngs[0].name})" in text_on
+    assert not list((dir_on / "figures").glob("unshipped_figure_p1_*.png"))
+    assert "unshipped_figure_p1_" not in text_on
+    assert side_on["unshipped_figure_refs"] == []
+
+    # Difference arm (save_figures=False): unshipped_figure whole-page PNG ships instead.
+    assert list((dir_off / "figures").glob("unshipped_figure_p1_*.png"))
+    assert "unshipped_figure_p1_1.png" in text_off
+    assert side_off["unshipped_figure_kind"] == UNCAPTIONED_CROP_KIND
+
+
+def test_refinalize_upgrades_legacy_chart_skeleton_sidecar_including_older_wording(
+    tmp_path: Path,
+) -> None:
     """A finished run that previously recorded mark-only ``CHART_SKELETON_KIND`` with no refs
-    is upgraded by ``socr-refinalize-unshipped-figures`` to ``UNCAPTIONED_CROP_KIND`` with a
-    whole-page PNG, replacing the stale banner/clause cleanly and idempotently."""
+    (even under an older banner/clause wording differing from today's ``_CLAUSE_REASON``) is
+    upgraded by ``socr-refinalize-unshipped-figures`` to ``UNCAPTIONED_CROP_KIND`` with a
+    whole-page PNG, replacing the stale banner and clause cleanly and idempotently."""
     pdf = _pdf_with_a_figure(tmp_path / "legacy.pdf", draw_figure=False)
-    old_clause = clause_records(1, (CHART_SKELETON_LABEL,), CHART_SKELETON_KIND)[0]
+    # Deliberately differ by wording from current _CLAUSE_REASON[CHART_SKELETON_KIND]
+    # to pin scope/prefix-based replacement rather than brittle exact-string matching.
+    old_clause = dict(clause_records(1, (CHART_SKELETON_LABEL,), CHART_SKELETON_KIND)[0])
+    old_clause["reason"] = (
+        "uncaptioned chart: axis ticks present; legacy wording with no picture shipped"
+    )
     old_banner = page_unchecked_clause_mark(
         1, old_clause["check"], old_clause["result"], old_clause["scope"], old_clause["reason"]
     )
@@ -180,7 +327,7 @@ def test_refinalize_upgrades_legacy_chart_skeleton_sidecar_cleanly(tmp_path: Pat
     assert [c.kind for c in applied] == [UNCAPTIONED_CROP_KIND] and applied[0].crops == 1
 
     frag = (doc_dir / "pages" / "00001.md").read_text(encoding="utf-8")
-    assert old_banner not in frag, "superseded 'no picture ships' banner must be removed"
+    assert old_banner not in frag, "superseded legacy banner must be removed"
     assert len(leading_marks(frag, 1)) == 1
     assert "picture of the full page" in leading_marks(frag, 1)[0]
     assert SKELETON in frag
