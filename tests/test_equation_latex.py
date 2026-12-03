@@ -1203,3 +1203,58 @@ class TestSequentialPerPageCallsAreScoped:
 
         skipped = [e for e in state.events if e.kind == "equation_sidecar_skipped_no_page_output"]
         assert len(skipped) == 1, f"expected one idempotent event, got {len(skipped)}: {skipped}"
+
+
+def test_attach_equation_sidecars_emits_relative_crop_ref(tmp_path):
+    """_attach_equation_latex_sidecars must pass a doc-relative ``crop_ref`` so
+    shipped page markdown embeds ``equations/<name>`` instead of a host path."""
+    from socr.core.audit_log import AuditEvent
+    from socr.core.config import PipelineConfig
+    from socr.core.result import PageOutput, PageStatus
+    from socr.core.state import DocumentState, PageState
+    from socr.pipeline.orchestrator import UnifiedPipeline
+
+    handle = MagicMock()
+    handle.path = tmp_path / "doc.pdf"
+    handle.filename = "doc.pdf"
+    state = DocumentState(handle=handle)
+    state.pages[1] = PageState(
+        page_num=1, is_born_digital=True, native_text="Energy E equals m c squared."
+    )
+    eq_dir = tmp_path / "equations"
+    eq_dir.mkdir()
+    crop = eq_dir / "equation_0_page1.png"
+    crop.write_bytes(b"fakepng")
+    state.events.append(
+        AuditEvent(
+            page_num=1,
+            kind="equation_region_detected",
+            engine="detect_equations",
+            detail="test",
+            data={
+                "source_bbox": [0.0, 0.0, 1.0, 1.0],
+                "padded_bbox": [0.0, 0.0, 1.0, 1.0],
+                "has_eq_number": False,
+                "crop_path": str(crop),
+                "detection_time_s": 0.001,
+                "source_text": "E = mc2",
+                "equation_label": None,
+                "region_index": 0,
+            },
+        )
+    )
+    po = PageOutput(
+        page_num=1,
+        text="Energy E equals m c squared.",
+        status=PageStatus.SUCCESS,
+        engine="native",
+    )
+    cfg = PipelineConfig()
+    cfg.recover_clean_equations = True
+    cfg.detect_equations = True
+    orch = UnifiedPipeline(cfg)
+    with patch("socr.math.equation_latex.latex_for_crop", return_value=r"E = mc^2"):
+        orch._attach_equation_latex_sidecars(state, [po])
+
+    assert "![equation crop](equations/equation_0_page1.png)" in po.text
+    assert str(tmp_path) not in po.text

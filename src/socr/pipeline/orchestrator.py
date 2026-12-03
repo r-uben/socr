@@ -26364,6 +26364,7 @@ class UnifiedPipeline:
 
             for region_index, rdata in enumerate(region_data_list):
                 crop_path = rdata.get("crop_path")
+                crop_ref = f"equations/{Path(crop_path).name}" if crop_path else ""
                 # GH-164: the region's OWN native slice, not the full page. This
                 # is what a rejected sidecar falls back to, so a page with
                 # several rejected regions gets each region's own text once
@@ -26376,6 +26377,7 @@ class UnifiedPipeline:
                     crop_path=crop_path,
                     native_text=region_native_text,
                     source_text=region_native_text,
+                    crop_ref=crop_ref,
                     ocr=openai_ocr,
                     model=model,
                     host=self.config.math_model_host
