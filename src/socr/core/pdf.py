@@ -162,6 +162,28 @@ def probe_page_loads(path: Path | str) -> PageLoadProbe:
         doc.close()
 
 
+def _strip_struct_tree_in_memory(doc: fitz.Document) -> None:
+    """Drop PDF ``/StructTreeRoot`` on this in-memory handle only.
+
+    MuPDF's content-stream interpreter walks ``/StructTreeRoot`` quadratically
+    on pages carrying thousands of tagged ``/MCID`` blocks (for example, vector
+    charts exported with accessibility tags: 7,592 ``/MCID`` blocks hang
+    ``get_text``, ``get_drawings``, and ``get_pixmap`` for 30+ minutes).
+    ``socr`` never reads the structure tree; clearing the catalog key in memory
+    turns a 32-minute hang into ~20 ms without modifying the file on disk.
+    """
+    try:
+        if not getattr(doc, "is_pdf", False):
+            return
+        cat = doc.pdf_catalog()
+        if cat <= 0:
+            return
+        if doc.xref_get_key(cat, "StructTreeRoot")[0] != "null":
+            doc.xref_set_key(cat, "StructTreeRoot", "null")
+    except Exception:  # pragma: no cover - damaged catalog/xref must still open
+        return
+
+
 def open_pdf(path: Path | str, *, repair: bool = True) -> fitz.Document:
     """Open *path* for reading, with symbol-font glyph recovery applied.
 
@@ -173,6 +195,7 @@ def open_pdf(path: Path | str, *, repair: bool = True) -> fitz.Document:
     ``fitz.open``.
     """
     doc = fitz.open(path)
+    _strip_struct_tree_in_memory(doc)
     if repair:
         apply_glyph_recovery(doc, path)
     return doc

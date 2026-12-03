@@ -246,3 +246,71 @@ class TestOpenPdf:
 
         open_pdf(tmp_path / "x.pdf")
         assert len(calls) == 1
+
+    def test_open_pdf_strips_struct_tree_in_memory_without_mutating_file(
+        self, tmp_path, monkeypatch
+    ):
+        """MuPDF walks /StructTreeRoot quadratically on pages with thousands of
+        /MCID tags. open_pdf must clear /StructTreeRoot in memory (for both
+        repair=True before glyph recovery runs, and repair=False for rendering)
+        without modifying the source PDF bytes on disk."""
+        import fitz
+
+        pdf_path = tmp_path / "tagged.pdf"
+        with fitz.open() as src:
+            page = src.new_page()
+            page.insert_text((72, 72), "Quarterly inflation 2.4 percent.")
+            struct_xref = src.get_new_xref()
+            src.update_object(struct_xref, "<< /Type /StructTreeRoot >>")
+            src.xref_set_key(src.pdf_catalog(), "StructTreeRoot", f"{struct_xref} 0 R")
+            src.save(pdf_path)
+
+        before_bytes = pdf_path.read_bytes()
+        with fitz.open(pdf_path) as raw_doc:
+            assert raw_doc.xref_get_key(raw_doc.pdf_catalog(), "StructTreeRoot")[0] == "xref"
+
+        # 1. repair=True: /StructTreeRoot must ALREADY be cleared before glyph recovery runs.
+        seen_during_repair: list[tuple[str, str]] = []
+
+        def spy_repair(doc):
+            seen_during_repair.append(doc.xref_get_key(doc.pdf_catalog(), "StructTreeRoot"))
+            return GlyphRepairReport()
+
+        monkeypatch.setattr(pdf_module, "repair_symbol_font_text", spy_repair)
+        with open_pdf(pdf_path, repair=True) as doc:
+            assert seen_during_repair == [("null", "null")]
+            assert doc.xref_get_key(doc.pdf_catalog(), "StructTreeRoot")[0] == "null"
+            assert "Quarterly inflation 2.4 percent." in doc[0].get_text("text")
+            assert doc[0].get_pixmap(dpi=72).width > 0
+
+        # 2. repair=False (rendering / rasterisation paths) must also clear /StructTreeRoot.
+        with open_pdf(pdf_path, repair=False) as doc:
+            assert doc.xref_get_key(doc.pdf_catalog(), "StructTreeRoot")[0] == "null"
+            assert doc[0].get_pixmap(dpi=72).width > 0
+
+        # 3. Source file on disk is untouched.
+        assert pdf_path.read_bytes() == before_bytes
+        with fitz.open(pdf_path) as raw_doc:
+            assert raw_doc.xref_get_key(raw_doc.pdf_catalog(), "StructTreeRoot")[0] == "xref"
+
+    def test_open_pdf_tolerates_untagged_and_damaged_catalog(self, tmp_path, monkeypatch):
+        """Untagged PDFs and handles with unreadable catalogs still open cleanly."""
+        import fitz
+
+        pdf_path = tmp_path / "untagged.pdf"
+        with fitz.open() as src:
+            src.new_page().insert_text((72, 72), "Plain untagged page.")
+            src.save(pdf_path)
+
+        with open_pdf(pdf_path, repair=False) as doc:
+            assert "Plain untagged page." in doc[0].get_text("text")
+
+        class _BrokenCatalogDoc:
+            is_pdf = True
+
+            def pdf_catalog(self):
+                raise RuntimeError("corrupt catalog")
+
+        monkeypatch.setattr(pdf_module.fitz, "open", lambda path: _BrokenCatalogDoc())
+        doc = open_pdf(pdf_path, repair=False)
+        assert isinstance(doc, _BrokenCatalogDoc)
