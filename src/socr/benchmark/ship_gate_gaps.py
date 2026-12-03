@@ -44,14 +44,13 @@ def _bound(text: str) -> float | None:
 
 def _page_inputs(args):
     """Yield ``(set_name, doc, page, words, markdown)`` for every page to measure."""
-    import pymupdf
-
+    from socr.core.pdf import open_pdf
     from socr.tables.native_first import attempt_rotated_native_table
 
     pdf_dir = Path(args.pdf_dir).expanduser()
     if args.rotated_index:
         for item in json.loads(Path(args.rotated_index).expanduser().read_text()):
-            with pymupdf.open(pdf_dir / item["doc"]) as doc:
+            with open_pdf(pdf_dir / item["doc"], repair=False) as doc:
                 attempt = attempt_rotated_native_table(doc.load_page(item["page"] - 1))
             if attempt is not None:
                 yield "rotated", item["doc"], item["page"], attempt.words, attempt.markdown
@@ -82,7 +81,7 @@ def _page_inputs(args):
         for doc_name, page_nums in by_doc.items():
             state = DocumentState(handle=DocumentHandle(path=pdf_dir / doc_name))
             pipe._phase_analyze(state)
-            with pymupdf.open(pdf_dir / doc_name) as doc:
+            with open_pdf(pdf_dir / doc_name, repair=False) as doc:
                 for page in page_nums:
                     words = list(doc.load_page(page - 1).get_text("words"))
                     yield "upright", doc_name, page, words, state.pages[page].native_text or ""

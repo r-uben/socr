@@ -10,6 +10,8 @@ from pathlib import Path
 
 import fitz
 
+from socr.core.pdf import open_pdf
+
 
 class PaperRasterizer:
     """Convert born-digital PDFs to image-only PDFs."""
@@ -33,7 +35,7 @@ class PaperRasterizer:
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
-        src_doc = fitz.open(pdf_path)
+        src_doc = open_pdf(pdf_path, repair=False)
         out_doc = fitz.open()
 
         try:
