@@ -30,6 +30,7 @@ fresh Document object each time.
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -60,6 +61,10 @@ _REPAIR_PLAN: dict[tuple[str, int, int], GlyphRepairReport] = {}
 #: (>32 min). Normal tagged PDFs keep ``/StructTreeRoot`` (and any ``/StructElem``
 #: ``/ActualText`` overrides) untouched.
 _MCID_HANG_THRESHOLD = 2_000
+
+#: Matches actual inline marked-content property dictionaries (``<< ... /MCID N >> BDC``)
+#: rather than raw ``/MCID`` byte substrings inside PDF text strings or comments.
+_MCID_BDC_RE = re.compile(rb"<<[^<>]*/MCID\s+\d+\b[^<>]*>>\s*BDC\b")
 
 #: Cached per-file decision for whether ``/StructTreeRoot`` must be dropped in
 #: memory on open, keyed by ``(path, size, mtime_ns)``.
@@ -175,17 +180,45 @@ def probe_page_loads(path: Path | str) -> PageLoadProbe:
         doc.close()
 
 
+def _count_mcids_in_stream(stream: bytes) -> int:
+    """Count marked-content ``<< ... /MCID N >> BDC`` blocks in a raw PDF content stream."""
+    if b"/MCID" not in stream:
+        return 0
+    return len(_MCID_BDC_RE.findall(stream))
+
+
 def _first_page_exceeding_mcid_threshold(
     doc: fitz.Document, threshold: int
 ) -> tuple[int, int] | None:
     """Return ``(page_num_1based, mcid_count)`` for the first page at/above *threshold*.
 
-    Reads only raw content streams (``page.read_contents()``), which does not
-    interpret text or walk ``/StructTreeRoot``.
+    Reads only raw content streams (``page.read_contents()`` and referenced Form
+    XObjects via ``page.get_xobjects()``), which does not interpret text or walk
+    ``/StructTreeRoot``.
     """
+    xobj_counts: dict[int, int] = {}
     for idx in range(len(doc)):
         try:
-            count = doc[idx].read_contents().count(b"/MCID")
+            page = doc[idx]
+            count = _count_mcids_in_stream(page.read_contents())
+            if count < threshold:
+                seen_page_xobjs: set[int] = set()
+                for xobj in page.get_xobjects():
+                    xref = xobj[0]
+                    if xref in seen_page_xobjs:
+                        continue
+                    seen_page_xobjs.add(xref)
+                    xo_count = xobj_counts.get(xref)
+                    if xo_count is None:
+                        try:
+                            stream = doc.xref_stream(xref) or b""
+                        except Exception:
+                            stream = b""
+                        xo_count = _count_mcids_in_stream(stream)
+                        xobj_counts[xref] = xo_count
+                    count += xo_count
+                    if count >= threshold:
+                        break
         except Exception:
             continue
         if count >= threshold:
@@ -249,11 +282,15 @@ def open_pdf(path: Path | str, *, repair: bool = True) -> fitz.Document:
     counting, rasterising to an image, splitting pages — where the recovery
     would cost a font scan and change nothing.
 
-    On tagged PDFs where any page carries at least :data:`_MCID_HANG_THRESHOLD`
-    ``/MCID`` markers, ``/StructTreeRoot`` is cleared on the returned in-memory
-    ``fitz.Document`` before glyph recovery or rendering runs (the file on disk
-    is never modified). Callers should treat the returned handle as read-only
-    and avoid saving it back over the source file.
+    On tagged PDFs (those with a non-null ``/StructTreeRoot``), the first open
+    of a file — including ``repair=False``, because ``get_pixmap`` hits the same
+    MuPDF hang — scans raw page and Form XObject content streams for
+    ``<< /MCID N >> BDC`` markers and caches the decision by ``(path, size,
+    mtime_ns)`` (untagged PDFs skip the scan with zero per-page work). When any
+    page reaches :data:`_MCID_HANG_THRESHOLD`, ``/StructTreeRoot`` is cleared on
+    the returned in-memory ``fitz.Document`` before glyph recovery or rendering
+    runs (the file on disk is never modified). Callers should treat the returned
+    handle as read-only and avoid saving it back over the source file.
 
     Returns a ``fitz.Document``; the caller owns closing it.
     """

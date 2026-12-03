@@ -378,6 +378,80 @@ class TestOpenPdf:
         with fitz.open(pdf_path) as raw_doc:
             assert raw_doc.xref_get_key(raw_doc.pdf_catalog(), "StructTreeRoot")[0] == "xref"
 
+    def test_open_pdf_ignores_literal_mcid_strings_and_strips_dense_form_xobject(self, tmp_path):
+        """Literal ``/MCID`` text strings must not trip the gate, while dense
+        ``<< /MCID N >> BDC`` blocks inside a Form XObject (``/Fm0 Do``) must."""
+        import fitz
+
+        # 1. Tagged PDF with >threshold literal "/MCID" strings inside PDF text operators:
+        #    must NOT strip /StructTreeRoot (and must keep /StructElem /ActualText).
+        literal_pdf = tmp_path / "literal_mcid.pdf"
+        with fitz.open() as src:
+            page = src.new_page()
+            page_xref = page.xref
+            font_xref = src.get_new_xref()
+            src.update_object(font_xref, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+            src.xref_set_key(page_xref, "Resources", f"<< /Font << /F1 {font_xref} 0 R >> >>")
+            literals = b" ".join(b"/MCID" for _ in range(pdf_module._MCID_HANG_THRESHOLD + 50))
+            content_xref = src.get_new_xref()
+            src.update_object(content_xref, "<< >>")
+            src.update_stream(
+                content_xref,
+                b"/Span <</MCID 0>> BDC BT /F1 12 Tf 72 720 Td (X) Tj ET EMC\n"
+                b"BT /F1 6 Tf 72 680 Td (" + literals + b") Tj ET\n",
+            )
+            src.xref_set_key(page_xref, "Contents", f"{content_xref} 0 R")
+            src.xref_set_key(page_xref, "StructParents", "0")
+            elem_xref = src.get_new_xref()
+            parent_tree_xref = src.get_new_xref()
+            struct_xref = src.get_new_xref()
+            src.update_object(
+                elem_xref,
+                f"<< /Type /StructElem /S /Span /P {struct_xref} 0 R "
+                f"/Pg {page_xref} 0 R /K 0 /ActualText (-1.5) >>",
+            )
+            src.update_object(parent_tree_xref, f"<< /Nums [ 0 [ {elem_xref} 0 R ] ] >>")
+            src.update_object(
+                struct_xref,
+                f"<< /Type /StructTreeRoot /K [ {elem_xref} 0 R ] "
+                f"/ParentTree {parent_tree_xref} 0 R >>",
+            )
+            src.xref_set_key(src.pdf_catalog(), "StructTreeRoot", f"{struct_xref} 0 R")
+            src.save(literal_pdf)
+
+        with open_pdf(literal_pdf, repair=False) as doc:
+            assert doc.xref_get_key(doc.pdf_catalog(), "StructTreeRoot")[0] == "xref"
+            assert "-1.5" in doc[0].get_text("text")
+
+        # 2. Tagged PDF where all _MCID_HANG_THRESHOLD marked-content blocks live inside
+        #    a referenced Form XObject (/Fm0 Do), with 0 inline /MCIDs in page /Contents.
+        xobj_pdf = tmp_path / "xobj_mcid.pdf"
+        with fitz.open() as src:
+            page = src.new_page()
+            page_xref = page.xref
+            xobj_xref = src.get_new_xref()
+            src.update_object(
+                xobj_xref,
+                "<< /Type /XObject /Subtype /Form /BBox [ 0 0 100 100 ] /Resources << >> >>",
+            )
+            mcid_stream = b"".join(
+                f"/P <</MCID {i}>> BDC EMC\n".encode("ascii")
+                for i in range(pdf_module._MCID_HANG_THRESHOLD)
+            )
+            src.update_stream(xobj_xref, mcid_stream)
+            src.xref_set_key(page_xref, "Resources", f"<< /XObject << /Fm0 {xobj_xref} 0 R >> >>")
+            content_xref = src.get_new_xref()
+            src.update_object(content_xref, "<< >>")
+            src.update_stream(content_xref, b"q /Fm0 Do Q\n")
+            src.xref_set_key(page_xref, "Contents", f"{content_xref} 0 R")
+            struct_xref = src.get_new_xref()
+            src.update_object(struct_xref, "<< /Type /StructTreeRoot >>")
+            src.xref_set_key(src.pdf_catalog(), "StructTreeRoot", f"{struct_xref} 0 R")
+            src.save(xobj_pdf)
+
+        with open_pdf(xobj_pdf, repair=False) as doc:
+            assert doc.xref_get_key(doc.pdf_catalog(), "StructTreeRoot")[0] == "null"
+
     def test_open_pdf_tolerates_untagged_and_damaged_catalog(self, tmp_path, monkeypatch, caplog):
         """Untagged PDFs and handles with unreadable catalogs still open cleanly."""
         import logging
