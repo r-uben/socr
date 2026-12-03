@@ -679,6 +679,7 @@ def _corroborates_non_table_content(
 
 
 _ASSET_SUBDIRS = ("figures", "equations")
+_URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 
 
 def _normalize_figure_target(raw_path: str, doc_dir: Path | None = None) -> str:
@@ -688,26 +689,56 @@ def _normalize_figure_target(raw_path: str, doc_dir: Path | None = None) -> str:
     from the host that ran Stage 1 (e.g. ``/scratch/.../<doc>/figures/figure_1_p1.png``).
     Writing that raw path into markdown leaks cluster paths and breaks deduplication
     against relative ``figures/<name>`` links already in ``old_text``.
+
+    Fail closed against fabricating dead or cross-document links:
+      * Non-``file:`` URI schemes (``https:``, ``data:``, etc.) and protocol-relative
+        URLs (``//...``) are returned verbatim; ``file:///...`` is unwrapped first.
+      * Relative paths are returned verbatim without collapsing ``//`` or ``./``.
+      * When *doc_dir* is given, cross-host paths under ``figures/`` or ``equations/``
+        are rewritten only when the parent directory matches ``doc_dir.name`` AND the
+        target file actually exists under *doc_dir*.
     """
     raw = raw_path.strip()
     if not raw:
         return ""
-    if "://" in raw or raw.startswith("//"):
+    if raw.startswith("//"):
         return raw
-    p = Path(raw)
-    if p.is_absolute():
-        if doc_dir is not None:
-            for candidate, base in ((p, doc_dir), (p.resolve(), doc_dir.resolve())):
-                try:
-                    return candidate.relative_to(base).as_posix()
-                except ValueError:
-                    continue
-        parts = p.parts
-        for idx in range(len(parts) - 2, -1, -1):
-            if parts[idx] in _ASSET_SUBDIRS:
-                return Path(*parts[idx:]).as_posix()
+    if raw.lower().startswith("file://"):
+        from urllib.parse import unquote, urlparse
+
+        parsed = urlparse(raw)
+        if parsed.netloc not in ("", "localhost") or not parsed.path:
+            return raw
+        candidate_raw = unquote(parsed.path)
+    elif _URI_SCHEME_RE.match(raw):
+        return raw
+    else:
+        candidate_raw = raw
+
+    p = Path(candidate_raw)
+    if not p.is_absolute():
+        return raw
+
+    if doc_dir is not None:
+        for candidate, base in ((p, doc_dir), (p.resolve(), doc_dir.resolve())):
+            try:
+                return candidate.relative_to(base).as_posix()
+            except ValueError:
+                continue
+
+    parts = p.parts
+    for idx in range(len(parts) - 2, -1, -1):
+        if parts[idx] in _ASSET_SUBDIRS:
+            rel = Path(*parts[idx:]).as_posix()
+            if doc_dir is not None:
+                parent_name = parts[idx - 1] if idx > 0 else ""
+                if parent_name != doc_dir.name or not (doc_dir / rel).is_file():
+                    return raw
+            return rel
+
+    if doc_dir is not None and (doc_dir / "figures" / p.name).is_file():
         return f"figures/{p.name}"
-    return p.as_posix()
+    return raw
 
 
 def _normalize_body_image_links(body: str, doc_dir: Path | None = None) -> str:

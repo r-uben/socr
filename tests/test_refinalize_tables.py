@@ -1746,20 +1746,30 @@ def test_furniture_tags_cannot_hide_dropped_body_prose_footnotes_or_math(tmp_pat
 def test_preserve_figure_links_relativizes_and_deduplicates_absolute_paths(tmp_path: Path) -> None:
     """``sidecar["figure_refs"][i]["image_path"]`` holds absolute Stage 1 paths
     (e.g. ``/scratch/.../doc/figures/figure_14_page1.png``). Refinalizing must
-    normalize them to doc-relative paths so it never leaks cluster paths and
-    deduplicates against relative ``figures/<name>`` links already in ``old_text``."""
+    normalize verified same-doc paths to doc-relative paths, preserve non-file URIs
+    (including ``data:`` and protocol-relative ``//``), unwrap ``file:///``, and
+    refuse to fabricate dead or cross-document links."""
     doc_name = "fed-abs-fig"
     out_root = tmp_path / "out"
     doc_dir_expected = out_root / doc_name
     local_abs_fig15 = str(doc_dir_expected / "figures" / "figure_15_page1.png")
+    local_custom_subdir = str(doc_dir_expected / "charts" / "custom_p1.png")
     cluster_abs_fig14 = (
         f"/scratch/3179349/fed-full-5870/out/docs/p2k-09/w11/{doc_name}/figures/figure_14_page1.png"
     )
+    file_url_chart = f"file:///scratch/3179349/old-run/{doc_name}/figures/file_url_p1.png"
+    other_doc_fig14 = "/scratch/3179349/old-run/other-doc/figures/figure_14_page1.png"
+    missing_same_doc = f"/scratch/3179349/old-run/{doc_name}/figures/does_not_exist.png"
+    unrelated_abs = "/tmp/unrelated/ghost.png"
+    data_uri = "data:image/png;base64,iVBOR//AA=="
     old_page = (
         "[page 1 failed: unverifiable table — see image]\n\n"
         "Note. Quarterly data.\n\n"
         "![Figure 14](figures/figure_14_page1.png)\n\n"
         f"![Legacy chart](/scratch/3179349/old-run/{doc_name}/figures/chart_p1.png)\n\n"
+        f"![File URL chart]({file_url_chart})\n\n"
+        f"![Custom subdir]({local_custom_subdir})\n\n"
+        f"![Inline data]({data_uri})\n\n"
         "![CDN chart](//cdn.example/chart.png)"
     )
     doc_dir = _make_finished_doc(
@@ -1788,6 +1798,13 @@ def test_preserve_figure_links_relativizes_and_deduplicates_absolute_paths(tmp_p
             },
         ],
     )
+    # Create the real on-disk assets belonging to this doc.
+    (doc_dir / "figures").mkdir(parents=True, exist_ok=True)
+    for fname in ("figure_14_page1.png", "figure_15_page1.png", "chart_p1.png", "file_url_p1.png"):
+        (doc_dir / "figures" / fname).write_bytes(b"PNG")
+    (doc_dir / "charts").mkdir(parents=True, exist_ok=True)
+    (doc_dir / "charts" / "custom_p1.png").write_bytes(b"PNG")
+
     readings = tmp_path / "readings"
     body_note = "Note. Quarterly data."
     _write_reading(
@@ -1817,18 +1834,29 @@ def test_preserve_figure_links_relativizes_and_deduplicates_absolute_paths(tmp_p
     ]["text"]
 
     for label, text in (("page_md", frag_md), ("doc_md", doc_md), ("sidecar", sidecar_text)):
-        # No absolute host or cluster path leaked anywhere in shipped markdown.
         assert "/scratch/" not in text, f"cluster path leaked into {label}: {text}"
         assert str(tmp_path) not in text, f"local absolute path leaked into {label}: {text}"
-        # Existing figure 14 link kept once (deduplicated against absolute figure_refs entry).
         assert text.count("figures/figure_14_page1.png") == 1, f"duplicate in {label}: {text}"
         assert "![Figure 14](figures/figure_14_page1.png)" in text
-        # Un-embedded figure 15 from figure_refs emitted with clean doc-relative path.
         assert "![Figure on page 1](figures/figure_15_page1.png)" in text
-        # Absolute link already in old_text is also normalized to doc-relative.
         assert "![Legacy chart](figures/chart_p1.png)" in text
-        # Protocol-relative URLs are preserved verbatim (never mangled into figures/).
+        assert "![File URL chart](figures/file_url_p1.png)" in text
+        # Non-asset subdir under doc_dir pins doc_dir plumbing through refinalize_document.
+        assert "![Custom subdir](charts/custom_p1.png)" in text
+        # data: URI (containing //) and protocol-relative URL preserved verbatim.
+        assert f"![Inline data]({data_uri})" in text
         assert "![CDN chart](//cdn.example/chart.png)" in text
+
+    # Fail-closed checks: cross-doc path (even with colliding filename), missing same-doc
+    # file, and unrelated absolute path must NOT be fabricated into figures/... links.
+    from socr.refinalize.tables import _normalize_figure_target
+
+    assert _normalize_figure_target(other_doc_fig14, doc_dir=doc_dir) == other_doc_fig14
+    assert _normalize_figure_target(missing_same_doc, doc_dir=doc_dir) == missing_same_doc
+    assert _normalize_figure_target(unrelated_abs, doc_dir=doc_dir) == unrelated_abs
+    assert _normalize_figure_target("./figures/figure_14_page1.png", doc_dir=doc_dir) == (
+        "./figures/figure_14_page1.png"
+    )
 
 
 def test_preserve_figure_links_rewrites_absolute_target_inside_new_body(tmp_path: Path) -> None:
@@ -1859,6 +1887,8 @@ def test_preserve_figure_links_rewrites_absolute_target_inside_new_body(tmp_path
         trust_reasons=["table_unverified_witness"],
         tables_meta={"shipped_text": 1, "verified_text": 0, "unverified_text": 1, "withheld": 0},
     )
+    (doc_dir / "figures").mkdir(parents=True, exist_ok=True)
+    (doc_dir / "figures" / "spliced_chart_p1.png").write_bytes(b"PNG")
     readings = tmp_path / "readings"
     _write_reading(readings, "out_ocria", doc_name, 1, text=_HTML_REAL_TABLE, model="ocria-1")
     _write_reading(
