@@ -1,7 +1,9 @@
 """Tests for ``socr-refinalize-ncfail`` (two-reader recovery for ``native_coverage=FAIL`` pages).
 
-Hermetic: no live provider or ollama. Pins fail-closed invariants, atomic writes, idempotence,
-unrelated-clause preservation, and resume replay allowlist membership.
+Hermetic: no live provider or ollama. Pins fail-closed invariants (native partial-witness anchoring,
+bounded header/footer exemptions, Jaccard gates per bucket, real figure-link preservation,
+failure-mode allowlist & stale-flag cleanup, crash-safe write order & idempotent re-entry,
+real ``UnifiedPipeline.process()`` resume behavior, and resume replay allowlist membership).
 """
 
 from __future__ import annotations
@@ -9,9 +11,14 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import fitz
 import pytest
 
+from socr.core import text_coverage
+from socr.core.config import EngineType, PipelineConfig
 from socr.core.marks import Check, CheckResult, page_unchecked_clause_mark
+from socr.core.providers import PROFILE_QWEN_LOCAL
+from socr.core.result import FailureMode
 from socr.pipeline.orchestrator import UnifiedPipeline
 from socr.refinalize import ncfail
 
@@ -22,8 +29,7 @@ _BROKEN_NATIVE = (
     "> [page 1 unchecked: native_coverage=FAIL; scope=page; "
     "reason=text-like ink on this page has no visible text layer over it]\n\n"
     "II-7\n\n"
-    "l production edged up 0.1 percent in May.\n\n"
-    "Total industria\n\n"
+    "Total industrial production edged up 0.1 percent in May.\n\n"
     "[page 1: uncovered text — see image]\n\n"
     "![Uncovered text page 1 region 1](figures/uncovered_text_p1_r1.png)"
 )
@@ -48,6 +54,21 @@ _LIGHTON_GOOD = (
     "Total industrial production edged up 0.1 percent in May, and manufacturing output rose."
 )
 
+_PROSE_ONLY_NATIVE = (
+    "> [page 1 unchecked: native_coverage=FAIL; scope=page; "
+    "reason=text-like ink on this page has no visible text layer over it]\n\n"
+    "II-7\n\n"
+    "Total industrial production edged up 0.1 percent in May.\n\n"
+    "[page 1: uncovered text — see image]\n\n"
+    "![Uncovered text page 1 region 1](figures/uncovered_text_p1_r1.png)"
+)
+
+_PROSE_ONLY_TEXT = (
+    "Total industrial production edged up 0.1 percent in May, reflecting stronger domestic "
+    "orders across durable goods, machinery, chemicals, and semiconductors during the spring "
+    "expansion across every Federal Reserve district."
+)
+
 
 def _snapshot(root: Path) -> dict[str, bytes]:
     return {
@@ -59,28 +80,46 @@ def _make_run(
     tmp_path: Path,
     *,
     body: str = _BROKEN_NATIVE,
+    status: str = "warning",
+    failure_mode: str = "text_ink_unread",
+    include_coverage_clause: bool = True,
     extra_clauses: list[dict] | None = None,
+    figure_refs: list[dict] | None = None,
+    winning_extras: dict | None = None,
+    sidecar_extras: dict | None = None,
     native_only: bool = False,
     frag_text: str | None = None,
+    doc_md_text: str | None = None,
 ) -> tuple[Path, Path]:
     out = tmp_path / "out"
     doc_dir = out / _DOC
     pages_dir = doc_dir / "pages"
     pages_dir.mkdir(parents=True)
 
-    clauses = [
-        {
-            "check": Check.NATIVE_COVERAGE.value,
-            "result": CheckResult.FAIL.value,
-            "scope": "page",
-            "reason": "text-like ink on this page has no visible text layer over it",
-        },
-        *(extra_clauses or []),
-    ]
-    sidecar = {
+    clauses: list[dict] = []
+    if include_coverage_clause:
+        clauses.append(
+            {
+                "check": Check.NATIVE_COVERAGE.value,
+                "result": CheckResult.FAIL.value,
+                "scope": "page",
+                "reason": "text-like ink on this page has no visible text layer over it",
+            }
+        )
+    clauses.extend(extra_clauses or [])
+    winning = {
         "page_num": 1,
-        "status": "warning",
-        "failure_mode": "text_ink_unread",
+        "text": body,
+        "status": status,
+        "failure_mode": failure_mode,
+        "engine": "native",
+        "audit_passed": False,
+        **(winning_extras or {}),
+    }
+    sidecar: dict = {
+        "page_num": 1,
+        "status": status,
+        "failure_mode": failure_mode,
         "audit_passed": False,
         "terminal": True,
         "engine": "native",
@@ -95,19 +134,19 @@ def _make_run(
                 "reason": "text-like ink on this page has no visible text layer over it",
             }
         ],
-        "winning_output": {
-            "page_num": 1,
-            "text": body,
-            "status": "warning",
-            "failure_mode": "text_ink_unread",
-            "engine": "native",
-            "audit_passed": False,
-        },
-        "audit_events": [{"kind": "text_ink_unread_retained", "engine": "native", "detail": ""}],
+        "winning_output": winning,
+        "audit_events": [
+            {"page_num": 1, "kind": "text_ink_unread_retained", "engine": "native", "detail": ""}
+        ],
+        **(sidecar_extras or {}),
     }
+    if figure_refs is not None:
+        sidecar["figure_refs"] = figure_refs
     (pages_dir / "00001.json").write_text(json.dumps(sidecar, indent=2), encoding="utf-8")
     (pages_dir / "00001.md").write_text(body if frag_text is None else frag_text, encoding="utf-8")
-    (doc_dir / f"{_DOC}.md").write_text(f"## Page 1\n\n{body}\n", encoding="utf-8")
+    (doc_dir / f"{_DOC}.md").write_text(
+        f"## Page 1\n\n{body}\n" if doc_md_text is None else doc_md_text, encoding="utf-8"
+    )
     (doc_dir / "manifest.json").write_text(
         json.dumps({"entries": {"1": {"blob_ref": "old"}}}, indent=2) + "\n", encoding="utf-8"
     )
@@ -119,8 +158,8 @@ def _make_run(
         "checksum": _CHECKSUM,
         "status": "partial",
         "pages_succeeded": 0,
-        "pages_warned": 1,
-        "pages_failed": 0,
+        "pages_warned": 1 if status == "warning" else 0,
+        "pages_failed": 1 if status == "error" else 0,
         **({"native_only": True} if native_only else {}),
     }
     (doc_dir / "metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
@@ -133,6 +172,7 @@ def _make_run(
 def _write_readings(
     tmp_path: Path,
     *,
+    doc: str = _DOC,
     ocria_text: str = _OCRIA_GOOD,
     lighton_text: str = _LIGHTON_GOOD,
     ocria_model: str = "llamaindex/OCRia-1",
@@ -149,14 +189,14 @@ def _write_readings(
         d = rdir / sub
         d.mkdir(parents=True, exist_ok=True)
         rec = {
-            "doc": _DOC,
+            "doc": doc,
             "page": 1,
             "input_checksum": checksum,
             "model": model,
             "finish_reason": fr,
             "text": text,
         }
-        (d / f"{_DOC}__p00001.json").write_text(json.dumps(rec), encoding="utf-8")
+        (d / f"{doc}__p00001.json").write_text(json.dumps(rec), encoding="utf-8")
     return rdir
 
 
@@ -165,8 +205,22 @@ def test_event_kind_is_in_resume_restore_kinds() -> None:
     assert ncfail.NATIVE_COVERAGE_TWO_READER_VERIFIED_KIND in UnifiedPipeline.resume_restore_kinds()
 
 
-def test_dry_run_apply_and_idempotence_on_verified_table_page(tmp_path: Path) -> None:
-    out, doc_dir = _make_run(tmp_path)
+def test_dry_run_apply_idempotence_and_stale_flag_reset_on_verified_table_page(
+    tmp_path: Path,
+) -> None:
+    out, doc_dir = _make_run(
+        tmp_path,
+        winning_extras={
+            "table_disputed": "stale dispute",
+            "table_unverifiable": "stale unv",
+            "table_disputed_values": ["1.2"],
+        },
+        sidecar_extras={
+            "native_table_unverifiable": True,
+            "native_table_structure_failed": True,
+            "scanned_table_evidence_failed": True,
+        },
+    )
     rdir = _write_readings(tmp_path)
     before = _snapshot(out)
 
@@ -190,10 +244,21 @@ def test_dry_run_apply_and_idempotence_on_verified_table_page(tmp_path: Path) ->
     assert sc["failure_mode"] == "none"
     assert sc["audit_passed"] is True
     assert sc["engine"] == "ocria+lighton"
+    assert sc["text_coverage"] == "verified_two_reader"
     assert sc["verdict"]["clauses"] == []
-    assert any(
-        e.get("kind") == ncfail.NATIVE_COVERAGE_TWO_READER_VERIFIED_KIND for e in sc["audit_events"]
-    )
+    # Stale table/native failure flags must be cleared under clean SUCCESS.
+    assert not sc["winning_output"].get("table_disputed")
+    assert not sc["winning_output"].get("table_unverifiable")
+    assert not sc["winning_output"].get("table_disputed_values")
+    assert sc["native_table_unverifiable"] is False
+    assert sc["native_table_structure_failed"] is False
+    assert sc["scanned_table_evidence_failed"] is False
+    verified_evs = [
+        e
+        for e in sc["audit_events"]
+        if e.get("kind") == ncfail.NATIVE_COVERAGE_TWO_READER_VERIFIED_KIND
+    ]
+    assert len(verified_evs) == 1 and verified_evs[0]["page_num"] == 1
 
     meta = json.loads((doc_dir / "metadata.json").read_text(encoding="utf-8"))
     root_meta = json.loads((out / "metadata.json").read_text(encoding="utf-8"))
@@ -207,22 +272,107 @@ def test_dry_run_apply_and_idempotence_on_verified_table_page(tmp_path: Path) ->
     assert _snapshot(out) == after
 
 
+def test_prose_only_bucket_and_failure_mode_without_clause_selection(tmp_path: Path) -> None:
+    """Medium #5: exercises the ``prose_only`` bucket (0 tables) AND selection via
+    ``failure_mode == text_ink_unread`` when ``verdict.clauses`` is empty."""
+    out, doc_dir = _make_run(
+        tmp_path,
+        body=_PROSE_ONLY_NATIVE,
+        failure_mode="text_ink_unread",
+        include_coverage_clause=False,
+    )
+    rdir = _write_readings(
+        tmp_path,
+        ocria_text=f"<page_header><page_number>II-7</page_number></page_header>\n\n{_PROSE_ONLY_TEXT}",
+        lighton_text=f"II-7\n\n{_PROSE_ONLY_TEXT}",
+    )
+
+    res = ncfail.refinalize_document(doc_dir, rdir, apply=True)
+    assert len(res) == 1
+    assert res[0].bucket == "prose_only"
+    assert res[0].outcome == "verified"
+    assert res[0].after_status == "success"
+    sc = json.loads((doc_dir / "pages" / "00001.json").read_text(encoding="utf-8"))
+    assert sc["status"] == "success" and sc["failure_mode"] == "none"
+
+
+def test_bounded_header_exemption_accepts_edge_page_number_and_rejects_body_smuggling(
+    tmp_path: Path,
+) -> None:
+    """Medium #6: valid single-line edge page-number furniture in ``<page_header>`` excuses
+    a matching edge-line number in LightOn, while body data lines or interior numbers wrapped
+    in ``<page_header>`` MUST fail closed."""
+    # Positive: legitimate edge page number II-7 in <page_header> matches LightOn's line 1.
+    out_ok, doc_ok = _make_run(tmp_path / "ok", body=_PROSE_ONLY_NATIVE)
+    rdir_ok = _write_readings(
+        tmp_path / "ok",
+        ocria_text=f"<page_header><page_number>II-7</page_number></page_header>\n\n{_PROSE_ONLY_TEXT}",
+        lighton_text=f"II-7\n\n{_PROSE_ONLY_TEXT}",
+    )
+    res_ok = ncfail.refinalize_document(doc_ok, rdir_ok, apply=True)
+    assert [r.outcome for r in res_ok] == ["verified"]
+
+    # Negative A: OCRia wraps a body data line ("Total households 1,234") in <page_header>.
+    out_a, doc_a = _make_run(tmp_path / "smug_data", body=_PROSE_ONLY_NATIVE)
+    rdir_a = _write_readings(
+        tmp_path / "smug_data",
+        ocria_text=f"<page_header>Total households 1,234</page_header>\n\n{_PROSE_ONLY_TEXT}",
+        lighton_text=f"Total households 1,234\n\n{_PROSE_ONLY_TEXT}",
+    )
+    before_a = _snapshot(out_a)
+    assert [r.outcome for r in ncfail.refinalize_document(doc_a, rdir_a, apply=True)] == [
+        "unresolved"
+    ]
+    assert _snapshot(out_a) == before_a
+
+    # Negative B: OCRia puts "Page 7" in <page_header>, while "7" appears ONLY on an interior
+    # body line of LightOn (outside edge lines) and was dropped from OCRia's body.
+    out_b, doc_b = _make_run(tmp_path / "interior_num", body=_PROSE_ONLY_NATIVE)
+    lighton_lines = (
+        "Lead heading line one\n"
+        "Lead heading line two\n"
+        f"{_PROSE_ONLY_TEXT} Regional surveys counted 7 expansions.\n"
+        "Trailing closing line one\n"
+        "Trailing closing line two"
+    )
+    ocria_lines = (
+        "<page_header>Page 7</page_header>\n\n"
+        "Lead heading line one\n"
+        "Lead heading line two\n"
+        f"{_PROSE_ONLY_TEXT} Regional surveys counted expansions.\n"
+        "Trailing closing line one\n"
+        "Trailing closing line two"
+    )
+    rdir_b = _write_readings(
+        tmp_path / "interior_num", ocria_text=ocria_lines, lighton_text=lighton_lines
+    )
+    before_b = _snapshot(out_b)
+    assert [r.outcome for r in ncfail.refinalize_document(doc_b, rdir_b, apply=True)] == [
+        "unresolved"
+    ]
+    assert _snapshot(out_b) == before_b
+
+
 @pytest.mark.parametrize(
-    ("kwargs", "reason"),
+    ("run_kwargs", "read_kwargs", "reason"),
     [
         (
+            {},
             {"lighton_text": _LIGHTON_GOOD.replace("0.1 percent", "0.9 percent")},
             "prose digit mismatch",
         ),
         (
+            {},
             {"ocria_text": _OCRIA_GOOD.replace("0.1 percent", "0.1 percent (99)")},
             "ocria uncorroborated extra prose digit",
         ),
         (
+            {},
             {"lighton_text": _LIGHTON_GOOD.replace("4.0", "4.8")},
             "table cell disagreement",
         ),
         (
+            {},
             {
                 "lighton_text": (
                     "II-7\n\nTotal industrial production edged up 0.1 percent in May, "
@@ -232,19 +382,63 @@ def test_dry_run_apply_and_idempotence_on_verified_table_page(tmp_path: Path) ->
             "table count mismatch (1 vs 0)",
         ),
         (
+            {},
             {"lighton_model": "Qwen/Qwen3-VL-30B-A3B-Instruct"},
             "same base model family (qwen + ocria)",
         ),
-        ({"checksum": "sha256:wrong"}, "checksum mismatch"),
-        ({"ocria_finish": "length"}, "truncated reading"),
-        ({"ocria_text": "<table><tr><td>unclosed"}, "unclosed markup"),
+        ({}, {"checksum": "sha256:wrong"}, "checksum mismatch"),
+        ({}, {"ocria_finish": "length"}, "truncated reading"),
+        ({}, {"ocria_text": "<table><tr><td>unclosed"}, "unclosed markup"),
+        # Blocking #1: shared omission of native number, native word, or native display math.
+        (
+            {"body": f"{_BROKEN_NATIVE}\n\nFootnote: excludes Alaska 17.4 percent."},
+            {},
+            "shared omission of native number 17.4 by both readers",
+        ),
+        (
+            {"body": f"{_BROKEN_NATIVE}\n\nStrictly confidential memorandum."},
+            {},
+            "shared omission of native 4+-letter word by both readers",
+        ),
+        (
+            {"body": f"{_BROKEN_NATIVE}\n\n$$y_t = \\alpha + \\beta x_t$$"},
+            {},
+            "shared omission of native display math block by both readers",
+        ),
+        # Medium #5: Jaccard thresholds pinned per bucket.
+        (
+            {},
+            {
+                "ocria_text": _OCRIA_GOOD.replace(
+                    "and manufacturing output rose.",
+                    "while domestic factory shipments expanded rapidly across regions.",
+                ),
+                "lighton_text": _LIGHTON_GOOD.replace(
+                    "and manufacturing output rose.",
+                    "and commercial construction inventories declined modestly.",
+                ),
+            },
+            "with_table low prose Jaccard (< 0.85)",
+        ),
+        (
+            {"body": _PROSE_ONLY_NATIVE},
+            {
+                # 18 shared words, 3 differing words -> Jaccard = 18/21 = 0.857 (between 0.85 and 0.90)
+                "ocria_text": (
+                    "<page_header><page_number>II-7</page_number></page_header>\n\n"
+                    f"{_PROSE_ONLY_TEXT} Alpha beta."
+                ),
+                "lighton_text": f"II-7\n\n{_PROSE_ONLY_TEXT} Gamma.",
+            },
+            "prose_only Jaccard between 0.85 and 0.90 (< MIN_PROSE_JACCARD_PROSE_ONLY)",
+        ),
     ],
 )
 def test_fail_closed_rejections_leave_output_untouched(
-    tmp_path: Path, kwargs: dict, reason: str
+    tmp_path: Path, run_kwargs: dict, read_kwargs: dict, reason: str
 ) -> None:
-    out, doc_dir = _make_run(tmp_path)
-    rdir = _write_readings(tmp_path, **kwargs)
+    out, doc_dir = _make_run(tmp_path, **run_kwargs)
+    rdir = _write_readings(tmp_path, **read_kwargs)
     before = _snapshot(out)
 
     res = ncfail.refinalize_document(doc_dir, rdir, apply=True)
@@ -252,7 +446,107 @@ def test_fail_closed_rejections_leave_output_untouched(
     assert _snapshot(out) == before
 
 
-def test_preserves_unrelated_verdict_clause_and_never_restamps_success(tmp_path: Path) -> None:
+def test_preserves_real_figure_links_while_removing_only_uncovered_crops(tmp_path: Path) -> None:
+    """Blocking #2 + cubic P1: replacing an ncfail page removes ONLY ``uncovered_text_pN_rM.png``
+    crops; real figure/chart links from ``old_text`` and ``figure_refs`` survive with doc-relative
+    paths and non-orphaned ``figure_refs``."""
+    abs_fig2 = f"/scratch/3179349/run/{_DOC}/figures/figure_2_page1.png"
+    body_with_real_chart = (
+        f"{_BROKEN_NATIVE}\n\n"
+        "![Figure 1: Yields](figures/figure_1_page1.png)\n\n"
+        "![Chart crop](figures/chart_region_p1_1.png)"
+    )
+    out, doc_dir = _make_run(
+        tmp_path,
+        body=body_with_real_chart,
+        figure_refs=[
+            {
+                "figure_num": 1,
+                "page_num": 1,
+                "caption": "Figure 1: Yields",
+                "image_path": "figures/figure_1_page1.png",
+            },
+            {
+                "figure_num": 2,
+                "page_num": 1,
+                "caption": "Figure 2: Spreads",
+                "image_path": abs_fig2,
+            },
+            {
+                "figure_num": 99,
+                "page_num": 1,
+                "caption": "Uncovered",
+                "image_path": "figures/uncovered_text_p1_r1.png",
+            },
+        ],
+    )
+    (doc_dir / "figures").mkdir(parents=True, exist_ok=True)
+    for fn in ("figure_1_page1.png", "figure_2_page1.png", "chart_region_p1_1.png"):
+        (doc_dir / "figures" / fn).write_bytes(b"PNG")
+
+    rdir = _write_readings(tmp_path)
+    res = ncfail.refinalize_document(doc_dir, rdir, apply=True)
+    assert [r.outcome for r in res] == ["verified"]
+
+    frag = (doc_dir / "pages" / "00001.md").read_text(encoding="utf-8")
+    doc_md = (doc_dir / f"{_DOC}.md").read_text(encoding="utf-8")
+    sc = json.loads((doc_dir / "pages" / "00001.json").read_text(encoding="utf-8"))
+    for label, text in (
+        ("frag", frag),
+        ("doc_md", doc_md),
+        ("sidecar", sc["winning_output"]["text"]),
+    ):
+        assert "uncovered_text_p1_r1.png" not in text, f"uncovered crop leaked in {label}"
+        assert "/scratch/" not in text, f"cluster path leaked in {label}"
+        assert "![Figure 1: Yields](figures/figure_1_page1.png)" in text, (
+            f"chart 1 dropped in {label}"
+        )
+        assert "![Chart crop](figures/chart_region_p1_1.png)" in text, (
+            f"chart crop dropped in {label}"
+        )
+        assert "![Figure 2: Spreads](figures/figure_2_page1.png)" in text, (
+            f"figure_refs 2 dropped in {label}"
+        )
+    # Uncovered crop entry removed from figure_refs; real figure refs preserved.
+    kept_paths = [r["image_path"] for r in sc["figure_refs"]]
+    assert "figures/figure_1_page1.png" in kept_paths
+    assert abs_fig2 in kept_paths
+    assert "figures/uncovered_text_p1_r1.png" not in kept_paths
+
+
+@pytest.mark.parametrize(
+    ("bad_fm", "expected_fm"),
+    [
+        ("truncated", "truncated"),
+        ("witness_disagrees", "witness_disagrees"),
+        ("bogus_unknown_mode", "audit_failed"),
+    ],
+)
+def test_non_allowlisted_failure_modes_are_never_restamped_success(
+    tmp_path: Path, bad_fm: str, expected_fm: str
+) -> None:
+    """Blocking #3: non-allowlisted or unrecognized ``failure_mode`` with no other clause must
+    NEVER be restamped ``success`` / ``none``."""
+    out, doc_dir = _make_run(tmp_path, status="warning", failure_mode=bad_fm)
+    rdir = _write_readings(tmp_path)
+
+    res = ncfail.refinalize_document(doc_dir, rdir, apply=True)
+    assert [r.outcome for r in res] == ["verified"]
+    assert res[0].after_status == "warning"
+
+    sc = json.loads((doc_dir / "pages" / "00001.json").read_text(encoding="utf-8"))
+    assert sc["status"] == "warning"
+    assert sc["failure_mode"] == expected_fm
+    assert sc["audit_passed"] is False
+    meta = json.loads((doc_dir / "metadata.json").read_text(encoding="utf-8"))
+    assert meta["status"] == "partial"
+
+
+def test_preserves_unrelated_verdict_clause_and_clears_stale_text_ink_unread_fm(
+    tmp_path: Path,
+) -> None:
+    """Blocking #3: when another clause survives, page stays WARNING / partial and MUST NOT
+    leave stale ``failure_mode=text_ink_unread`` next to ``text_coverage=verified_two_reader``."""
     fig_clause = {
         "check": Check.FIGURE_TEXT.value,
         "result": CheckResult.UNKNOWN.value,
@@ -277,20 +571,205 @@ def test_preserves_unrelated_verdict_clause_and_never_restamps_success(tmp_path:
     sc = json.loads((doc_dir / "pages" / "00001.json").read_text(encoding="utf-8"))
     assert sc["status"] == "warning"
     assert sc["audit_passed"] is False
+    assert sc["text_coverage"] == "verified_two_reader"
+    assert sc["failure_mode"] != FailureMode.TEXT_INK_UNREAD.value
     assert [c["check"] for c in sc["verdict"]["clauses"]] == [Check.FIGURE_TEXT.value]
     meta = json.loads((doc_dir / "metadata.json").read_text(encoding="utf-8"))
     assert meta["status"] == "partial"
 
 
-def test_skips_native_only_and_fragment_mismatch(tmp_path: Path) -> None:
+@pytest.mark.parametrize("fail_target", ["manifest.json", "audit_log.json"])
+def test_crash_mid_apply_keeps_old_sidecar_and_rerun_recovers_cleanly(
+    tmp_path: Path, monkeypatch, fail_target: str
+) -> None:
+    """Blocking #4 + cubic P2: a crash after fragment/doc.md writes and before sidecar commit
+    leaves the old unverified sidecar intact, returns CLI exit 1, and a subsequent ``--apply``
+    recovers cleanly (idempotent fragment + doc.md swap, deduplicated audit_log)."""
+    out, doc_dir = _make_run(tmp_path)
+    rdir = _write_readings(tmp_path)
+    old_sidecar_bytes = (doc_dir / "pages" / "00001.json").read_bytes()
+
+    real_write_json = ncfail.write_json
+
+    def failing_write_json(path: Path, data: dict) -> None:
+        if path.name == fail_target:
+            raise OSError(f"simulated crash writing {fail_target}")
+        real_write_json(path, data)
+
+    with monkeypatch.context() as m:
+        m.setattr(ncfail, "write_json", failing_write_json)
+        rc = ncfail.main([str(out), "--readings-dir", str(rdir), "--apply"])
+    assert rc == 1, "mid-apply crash must fail the CLI"
+
+    # Sidecar MUST still be the old unverified one (not committed as verified).
+    assert (doc_dir / "pages" / "00001.json").read_bytes() == old_sidecar_bytes
+    # Fragment and doc.md already hold the new text.
+    assert "| Total business | 4.0 | 2.5 |" in (doc_dir / "pages" / "00001.md").read_text()
+    assert "| Total business | 4.0 | 2.5 |" in (doc_dir / f"{_DOC}.md").read_text()
+
+    # Rerun without the fault: must recover cleanly instead of wedging!
+    assert ncfail.main([str(out), "--readings-dir", str(rdir), "--apply"]) == 0
+    sc = json.loads((doc_dir / "pages" / "00001.json").read_text(encoding="utf-8"))
+    assert sc["status"] == "success" and sc["audit_passed"] is True
+    alog = json.loads((doc_dir / "audit_log.json").read_text(encoding="utf-8"))
+    v_evs = [
+        e
+        for e in alog["events"]
+        if e.get("kind") == ncfail.NATIVE_COVERAGE_TWO_READER_VERIFIED_KIND
+    ]
+    assert len(v_evs) == 1, f"crash recovery must not duplicate audit_log events: {v_evs}"
+
+
+def test_genuine_fragment_mismatch_fails_loud_with_exit_1_and_skips_native_only(
+    tmp_path: Path,
+) -> None:
+    """Blocking #4: a genuinely diverged fragment raises and fails the doc (exit 1), rather
+    than silently counting a skip and exiting 0; ``--native-only`` docs remain skipped cleanly."""
     out1, doc1 = _make_run(tmp_path / "no", native_only=True)
     rdir1 = _write_readings(tmp_path / "no")
     before1 = _snapshot(out1)
     assert ncfail.refinalize_document(doc1, rdir1, apply=True) == []
     assert _snapshot(out1) == before1
 
-    out2, doc2 = _make_run(tmp_path / "fm", frag_text="diverged fragment")
+    out2, doc2 = _make_run(tmp_path / "fm", frag_text="diverged unrelated fragment")
     rdir2 = _write_readings(tmp_path / "fm")
     before2 = _snapshot(out2)
-    assert ncfail.refinalize_document(doc2, rdir2, apply=True) == []
+    with pytest.raises(RuntimeError, match="fragment does not match sidecar text"):
+        ncfail.refinalize_document(doc2, rdir2, apply=True)
+    assert ncfail.main([str(out2), "--readings-dir", str(rdir2), "--apply"]) == 1
     assert _snapshot(out2) == before2
+
+
+def test_real_process_resume_preserves_verified_status_verdict_and_text_coverage(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Medium #7: drive a real ``UnifiedPipeline.process()`` run that emits a genuine
+    ``native_coverage=FAIL`` / ``text_ink_unread_retained`` page, apply
+    ``socr-refinalize-ncfail --apply``, then run a real ``UnifiedPipeline.process()`` resume
+    over the same PDF (with text coverage still flagging page 1) and assert page 1 keeps
+    ``status=success``, ``verdict.clauses=[]``, ``text_coverage=verified_two_reader``, and
+    replays ``native_coverage_two_reader_verified`` without regressing."""
+    pdf = tmp_path / "fed_resume.pdf"
+    doc = fitz.open()
+    p1 = doc.new_page(width=612, height=792)
+    p1.insert_text(
+        (72, 72),
+        "Total industrial production edged up 0.1 percent in May.",
+        fontname="helv",
+        fontsize=11,
+    )
+    p2 = doc.new_page(width=612, height=792)
+    p2.insert_text(
+        (72, 72),
+        "Second page clean native narrative with no uncovered ink.",
+        fontname="helv",
+        fontsize=11,
+    )
+    doc.save(pdf)
+    doc.close()
+
+    flagged_region = text_coverage.CoverageRegion(
+        pdf=(72.0, 200.0, 400.0, 320.0),
+        px=(150, 400, 800, 650),
+        glyphs=42,
+        band="body",
+        kind="text",
+    )
+
+    def fake_coverage(fdoc, *, group: bool = True):
+        return [
+            text_coverage.CoveragePage(verdict="flagged", regions=[flagged_region]),
+            text_coverage.CoveragePage(verdict="passed", ink_fully_accounted=True),
+        ]
+
+    monkeypatch.setattr(text_coverage, "coverage_for_document", fake_coverage)
+
+    out = tmp_path / "out"
+
+    def make_pipe() -> UnifiedPipeline:
+        cfg = PipelineConfig(
+            agentic=True,
+            quiet=True,
+            primary_engine=EngineType.QWEN,
+            local_engine=EngineType.QWEN,
+            enabled_engines=[EngineType.QWEN],
+            native_first=True,
+            judge_backend="heuristic",
+            dual_pass_tables=False,
+            detect_equations=False,
+            save_figures=False,
+        )
+        pipe = UnifiedPipeline(cfg)
+        pipe._available_engines_for_agentic = lambda: [PROFILE_QWEN_LOCAL]
+        pipe._resolve_judge_model = lambda *a, **k: ""
+        pipe._resolve_crop_vlm_model = lambda: None
+        return pipe
+
+    # Run 1: produces a real terminal native_coverage=FAIL / text_ink_unread_retained page 1.
+    make_pipe().process(pdf, output_dir=out)
+    doc_dir = out / pdf.stem
+    sc1_before = json.loads((doc_dir / "pages" / "00001.json").read_text(encoding="utf-8"))
+    assert sc1_before["status"] == "warning"
+    assert sc1_before["failure_mode"] == FailureMode.TEXT_INK_UNREAD.value
+    assert sc1_before["text_coverage"] == "flagged"
+    assert any(
+        c.get("check") == Check.NATIVE_COVERAGE.value and c.get("result") == CheckResult.FAIL.value
+        for c in sc1_before["verdict"]["clauses"]
+    )
+    assert any(e.get("kind") == "text_ink_unread_retained" for e in sc1_before["audit_events"])
+
+    # Apply socr-refinalize-ncfail on page 1 using the real checksum from Run 1.
+    real_checksum = sc1_before["input_checksum"]
+    rdir = _write_readings(
+        tmp_path,
+        doc=pdf.stem,
+        checksum=real_checksum,
+        ocria_text=_PROSE_ONLY_TEXT,
+        lighton_text=_PROSE_ONLY_TEXT,
+    )
+    applied = ncfail.refinalize_document(doc_dir, rdir, apply=True)
+    assert len(applied) == 1 and applied[0].outcome == "verified"
+
+    sc1_mid = json.loads((doc_dir / "pages" / "00001.json").read_text(encoding="utf-8"))
+    assert sc1_mid["status"] == "success"
+    assert sc1_mid["text_coverage"] == "verified_two_reader"
+    assert any(e.get("kind") == "text_ink_unread_retained" for e in sc1_mid["audit_events"])
+
+    # Force a real partial-doc resume (remove RootIndex + page 2 sidecar so process()
+    # cannot short-circuit at RootIndex and MUST re-enter _phase_agentic ->
+    # _load_terminal_page(page 1) -> _restore_terminal_page_state -> _phase_assemble).
+    (doc_dir / "pages" / "00002.json").unlink()
+    root_meta_path = out / "metadata.json"
+    if root_meta_path.is_file():
+        root_meta_path.unlink()
+
+    # Run 2: resume over the same PDF while coverage_for_document STILL flags page 1!
+    resumed_result = make_pipe().process(pdf, output_dir=out)
+    assert (doc_dir / "pages" / "00002.json").is_file(), "Run 2 must have re-run assemble"
+
+    sc1_after = json.loads((doc_dir / "pages" / "00001.json").read_text(encoding="utf-8"))
+    frag1_after = (doc_dir / "pages" / "00001.md").read_text(encoding="utf-8")
+    alog_after = json.loads((doc_dir / "audit_log.json").read_text(encoding="utf-8"))
+
+    assert sc1_after["status"] == "success"
+    assert sc1_after["failure_mode"] == "none"
+    assert sc1_after["audit_passed"] is True
+    assert sc1_after["verdict"]["clauses"] == [], "verdict must not regress to native_coverage=FAIL"
+    assert sc1_after["text_coverage"] == "verified_two_reader", (
+        "assemble re-flush must not overwrite verified_two_reader back to flagged"
+    )
+    assert any(
+        e.get("kind") == ncfail.NATIVE_COVERAGE_TWO_READER_VERIFIED_KIND
+        for e in sc1_after["audit_events"]
+    )
+    assert any(
+        e.get("kind") == ncfail.NATIVE_COVERAGE_TWO_READER_VERIFIED_KIND
+        for e in alog_after.get("events", [])
+    )
+    assert not any(
+        e.get("kind") == "text_ink_unread_retained" and e.get("page_num") == 1
+        for e in alog_after.get("events", [])
+    )
+    assert "native_coverage=FAIL" not in frag1_after
+    assert _PROSE_ONLY_TEXT in frag1_after
+    assert resumed_result.status.value == "success"

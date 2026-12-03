@@ -11,18 +11,25 @@ Safety invariants (fail closed):
   * Strict identity & independence: every reading must carry a non-empty ``input_checksum``
     matching the page/document, match ``doc`` and ``page``, come from two distinct model families,
     not be truncated (``finish_reason == "length"``), and have closed markup.
-  * Strict two-reader consensus:
+  * Strict two-reader consensus + native partial-witness anchoring:
     - Equal parsed table count (blocks multi-panel charts where one reader hallucinates tables).
     - Strict bidirectional table agreement when tables are present.
-    - Zero uncorroborated or dropped prose numbers (allowing only numbers stripped inside
-      ``<page_header>`` / ``<page_footer>`` tags).
+    - Native partial-witness preservation (``old_native ⊆ replacement``): every display math block,
+      number, and 4+-letter word in the old non-banner text must survive in the replacement (only
+      verified running headers/footers on edge lines may be accounted for by stripped furniture),
+      blocking shared omissions by both vision readers.
+    - Zero uncorroborated or dropped prose numbers between the two readers (header/footer number
+      exemption is strictly bounded to validated running furniture AND edge lines of LightOn).
     - High prose word overlap (``MIN_PROSE_JACCARD_WITH_TABLE`` / ``MIN_PROSE_JACCARD_PROSE_ONLY``).
-  * Preserves unrelated verdict clauses & banners: clears only ``native_coverage``; never restamps
-    ``success`` when any other ``FAIL`` or ``UNKNOWN`` verdict clause remains.
+  * Preserves real figure/chart links & unrelated verdict clauses/failure modes: strips only
+    ``figures/uncovered_text_p<N>_r<M>.png`` crops and ``native_coverage`` clauses; preserves all
+    real figure links (normalized to doc-relative paths) and never restamps ``success`` over any
+    surviving ``FAIL``/``UNKNOWN`` clause or non-allowlisted/unrecognized ``failure_mode``.
   * ``--native-only`` runs are skipped untouched.
-  * Crash-safe atomic write order: validates fragments and document ``.md`` before writing; writes
-    fragments -> doc ``.md`` -> cache + manifest -> ``audit_log.json`` -> provenance log ->
-    sidecars (commit point) -> ``metadata.json`` + root index.
+  * Crash-safe atomic write order & idempotent re-entry: accepts ``old_frag in (old_text, new_text)``
+    and raises (failing the doc with CLI exit 1) on genuine divergence; writes fragments -> doc.md
+    -> cache + manifest -> ``audit_log.json`` (deduplicated) -> provenance log -> sidecars (commit
+    point) -> ``metadata.json`` + root index.
   * Idempotent: pages already carrying ``native_coverage_two_reader_verified`` are skipped.
 """
 
@@ -32,29 +39,41 @@ import argparse
 import re
 import sys
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from socr.core.cache import BlobStore
-from socr.core.marks import Check, CheckResult, parse_canonical_mark
+from socr.core.manifest import apply_verdict_marks
+from socr.core.marks import Check, CheckResult, SOCR_MARKER_RE, parse_canonical_mark
 from socr.core.page_files import (
     page_blob_key,
     page_sidecar_paths,
     socr_source_digest,
     socr_version,
 )
-from socr.core.result import PageOutput
+from socr.core.result import FailureMode, PageOutput, PageStatus
+from socr.core.state import PageState
+from socr.core.verdict import PageVerdict, VerdictClause, published_audit_passed
 from socr.refinalize import read_json, recount_tables, write_json, write_text
 from socr.refinalize.tables import (
+    _FURNITURE_EDGE_LINE_COUNT,
+    _IMAGE_REF_RE,
+    _MATH_BLOCK_RE,
     _WORD_RE,
     _bi_agree,
     _clean_reading_for_ship,
+    _doc_running_furniture_pages,
+    _edge_lines,
     _extract_non_table_text,
     _is_native_only_document,
+    _is_socr_scaffolding_line,
     _iter_doc_dirs,
     _load_reader_json,
     _models_independent,
+    _parse_failure_mode,
+    _parse_page_status,
+    _safe_stripped_furniture_text,
     _strip_synthetic_vlm_images,
     _swap_page_in_doc_md,
 )
@@ -77,7 +96,25 @@ LOG_NAME: str = "refinalized_ncfail.json"
 MIN_PROSE_JACCARD_WITH_TABLE: float = 0.85
 MIN_PROSE_JACCARD_PROSE_ONLY: float = 0.90
 
-_HEADER_TAG_RE = re.compile(r"<page_(?:header|footer)>(.*?)</page_(?:header|footer)>", re.S | re.I)
+#: Failure modes that strictly represent native text-coverage failure that full-page two-reader
+#: consensus resolves. Any other failure mode (``truncated``, ``witness_disagrees``,
+#: ``hallucination``, unrecognized strings, etc.) fails closed and is NEVER restamped ``success``.
+_NCFAIL_FAILURE_MODES: frozenset[FailureMode] = frozenset(
+    {
+        FailureMode.NONE,
+        FailureMode.TEXT_INK_UNREAD,
+        FailureMode.NATIVE_TEXT_SHREDDED,
+        FailureMode.INVISIBLE_SCAN_UNREAD,
+    }
+)
+
+_ASSET_SUBDIRS = ("figures", "equations")
+_URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+_FAILED_TABLE_IMG_RE = re.compile(r"figures/failed_table_p\d+\.png$", re.IGNORECASE)
+
+
+def _uncovered_text_img_re(page_num: int) -> re.Pattern[str]:
+    return re.compile(rf"figures/uncovered_text_p{page_num}_r\d+\.png$", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -100,7 +137,7 @@ def selects_ncfail(sidecar: dict) -> bool:
     for ev in sidecar.get("audit_events") or ():
         if isinstance(ev, dict) and ev.get("kind") == NATIVE_COVERAGE_TWO_READER_VERIFIED_KIND:
             return False
-    if sidecar.get("failure_mode") == "text_ink_unread":
+    if sidecar.get("failure_mode") == FailureMode.TEXT_INK_UNREAD.value:
         return True
     for cl in (sidecar.get("verdict") or {}).get("clauses") or ():
         if (
@@ -139,19 +176,224 @@ def _valid_page_reading(
     return True, raw, norm, model
 
 
+def _extract_old_page_content(old_text: str, page_num: int) -> str:
+    """Return all document content (prose, footnotes, equations, native tables) from *old_text*
+    outside socr banners, markers, and markdown image references."""
+    cleaned = _IMAGE_REF_RE.sub("", old_text)
+    cleaned = re.sub(
+        rf"\[page image\]\(figures/failed_table_p{page_num}\.png\)",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = SOCR_MARKER_RE.sub("", cleaned)
+    kept: list[str] = []
+    for line in cleaned.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if parse_canonical_mark(s, page_num) is not None:
+            continue
+        if _is_socr_scaffolding_line(s, page_num):
+            continue
+        kept.append(s)
+    return "\n".join(kept)
+
+
+def _native_content_survives(
+    old_text: str,
+    new_body: str,
+    ship_raw_unfenced: str,
+    page_num: int,
+    *,
+    running_furniture_pages: dict[str, frozenset[int]] | None = None,
+) -> bool:
+    """Partial-witness anchor (``old_native ⊆ replacement``): blocks shared omissions where both
+    vision readers drop a footnote, sidebar, equation, number, or word already present in the
+    old native text layer."""
+    old_content = _extract_old_page_content(old_text, page_num)
+    if not old_content.strip():
+        return True
+
+    new_compact = re.sub(r"\s+", "", new_body)
+    for m in _MATH_BLOCK_RE.finditer(old_content):
+        if re.sub(r"\s+", "", m.group(0)) not in new_compact:
+            return False
+
+    old_lines = [ln for ln in old_content.splitlines() if ln.strip()]
+    if len(old_lines) > 2 * _FURNITURE_EDGE_LINE_COUNT:
+        interior = "\n".join(old_lines[_FURNITURE_EDGE_LINE_COUNT:-_FURNITURE_EDGE_LINE_COUNT])
+        body_nums = Counter(row_numbers(new_body))
+        for num, cnt in Counter(row_numbers(interior)).items():
+            if body_nums.get(num, 0) < cnt:
+                return False
+        body_words = Counter(w.lower() for w in _WORD_RE.findall(new_body))
+        for w, cnt in Counter(w.lower() for w in _WORD_RE.findall(interior)).items():
+            if body_words.get(w, 0) < cnt:
+                return False
+
+    safe_furn = _safe_stripped_furniture_text(
+        ship_raw_unfenced,
+        old_prose=old_content,
+        page_num=page_num,
+        running_furniture_pages=running_furniture_pages,
+    )
+    survival_corpus = f"{new_body}\n{safe_furn}" if safe_furn else new_body
+    new_all_nums = Counter(row_numbers(survival_corpus))
+    for num, cnt in Counter(row_numbers(old_content)).items():
+        if new_all_nums.get(num, 0) < cnt:
+            return False
+    new_all_words = Counter(w.lower() for w in _WORD_RE.findall(survival_corpus))
+    for w, cnt in Counter(w.lower() for w in _WORD_RE.findall(old_content)).items():
+        if new_all_words.get(w, 0) < cnt:
+            return False
+    return True
+
+
+def _normalize_asset_target(raw_path: str, doc_dir: Path | None = None) -> str:
+    """Normalize an image/asset target to a doc-relative POSIX path without fabricating links."""
+    raw = raw_path.strip()
+    if not raw:
+        return ""
+    if raw.startswith("//"):
+        return raw
+    if raw.lower().startswith("file://"):
+        from urllib.parse import unquote, urlparse
+
+        parsed = urlparse(raw)
+        if parsed.netloc not in ("", "localhost") or not parsed.path:
+            return raw
+        candidate_raw = unquote(parsed.path)
+    elif _URI_SCHEME_RE.match(raw):
+        return raw
+    else:
+        candidate_raw = raw
+
+    p = Path(candidate_raw)
+    if not p.is_absolute():
+        return raw
+
+    if doc_dir is not None:
+        for candidate, base in ((p, doc_dir), (p.resolve(), doc_dir.resolve())):
+            try:
+                return candidate.relative_to(base).as_posix()
+            except ValueError:
+                continue
+
+    parts = p.parts
+    for idx in range(len(parts) - 2, -1, -1):
+        if parts[idx] in _ASSET_SUBDIRS:
+            rel = Path(*parts[idx:]).as_posix()
+            if doc_dir is not None:
+                parent_name = parts[idx - 1] if idx > 0 else ""
+                if parent_name != doc_dir.name or not (doc_dir / rel).is_file():
+                    return raw
+            return rel
+
+    if doc_dir is not None and (doc_dir / "figures" / p.name).is_file():
+        return f"figures/{p.name}"
+    return raw
+
+
+def _preserve_non_uncovered_figure_links(
+    new_body: str,
+    old_text: str,
+    sidecar: dict,
+    *,
+    keep_failed_table_image: bool,
+    doc_dir: Path | None = None,
+) -> str:
+    """Preserve real figure/chart/equation links from *old_text* and ``sidecar["figure_refs"]``,
+    removing only this page's retired ``uncovered_text_p<N>_r<M>.png`` crops."""
+    from socr.figures.chart_regions import unresolved_placement_prefix
+
+    page_num = sidecar.get("page_num", "")
+    try:
+        pn_int: int | None = int(page_num)
+    except (TypeError, ValueError):
+        pn_int = None
+    uncovered_re = _uncovered_text_img_re(pn_int) if pn_int is not None else None
+
+    def _rewrite_body_image(match: re.Match[str]) -> str:
+        raw_target = match.group(2).strip()
+        target = _normalize_asset_target(raw_target, doc_dir=doc_dir)
+        if not target or target == raw_target:
+            return match.group(0)
+        return f"![{match.group(1)}]({target})"
+
+    new_body = _IMAGE_REF_RE.sub(_rewrite_body_image, new_body)
+    existing_targets = {
+        _normalize_asset_target(m.group(2), doc_dir=doc_dir)
+        for m in _IMAGE_REF_RE.finditer(new_body)
+    }
+    to_append: list[str] = []
+
+    if pn_int is not None:
+        placement_pfx = unresolved_placement_prefix(pn_int)
+        for line in old_text.splitlines():
+            s = line.strip()
+            if s.startswith(placement_pfx) and placement_pfx not in new_body:
+                to_append.append(s)
+                break
+
+    for match in _IMAGE_REF_RE.finditer(old_text):
+        full_md = match.group(0)
+        raw_target = match.group(2).strip()
+        target = _normalize_asset_target(raw_target, doc_dir=doc_dir)
+        if not target or target in existing_targets:
+            continue
+        if uncovered_re is not None and uncovered_re.search(target):
+            continue
+        if _FAILED_TABLE_IMG_RE.search(target):
+            if not keep_failed_table_image:
+                continue
+            full_md = f"![Page {page_num} image]({target})"
+        elif target != raw_target:
+            full_md = f"![{match.group(1)}]({target})"
+        existing_targets.add(target)
+        to_append.append(full_md)
+
+    for ref in sidecar.get("figure_refs") or []:
+        if not isinstance(ref, dict):
+            continue
+        raw_rel = str(ref.get("path") or ref.get("rel_path") or ref.get("image_path") or "").strip()
+        rel = _normalize_asset_target(raw_rel, doc_dir=doc_dir)
+        if not rel or rel in existing_targets:
+            continue
+        if uncovered_re is not None and uncovered_re.search(rel):
+            continue
+        if _FAILED_TABLE_IMG_RE.search(rel):
+            if not keep_failed_table_image:
+                continue
+            caption = f"Page {page_num} image"
+        else:
+            raw_caption = str(
+                ref.get("caption") or ref.get("description") or f"Figure on page {page_num}"
+            ).strip()
+            caption = " ".join(raw_caption.split()).replace("[", "\\[").replace("]", "\\]")
+        existing_targets.add(rel)
+        to_append.append(f"![{caption}]({rel})")
+
+    if not to_append:
+        return new_body
+    return new_body.rstrip() + "\n\n" + "\n\n".join(to_append)
+
+
 def verify_ncfail_page(
     doc_name: str,
     page_num: int,
     checksum: str,
     readings_dir: Path,
     *,
+    old_text: str = "",
     rel_doc: str = "",
+    running_furniture_pages: dict[str, frozenset[int]] | None = None,
 ) -> dict[str, Any] | None:
     """Verify two independent vision readings (``ocria`` + ``lighton``) for a full page.
 
     Returns the verified replacement payload dict, or ``None`` (fail closed) on any missing
-    reading, model-family collision, table-count mismatch, table cell disagreement, prose number
-    mismatch, or low prose overlap.
+    reading, model-family collision, table-count mismatch, table cell disagreement, shared
+    omission relative to *old_text*, prose number mismatch, or low prose overlap.
     """
     rec_o = _load_reader_json(readings_dir, "ocria", doc_name, page_num, rel_doc=rel_doc)
     rec_l = _load_reader_json(readings_dir, "lighton", doc_name, page_num, rel_doc=rel_doc)
@@ -177,21 +419,46 @@ def verify_ncfail_page(
     if not body_o or not body_l:
         return None
 
+    unfenced_o, _ = unfenced_if_closed(raw_o)
+
+    # 0. Partial-witness anchor: every math block, number, and 4+-letter word in the old
+    #    non-banner native text must survive in the replacement (blocks shared omissions).
+    if old_text and not _native_content_survives(
+        old_text,
+        body_o,
+        unfenced_o,
+        page_num,
+        running_furniture_pages=running_furniture_pages,
+    ):
+        return None
+
     prose_o = _extract_non_table_text(body_o, page_num)
     prose_l = _extract_non_table_text(body_l, page_num)
-    hdr_text = " ".join(_HEADER_TAG_RE.findall(unfenced_if_closed(raw_o)[0]))
     nums_o = Counter(row_numbers(prose_o))
-    nums_o_with_hdr = Counter(row_numbers(f"{prose_o}\n{hdr_text}"))
     nums_l = Counter(row_numbers(prose_l))
+
+    # Bounded running header/footer exemption: only validated single-line furniture stripped
+    # from OCRia AND matching an edge line of LightOn's prose may excuse a LightOn number.
+    safe_hdr = _safe_stripped_furniture_text(
+        unfenced_o,
+        old_prose=prose_l,
+        page_num=page_num,
+        running_furniture_pages=running_furniture_pages,
+    )
+    nums_hdr = Counter(row_numbers(safe_hdr))
+    nums_l_edge = Counter(row_numbers("\n".join(_edge_lines(prose_l))))
 
     # 1. Zero uncorroborated prose numbers in shipped OCRia body.
     for num, cnt in nums_o.items():
         if nums_l.get(num, 0) < cnt:
             return None
-    # 2. Zero dropped prose numbers from LightOn (allowing stripped running header/footer tags).
+    # 2. Zero dropped prose numbers from LightOn (allowing only bounded edge-line furniture).
     for num, cnt in nums_l.items():
-        if nums_o_with_hdr.get(num, 0) < cnt:
-            return None
+        shortfall = cnt - nums_o.get(num, 0)
+        if shortfall > 0:
+            allowed = min(nums_hdr.get(num, 0), nums_l_edge.get(num, 0))
+            if shortfall > allowed:
+                return None
 
     # 3. Prose word overlap gate.
     w_o = {w.lower() for w in _WORD_RE.findall(prose_o)}
@@ -211,46 +478,153 @@ def verify_ncfail_page(
     }
 
 
-def _rebuild_sidecar(sc: dict, match: dict[str, Any]) -> tuple[dict, str, dict]:
-    pn = int(sc["page_num"])
-    old_clauses = list((sc.get("verdict") or {}).get("clauses") or [])
-    kept_clauses = [
+def _surviving_non_coverage_clauses(sidecar: dict) -> list[VerdictClause]:
+    """Return every non-``native_coverage`` FAIL/UNKNOWN clause from *sidecar*'s verdict."""
+    verdict = PageVerdict.from_dict(sidecar.get("verdict") or {})
+    return [
         c
-        for c in old_clauses
-        if not (isinstance(c, dict) and c.get("check") == Check.NATIVE_COVERAGE.value)
+        for c in verdict.clauses
+        if c.check is not Check.NATIVE_COVERAGE
+        and c.result in (CheckResult.FAIL, CheckResult.UNKNOWN)
     ]
 
-    old_text = str((sc.get("winning_output") or {}).get("text") or "")
-    kept_banners: list[str] = []
+
+def _rebuild_sidecar(
+    sc: dict, match: dict[str, Any], *, doc_dir: Path | None = None
+) -> tuple[dict, str, dict]:
+    pn = int(sc["page_num"])
+    old_win = sc.get("winning_output") or {}
+    old_text = str(old_win.get("text") or "")
+    surviving = _surviving_non_coverage_clauses(sc)
+    has_table_doubt = any(
+        c.check in (Check.TABLE_STRUCTURE, Check.SOURCE_EVIDENCE, Check.NATIVE_TABLE_VERIFIER)
+        or c.scope.startswith("table")
+        for c in surviving
+    )
+    keep_failed_img = has_table_doubt or any(
+        c.check in (Check.FIGURE_TEXT, Check.CHART_REGION) for c in surviving
+    )
+
+    body = _preserve_non_uncovered_figure_links(
+        match["body"],
+        old_text,
+        sc,
+        keep_failed_table_image=keep_failed_img,
+        doc_dir=doc_dir,
+    )
+
+    # Gate restamping on the allowlist of coverage failure modes; carry any other (or
+    # unrecognized) failure mode and status untouched so we never restamp SUCCESS over it.
+    raw_old_fm = sc.get("failure_mode") or old_win.get("failure_mode") or "none"
+    old_fm = _parse_failure_mode(raw_old_fm)
+    old_status = _parse_page_status(sc.get("status") or old_win.get("status"))
+    has_non_ncfail_fm = old_fm is None or old_fm not in _NCFAIL_FAILURE_MODES
+    if has_non_ncfail_fm:
+        cand_status = old_status if old_status is not PageStatus.SUCCESS else PageStatus.WARNING
+        cand_fm = old_fm if old_fm is not None else FailureMode.AUDIT_FAILED
+        cand_passed = False
+    else:
+        cand_status = PageStatus.SUCCESS
+        cand_fm = FailureMode.NONE
+        cand_passed = True
+
+    safe_old_win = (
+        {**old_win, "failure_mode": cand_fm.value}
+        if isinstance(old_win, dict) and old_win
+        else None
+    )
+    base_output = (
+        PageOutput.from_dict(safe_old_win)
+        if safe_old_win is not None
+        else PageOutput(page_num=pn, text=body)
+    )
+    # Preserve non-uncovered-text figure_refs on winning_output as well.
+    uncovered_re = _uncovered_text_img_re(pn)
+    kept_fig_objs = [
+        f
+        for f in (base_output.figures or ())
+        if not uncovered_re.search(str(getattr(f, "image_path", "") or ""))
+    ]
+
+    candidate = replace(
+        base_output,
+        page_num=pn,
+        text=body,
+        status=cand_status,
+        engine="ocria+lighton",
+        provider_model=match["reader_a_model"],
+        failure_mode=cand_fm,
+        audit_passed=cand_passed,
+        figures=kept_fig_objs,
+        table_disputed="" if not has_table_doubt else base_output.table_disputed,
+        table_unverifiable="" if not has_table_doubt else base_output.table_unverifiable,
+        table_disputed_values=() if not has_table_doubt else base_output.table_disputed_values,
+        table_label_unverified=base_output.table_label_unverified,
+    )
+    dummy_state = PageState(page_num=pn)
+    if sc.get("unshipped_figure_kind"):
+        dummy_state.unshipped_figure_kind = str(sc["unshipped_figure_kind"])
+
+    published_verdict = PageVerdict(page_num=pn, clauses=tuple(surviving))
+    final_output, final_verdict = apply_verdict_marks(
+        candidate,
+        dummy_state,
+        pn,
+        published=published_verdict,
+    )
+    if old_status is PageStatus.ERROR and any(c.result is CheckResult.FAIL for c in surviving):
+        final_output.status = PageStatus.ERROR
+    if surviving and final_output.failure_mode is FailureMode.TEXT_INK_UNREAD:
+        final_output.failure_mode = FailureMode.AUDIT_FAILED
+
+    # Preserve any surviving non-canonical, non-native_coverage ``> [page ...]`` banner line
+    # from old_text that apply_verdict_marks did not already emit.
+    extra_banners: list[str] = []
     for ln in old_text.splitlines():
         s = ln.strip()
-        if not s.startswith(">"):
+        if not s.startswith("> [page "):
             continue
-        if "native_coverage=" in s:
+        if "native_coverage=" in s or parse_canonical_mark(s, pn) is not None:
             continue
-        if parse_canonical_mark(s, pn) is not None or s.startswith("> [page "):
-            kept_banners.append(s)
+        if s not in (final_output.text or ""):
+            extra_banners.append(s)
+    if extra_banners:
+        final_output.text = "\n\n".join(extra_banners) + "\n\n" + (final_output.text or "")
 
-    body = match["body"]
-    new_text = ("\n\n".join(kept_banners) + "\n\n" + body) if kept_banners else body
-
-    still_bad = any(
-        isinstance(c, dict)
-        and c.get("result") in (CheckResult.FAIL.value, CheckResult.UNKNOWN.value)
-        for c in kept_clauses
+    verdict_dict = final_verdict.to_dict()
+    pub_passed = (
+        False
+        if has_non_ncfail_fm
+        else published_audit_passed(
+            final_output.status.value,
+            final_output.audit_passed,
+            verdict_dict,
+        )
     )
-    new_status = str(sc.get("status") or "warning") if still_bad else "success"
-    new_fm = str(sc.get("failure_mode") or "") if still_bad else "none"
-    if new_fm == "text_ink_unread" and not still_bad:
-        new_fm = "none"
+    final_output.audit_passed = pub_passed
 
     new_sc = dict(sc)
-    new_sc["status"] = new_status
-    new_sc["failure_mode"] = new_fm
-    new_sc["audit_passed"] = not still_bad
-    new_sc["engine"] = "ocria+lighton"
+    new_sc["status"] = final_output.status.value
+    new_sc["failure_mode"] = final_output.failure_mode.value
+    new_sc["audit_passed"] = pub_passed
+    new_sc["engine"] = final_output.engine
     new_sc["text_coverage"] = "verified_two_reader"
-    new_sc["verdict"] = {"page_num": pn, "clauses": kept_clauses}
+    new_sc["verdict"] = verdict_dict
+    if not has_table_doubt:
+        new_sc["native_table_unverifiable"] = False
+        new_sc["native_table_structure_failed"] = False
+        new_sc["scanned_table_evidence_failed"] = False
+    if isinstance(sc.get("figure_refs"), list):
+        new_sc["figure_refs"] = [
+            ref
+            for ref in sc["figure_refs"]
+            if not (
+                isinstance(ref, dict)
+                and uncovered_re.search(
+                    str(ref.get("path") or ref.get("rel_path") or ref.get("image_path") or "")
+                )
+            )
+        ]
 
     new_checks = []
     for ch in sc.get("checks") or []:
@@ -261,21 +635,15 @@ def _rebuild_sidecar(sc: dict, match: dict[str, Any]) -> tuple[dict, str, dict]:
         new_checks.append(ch_d)
     new_sc["checks"] = new_checks
 
-    new_win = dict(sc["winning_output"])
-    new_win["text"] = new_text
-    new_win["status"] = new_status
-    new_win["failure_mode"] = new_fm
-    new_win["engine"] = "ocria+lighton"
-    new_win["provider_model"] = match["reader_a_model"]
-    new_win["audit_passed"] = not still_bad
-    new_sc["winning_output"] = new_win
-    new_sc["page_fingerprint"] = page_blob_key(new_win)
+    winning_dict = final_output.to_dict()
+    new_sc["winning_output"] = winning_dict
+    new_sc["page_fingerprint"] = page_blob_key(winning_dict)
     new_sc["socr_version"] = socr_version()
     new_sc["socr_source_digest"] = socr_source_digest()
 
     ev = {
+        "page_num": pn,
         "kind": NATIVE_COVERAGE_TWO_READER_VERIFIED_KIND,
-        "page": pn,
         "engine": TOOL,
         "detail": (
             f"replaced native_coverage=FAIL page with strict two-reader consensus "
@@ -290,10 +658,14 @@ def _rebuild_sidecar(sc: dict, match: dict[str, Any]) -> tuple[dict, str, dict]:
             "reader_b_model": match["reader_b_model"],
         },
     }
-    evs = list(sc.get("audit_events") or [])
+    evs = [
+        e
+        for e in (sc.get("audit_events") or [])
+        if not (isinstance(e, dict) and e.get("kind") == NATIVE_COVERAGE_TWO_READER_VERIFIED_KIND)
+    ]
     evs.append(ev)
     new_sc["audit_events"] = evs
-    return new_sc, new_text, ev
+    return new_sc, final_output.text, ev
 
 
 def _sync_metadata(
@@ -362,6 +734,7 @@ def refinalize_document(
     if not targets:
         return []
 
+    running_furniture_pages = _doc_running_furniture_pages(loaded)
     checksum = str(meta.get("checksum") or "")
     doc_md = md_paths[0].read_text(encoding="utf-8")
     results: list[NcfailPageResult] = []
@@ -371,7 +744,16 @@ def refinalize_document(
         pn = int(sc.get("page_num") or int(sp.stem))
         before_st = str(sc.get("status") or "")
         p_chk = str(sc.get("input_checksum") or checksum)
-        match = verify_ncfail_page(doc_dir.name, pn, p_chk, readings_dir, rel_doc=rel_doc)
+        old_text = str((sc.get("winning_output") or {}).get("text") or "")
+        match = verify_ncfail_page(
+            doc_dir.name,
+            pn,
+            p_chk,
+            readings_dir,
+            old_text=old_text,
+            rel_doc=rel_doc,
+            running_furniture_pages=running_furniture_pages,
+        )
         if match is None:
             results.append(
                 NcfailPageResult(
@@ -385,13 +767,16 @@ def refinalize_document(
             )
             continue
 
-        old_text = str((sc.get("winning_output") or {}).get("text") or "")
+        new_sc, new_text, ev = _rebuild_sidecar(sc, match, doc_dir=doc_dir)
         frag_path = sp.with_suffix(".md")
-        if not frag_path.is_file() or frag_path.read_text(encoding="utf-8") != old_text:
-            skipped["fragment does not match sidecar text"] += 1
-            continue
-
-        new_sc, new_text, ev = _rebuild_sidecar(sc, match)
+        if not frag_path.is_file():
+            raise RuntimeError(f"{frag_path}: missing page fragment")
+        old_frag = frag_path.read_text(encoding="utf-8")
+        # Crash-safe re-entry: accept either the original pre-apply text OR the exact rebuilt
+        # new_text from an interrupted prior run before the sidecar commit point; fail loud
+        # (non-zero CLI exit) on any genuine divergence.
+        if old_frag not in (old_text, new_text):
+            raise RuntimeError(f"{frag_path}: fragment does not match sidecar text")
         doc_md = _swap_page_in_doc_md(doc_md, pn, old_text, new_text, md_paths[0])
         planned.append((sp, new_text, new_sc, ev))
         results.append(
@@ -434,7 +819,15 @@ def refinalize_document(
     if audit_path.is_file():
         alog = read_json(audit_path)
         evs = list(alog.get("events") or [])
-        evs.extend(ev for _sp, _nt, _nsc, ev in planned)
+        existing_verified = {
+            e.get("page_num")
+            for e in evs
+            if isinstance(e, dict) and e.get("kind") == NATIVE_COVERAGE_TWO_READER_VERIFIED_KIND
+        }
+        for _sp, _nt, _nsc, ev in planned:
+            if ev["page_num"] not in existing_verified:
+                evs.append(ev)
+                existing_verified.add(ev["page_num"])
         alog["events"] = evs
         write_json(audit_path, alog)
 
