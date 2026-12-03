@@ -157,6 +157,7 @@ def _make_run(
         "key": f"{_DOC}.pdf",
         "checksum": _CHECKSUM,
         "status": "partial",
+        "pages": 1,
         "pages_succeeded": 0,
         "pages_warned": 1 if status == "warning" else 0,
         "pages_failed": 1 if status == "error" else 0,
@@ -203,6 +204,11 @@ def _write_readings(
 def test_event_kind_is_in_resume_restore_kinds() -> None:
     """AGENTS.md: new persistent audit event kind must survive resume replay."""
     assert ncfail.NATIVE_COVERAGE_TWO_READER_VERIFIED_KIND in UnifiedPipeline.resume_restore_kinds()
+    assert ncfail._ordered_tokens("<tr><td>Total business</td><td>4.0</td></tr>") == (
+        "total",
+        "business",
+        "4.0",
+    )
 
 
 def test_dry_run_apply_idempotence_and_stale_flag_reset_on_verified_table_page(
@@ -427,6 +433,39 @@ def test_bounded_header_exemption_accepts_edge_page_number_and_rejects_body_smug
                 ),
             },
             "shared omission of native footnote whose words/digits recur in table header+cell",
+        ),
+        (
+            {"body": (f"{_PROSE_ONLY_NATIVE}\n\nAnnual rate\n\nNote: 1. Annual rate.")},
+            {
+                "ocria_text": (
+                    "<page_header><page_number>II-7</page_number></page_header>\n\n"
+                    f"{_PROSE_ONLY_TEXT}\n\nNote: 1. Annual rate."
+                ),
+                "lighton_text": (f"II-7\n\n{_PROSE_ONLY_TEXT}\n\nNote: 1. Annual rate."),
+            },
+            "dropped native header 'Annual rate' whose tokens appear inside surviving footnote",
+        ),
+        (
+            {"body": (f"{_PROSE_ONLY_NATIVE}\n\nThe growth was\nwas robust")},
+            {
+                "ocria_text": (
+                    "<page_header><page_number>II-7</page_number></page_header>\n\n"
+                    f"{_PROSE_ONLY_TEXT}\n\nThe growth was robust."
+                ),
+                "lighton_text": (f"II-7\n\n{_PROSE_ONLY_TEXT}\n\nThe growth was robust."),
+            },
+            "overlapping native lines reusing a single 'was' token in replacement",
+        ),
+        (
+            {"body": (f"{_PROSE_ONLY_NATIVE}\n\nLabel sup table")},
+            {
+                "ocria_text": (
+                    "<page_header><page_number>II-7</page_number></page_header>\n\n"
+                    f"{_PROSE_ONLY_TEXT}\n\nLabel <sup>1</sup>"
+                ),
+                "lighton_text": (f"II-7\n\n{_PROSE_ONLY_TEXT}\n\nLabel <sup>1</sup>"),
+            },
+            "HTML tag name <sup> must not satisfy dropped native word 'sup'",
         ),
         (
             {"body": f"{_PROSE_ONLY_NATIVE}\n\nOutput did not fall in May."},
@@ -722,6 +761,90 @@ def test_crash_after_sidecar_commit_in_sync_metadata_heals_on_rerun(
     after = _snapshot(out)
     assert ncfail.main([str(out), "--readings-dir", str(rdir), "--apply"]) == 0
     assert _snapshot(out) == after
+
+
+def test_crash_in_recount_tables_and_with_unresolved_sibling_heals_on_rerun(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Medium #2 + cubic P2 #2/#3:
+    1. A crash inside ``recount_tables`` (after page counts/status in metadata.json already
+       match!) leaves ``meta["tables"]`` stale; rerun must detect stale table counts and heal
+       both doc and root metadata.json.
+    2. When a doc has a second unresolved ncfail page (so ``planned == []`` on rerun), rerun
+       must still heal stale metadata left by an interrupted prior commit."""
+    # Case 1: crash inside recount_tables after counts/status already updated.
+    out1, doc1 = _make_run(tmp_path / "rc")
+    for p in (doc1 / "metadata.json", out1 / "metadata.json"):
+        data = json.loads(p.read_text(encoding="utf-8"))
+        empty_tables = {
+            "shipped_text": 0,
+            "verified_text": 0,
+            "unverified_text": 0,
+            "withheld": 0,
+        }
+        if "files" in data:
+            data["files"][f"{_DOC}.pdf"]["tables"] = dict(empty_tables)
+        else:
+            data["tables"] = dict(empty_tables)
+        p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    rdir1 = _write_readings(tmp_path / "rc")
+
+    def boom_recount(*args, **kwargs) -> None:
+        raise OSError("simulated crash inside recount_tables")
+
+    with monkeypatch.context() as m:
+        m.setattr(ncfail, "recount_tables", boom_recount)
+        assert ncfail.main([str(out1), "--readings-dir", str(rdir1), "--apply"]) == 1
+
+    meta1 = json.loads((doc1 / "metadata.json").read_text(encoding="utf-8"))
+    assert meta1["status"] == "completed" and meta1["pages_succeeded"] == 1
+    assert meta1["tables"]["shipped_text"] == 0, "tables must still be stale before heal"
+
+    assert ncfail.main([str(out1), "--readings-dir", str(rdir1), "--apply"]) == 0
+    healed1 = json.loads((doc1 / "metadata.json").read_text(encoding="utf-8"))
+    root1 = json.loads((out1 / "metadata.json").read_text(encoding="utf-8"))
+    assert healed1["tables"]["shipped_text"] == 1
+    assert root1["files"][f"{_DOC}.pdf"]["tables"]["shipped_text"] == 1
+
+    # Case 2: doc has page 1 (verified, committed) + page 2 (still unresolved ncfail),
+    # and crashed before updating metadata.json. Rerun sees targets=[page 2], planned=[].
+    out2, doc2 = _make_run(tmp_path / "sib")
+    sc2 = json.loads((doc2 / "pages" / "00001.json").read_text(encoding="utf-8"))
+    sc2["page_num"] = 2
+    sc2["winning_output"]["page_num"] = 2
+    sc2["verdict"]["page_num"] = 2
+    (doc2 / "pages" / "00002.json").write_text(json.dumps(sc2, indent=2), encoding="utf-8")
+    (doc2 / "pages" / "00002.md").write_text(_BROKEN_NATIVE, encoding="utf-8")
+    (doc2 / f"{_DOC}.md").write_text(
+        f"## Page 1\n\n{_BROKEN_NATIVE}\n\n## Page 2\n\n{_BROKEN_NATIVE}\n", encoding="utf-8"
+    )
+    mf2 = json.loads((doc2 / "manifest.json").read_text(encoding="utf-8"))
+    mf2["entries"]["2"] = {"blob_ref": "old2"}
+    (doc2 / "manifest.json").write_text(json.dumps(mf2, indent=2) + "\n", encoding="utf-8")
+    meta2_init = json.loads((doc2 / "metadata.json").read_text(encoding="utf-8"))
+    meta2_init["pages"] = 2
+    meta2_init["pages_warned"] = 2
+    (doc2 / "metadata.json").write_text(json.dumps(meta2_init, indent=2), encoding="utf-8")
+
+    # Readings exist ONLY for page 1, so page 2 stays unresolved.
+    rdir2 = _write_readings(tmp_path / "sib")
+    real_write_json = ncfail.write_json
+
+    def crash_meta2(path: Path, data: dict) -> None:
+        if path == doc2 / "metadata.json":
+            raise OSError("crash on metadata.json with unresolved sibling")
+        real_write_json(path, data)
+
+    with monkeypatch.context() as m:
+        m.setattr(ncfail, "write_json", crash_meta2)
+        assert ncfail.main([str(out2), "--readings-dir", str(rdir2), "--apply"]) == 1
+
+    assert json.loads((doc2 / "metadata.json").read_text(encoding="utf-8"))["pages_succeeded"] == 0
+    # Rerun: page 1 already verified, page 2 unresolved -> planned==[], yet metadata heals!
+    assert ncfail.main([str(out2), "--readings-dir", str(rdir2), "--apply"]) == 0
+    healed2 = json.loads((doc2 / "metadata.json").read_text(encoding="utf-8"))
+    assert healed2["pages_succeeded"] == 1 and healed2["pages_warned"] == 1
 
 
 def test_genuine_fragment_mismatch_fails_loud_with_exit_1_and_skips_native_only(

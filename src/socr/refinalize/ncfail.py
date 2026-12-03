@@ -112,13 +112,15 @@ _ASSET_SUBDIRS = ("figures", "equations")
 _URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 _FAILED_TABLE_IMG_RE = re.compile(r"figures/failed_table_p\d+\.png$", re.IGNORECASE)
 _ORDERED_TOKEN_RE = re.compile(r"[A-Za-z]+|(?:(?<!\w)[-−])?\d+(?:,\d{3})*(?:\.\d+)?")
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
 
 
 def _ordered_tokens(text: str) -> tuple[str, ...]:
     """Extract ordered lowercase word and signed-number tokens (including short words such as
-    ``not``, ``GDP``, ``CPI``, ``PCE``, ``Fed``), stripping thousands commas from numbers."""
+    ``not``, ``GDP``, ``CPI``, ``PCE``, ``Fed``), stripping HTML tags and numeric commas."""
+    plain = _HTML_TAG_RE.sub(" ", text)
     out: list[str] = []
-    for raw in _ORDERED_TOKEN_RE.findall(text):
+    for raw in _ORDERED_TOKEN_RE.findall(plain):
         if raw[0].isalpha():
             out.append(raw.lower())
         else:
@@ -286,6 +288,18 @@ def _native_content_survives(
 
     for seq, needed in required_seqs.items():
         if _count_contiguous_subseq(new_tokens, seq) < needed:
+            return False
+
+    # Aggregate token multiplicity across all required native lines: blocks dropping a short
+    # native line (e.g. header "Annual rate" or overlapping fragment) whose tokens happen to
+    # appear as a sub-span of another surviving line (e.g. footnote "Note: 1. Annual rate.").
+    req_tok_counts: Counter[str] = Counter()
+    for seq, needed in required_seqs.items():
+        for tok in seq:
+            req_tok_counts[tok] += needed
+    new_tok_counts = Counter(new_tokens)
+    for tok, cnt in req_tok_counts.items():
+        if new_tok_counts.get(tok, 0) < cnt:
             return False
 
     survival_corpus = f"{new_body}\n{safe_furn}" if safe_furn else new_body
@@ -735,16 +749,25 @@ def _metadata_needs_sync(doc_dir: Path, meta: dict, loaded: list[tuple[Path, dic
     ):
         return True
     root_path = doc_dir.parent / "metadata.json"
-    if root_path.is_file():
-        root = read_json(root_path)
-        entry = (root.get("files") or {}).get(meta.get("key"))
-        if isinstance(entry, dict) and (
-            entry.get("pages_succeeded") != n_ok
-            or entry.get("pages_warned") != n_warn
-            or entry.get("pages_failed") != n_err
-            or entry.get("status") != expected_status
-        ):
-            return True
+    root = read_json(root_path) if root_path.is_file() else None
+    entry = (root.get("files") or {}).get(meta.get("key")) if isinstance(root, dict) else None
+    if isinstance(entry, dict) and (
+        entry.get("pages_succeeded") != n_ok
+        or entry.get("pages_warned") != n_warn
+        or entry.get("pages_failed") != n_err
+        or entry.get("status") != expected_status
+    ):
+        return True
+    if "tables" in meta:
+        from socr.core.table_counts import count_from_sidecars
+
+        counts = count_from_sidecars(doc_dir)
+        if counts is not None:
+            expected_tables = counts.to_dict()
+            if meta.get("tables") != expected_tables:
+                return True
+            if isinstance(entry, dict) and "tables" in entry and entry["tables"] != expected_tables:
+                return True
     return False
 
 
@@ -872,7 +895,11 @@ def refinalize_document(
             )
         )
 
-    if not apply or not planned:
+    if not apply:
+        return results
+    if not planned:
+        if _metadata_needs_sync(doc_dir, meta, loaded):
+            _sync_metadata(doc_dir, meta_path, meta, loaded, {})
         return results
 
     manifest_path = doc_dir / "manifest.json"
