@@ -1741,3 +1741,88 @@ def test_furniture_tags_cannot_hide_dropped_body_prose_footnotes_or_math(tmp_pat
         )
         res_off = refinalize_document(doc_off, r_off, apply=True)
         assert len(res_off) == 1 and res_off[0].outcome == "unresolved", f"{label} was stripped!"
+
+
+def test_preserve_figure_links_relativizes_and_deduplicates_absolute_paths(tmp_path: Path) -> None:
+    """``sidecar["figure_refs"][i]["image_path"]`` holds absolute Stage 1 paths
+    (e.g. ``/scratch/.../doc/figures/figure_14_page1.png``). Refinalizing must
+    normalize them to doc-relative paths so it never leaks cluster paths and
+    deduplicates against relative ``figures/<name>`` links already in ``old_text``."""
+    doc_name = "fed-abs-fig"
+    out_root = tmp_path / "out"
+    doc_dir_expected = out_root / doc_name
+    local_abs_fig15 = str(doc_dir_expected / "figures" / "figure_15_page1.png")
+    cluster_abs_fig14 = (
+        f"/scratch/3179349/fed-full-5870/out/docs/p2k-09/w11/{doc_name}/figures/figure_14_page1.png"
+    )
+    old_page = (
+        "[page 1 failed: unverifiable table — see image]\n\n"
+        "Note. Quarterly data.\n\n"
+        "![Figure 14](figures/figure_14_page1.png)\n\n"
+        f"![Legacy chart](/scratch/3179349/old-run/{doc_name}/figures/chart_p1.png)"
+    )
+    doc_dir = _make_finished_doc(
+        out_root,
+        doc_name,
+        page_text=old_page,
+        status="error",
+        failure_mode="table_withheld",
+        clauses=[{"check": "table_structure", "result": "FAIL", "scope": "table", "reason": "x"}],
+        audit_events=[
+            {"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}},
+        ],
+        trust_reasons=["table_ladder_withheld"],
+        figure_refs=[
+            {
+                "figure_num": 14,
+                "page_num": 1,
+                "description": "",
+                "image_path": cluster_abs_fig14,
+            },
+            {
+                "figure_num": 15,
+                "page_num": 1,
+                "description": "",
+                "image_path": local_abs_fig15,
+            },
+        ],
+    )
+    readings = tmp_path / "readings"
+    body_note = "Note. Quarterly data."
+    _write_reading(
+        readings,
+        "out_ocria",
+        doc_name,
+        1,
+        text=f"{_HTML_REAL_TABLE}\n\n{body_note}",
+        model="ocria-1",
+    )
+    _write_reading(
+        readings,
+        "out_lighton",
+        doc_name,
+        1,
+        text=f"{_HTML_REAL_TABLE_EXPANDED}\n\n{body_note}",
+        model="lighton-2",
+    )
+
+    res = refinalize_document(doc_dir, readings, apply=True)
+    assert len(res) == 1 and res[0].outcome == "verified"
+
+    frag_md = (doc_dir / "pages" / "00001.md").read_text(encoding="utf-8")
+    doc_md = (doc_dir / f"{doc_name}.md").read_text(encoding="utf-8")
+    sidecar_text = json.loads((doc_dir / "pages" / "00001.json").read_text(encoding="utf-8"))[
+        "winning_output"
+    ]["text"]
+
+    for label, text in (("page_md", frag_md), ("doc_md", doc_md), ("sidecar", sidecar_text)):
+        # No absolute host or cluster path leaked anywhere in shipped markdown.
+        assert "/scratch/" not in text, f"cluster path leaked into {label}: {text}"
+        assert str(tmp_path) not in text, f"local absolute path leaked into {label}: {text}"
+        # Existing figure 14 link kept once (deduplicated against absolute figure_refs entry).
+        assert text.count("figures/figure_14_page1.png") == 1, f"duplicate in {label}: {text}"
+        assert "![Figure 14](figures/figure_14_page1.png)" in text
+        # Un-embedded figure 15 from figure_refs emitted with clean doc-relative path.
+        assert "![Figure on page 1](figures/figure_15_page1.png)" in text
+        # Absolute link already in old_text is also normalized to doc-relative.
+        assert "![Legacy chart](figures/chart_p1.png)" in text

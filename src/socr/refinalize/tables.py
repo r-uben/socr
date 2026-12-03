@@ -678,18 +678,54 @@ def _corroborates_non_table_content(
     return True
 
 
+_ASSET_SUBDIRS = ("figures", "equations")
+
+
+def _normalize_figure_target(raw_path: str, doc_dir: Path | None = None) -> str:
+    """Normalize a figure/asset target to a doc-relative POSIX path.
+
+    ``sidecar["figure_refs"][i]["image_path"]`` records the absolute filesystem path
+    from the host that ran Stage 1 (e.g. ``/scratch/.../<doc>/figures/figure_1_p1.png``).
+    Writing that raw path into markdown leaks cluster paths and breaks deduplication
+    against relative ``figures/<name>`` links already in ``old_text``.
+    """
+    raw = raw_path.strip()
+    if not raw:
+        return ""
+    if "://" in raw:
+        return raw
+    p = Path(raw)
+    if p.is_absolute():
+        if doc_dir is not None:
+            for candidate, base in ((p, doc_dir), (p.resolve(), doc_dir.resolve())):
+                try:
+                    return candidate.relative_to(base).as_posix()
+                except ValueError:
+                    continue
+        parts = p.parts
+        for idx in range(len(parts) - 2, -1, -1):
+            if parts[idx] in _ASSET_SUBDIRS:
+                return Path(*parts[idx:]).as_posix()
+        return f"figures/{p.name}"
+    return p.as_posix()
+
+
 def _preserve_figure_links(
     new_body: str,
     old_text: str,
     sidecar: dict,
     *,
     keep_failed_table_image: bool,
+    doc_dir: Path | None = None,
 ) -> str:
     """Preserve existing non-table figure image links so recovering tables never drops charts."""
     from socr.figures.chart_regions import unresolved_placement_prefix
 
     page_num = sidecar.get("page_num", "")
-    existing_targets = {m.group(2).strip() for m in _IMAGE_REF_RE.finditer(new_body)}
+    existing_targets = {
+        _normalize_figure_target(m.group(2), doc_dir=doc_dir)
+        for m in _IMAGE_REF_RE.finditer(new_body)
+    }
     to_append: list[str] = []
 
     try:
@@ -706,20 +742,24 @@ def _preserve_figure_links(
 
     for match in _IMAGE_REF_RE.finditer(old_text):
         full_md = match.group(0)
-        target = match.group(2).strip()
-        if target in existing_targets:
+        raw_target = match.group(2).strip()
+        target = _normalize_figure_target(raw_target, doc_dir=doc_dir)
+        if not target or target in existing_targets:
             continue
         if _FAILED_TABLE_IMG_RE.search(target):
             if not keep_failed_table_image:
                 continue
             full_md = f"![Page {page_num} image]({target})"
+        elif target != raw_target:
+            full_md = f"![{match.group(1)}]({target})"
         existing_targets.add(target)
         to_append.append(full_md)
 
     for ref in sidecar.get("figure_refs") or []:
         if not isinstance(ref, dict):
             continue
-        rel = str(ref.get("path") or ref.get("rel_path") or ref.get("image_path") or "").strip()
+        raw_rel = str(ref.get("path") or ref.get("rel_path") or ref.get("image_path") or "").strip()
+        rel = _normalize_figure_target(raw_rel, doc_dir=doc_dir)
         if not rel or rel in existing_targets:
             continue
         if _FAILED_TABLE_IMG_RE.search(rel):
@@ -1021,6 +1061,7 @@ def _rebuild_page(
     match: VerifiedTableMatch,
     *,
     bucket: str,
+    doc_dir: Path | None = None,
 ) -> tuple[dict, str, dict]:
     """Produce ``(new_sidecar, new_text, audit_event_dict)`` through ``apply_verdict_marks``."""
     from socr.core.manifest import apply_verdict_marks
@@ -1053,7 +1094,7 @@ def _rebuild_page(
     body = match.body_markdown
     if not match.keep_existing_body:
         body = _preserve_figure_links(
-            body, old_text, sidecar, keep_failed_table_image=keep_failed_img
+            body, old_text, sidecar, keep_failed_table_image=keep_failed_img, doc_dir=doc_dir
         )
 
     # Carry non-table (or unrecognized!) failure modes / statuses untouched so table
@@ -1431,7 +1472,9 @@ def refinalize_document(
             )
             continue
 
-        new_sidecar, new_text, event_dict = _rebuild_page(sidecar, match, bucket=bucket)
+        new_sidecar, new_text, event_dict = _rebuild_page(
+            sidecar, match, bucket=bucket, doc_dir=doc_dir
+        )
         old_text = str((sidecar.get("winning_output") or {}).get("text") or "")
         frag_path = sc_path.with_suffix(".md")
         old_frag = frag_path.read_text(encoding="utf-8")
