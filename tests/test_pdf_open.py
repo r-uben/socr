@@ -25,9 +25,6 @@ SRC = pathlib.Path(__file__).resolve().parents[1] / "src" / "socr"
 # ``fitz.open()`` with no argument creates a NEW EMPTY document and is never a
 # read of an existing file, so it is excluded structurally rather than by name.
 RAW_OPEN_ALLOWED = {
-    # Rasterises pages to images. Never reads the text layer, so the font scan
-    # would cost something and change nothing.
-    "benchmark/rasterize.py",
     # Splits a PDF into page ranges by copying pages. Byte-level, no text read.
     "core/chunker.py",
     # The helper itself.
@@ -247,19 +244,94 @@ class TestOpenPdf:
         open_pdf(tmp_path / "x.pdf")
         assert len(calls) == 1
 
-    def test_open_pdf_strips_struct_tree_in_memory_without_mutating_file(
+    def test_open_pdf_preserves_struct_tree_actual_text_on_normal_tagged_pdf(
         self, tmp_path, monkeypatch
     ):
-        """MuPDF walks /StructTreeRoot quadratically on pages with thousands of
-        /MCID tags. open_pdf must clear /StructTreeRoot in memory (for both
-        repair=True before glyph recovery runs, and repair=False for rendering)
-        without modifying the source PDF bytes on disk."""
+        """Normal tagged PDFs below the MCID threshold must keep /StructTreeRoot
+        intact so MuPDF preserves /StructElem /ActualText overrides (such as a
+        minus sign encoded over a symbol glyph)."""
         import fitz
 
-        pdf_path = tmp_path / "tagged.pdf"
+        pdf_path = tmp_path / "normal_tagged.pdf"
+        with fitz.open() as src:
+            page = src.new_page()
+            # Minimal tagged page whose /StructElem maps MCID 0 ("X") -> ActualText "-1.5".
+            page_xref = page.xref
+            font_xref = src.get_new_xref()
+            src.update_object(font_xref, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+            src.xref_set_key(page_xref, "Resources", f"<< /Font << /F1 {font_xref} 0 R >> >>")
+            content_xref = src.get_new_xref()
+            src.update_object(content_xref, "<< >>")
+            src.update_stream(
+                content_xref, b"/Span <</MCID 0>> BDC BT /F1 12 Tf 72 720 Td (X) Tj ET EMC\n"
+            )
+            src.xref_set_key(page_xref, "Contents", f"{content_xref} 0 R")
+            src.xref_set_key(page_xref, "StructParents", "0")
+
+            elem_xref = src.get_new_xref()
+            parent_tree_xref = src.get_new_xref()
+            struct_xref = src.get_new_xref()
+            src.update_object(
+                elem_xref,
+                f"<< /Type /StructElem /S /Span /P {struct_xref} 0 R "
+                f"/Pg {page_xref} 0 R /K 0 /ActualText (-1.5) >>",
+            )
+            src.update_object(parent_tree_xref, f"<< /Nums [ 0 [ {elem_xref} 0 R ] ] >>")
+            src.update_object(
+                struct_xref,
+                f"<< /Type /StructTreeRoot /K [ {elem_xref} 0 R ] "
+                f"/ParentTree {parent_tree_xref} 0 R >>",
+            )
+            src.xref_set_key(src.pdf_catalog(), "StructTreeRoot", f"{struct_xref} 0 R")
+            src.save(pdf_path)
+
+        scan_calls = 0
+        orig_scan = pdf_module._first_page_exceeding_mcid_threshold
+
+        def spy_scan(doc, threshold):
+            nonlocal scan_calls
+            scan_calls += 1
+            return orig_scan(doc, threshold)
+
+        monkeypatch.setattr(pdf_module, "_first_page_exceeding_mcid_threshold", spy_scan)
+
+        with open_pdf(pdf_path, repair=False) as doc:
+            assert doc.xref_get_key(doc.pdf_catalog(), "StructTreeRoot")[0] == "xref"
+            assert doc[0].get_text("text").strip() == "-1.5"
+
+        # Second open uses the negative cache instead of rescanning every page stream.
+        with open_pdf(pdf_path, repair=False) as doc:
+            assert doc.xref_get_key(doc.pdf_catalog(), "StructTreeRoot")[0] == "xref"
+            assert doc[0].get_text("text").strip() == "-1.5"
+        assert scan_calls == 1
+
+    def test_open_pdf_strips_struct_tree_when_mcid_threshold_exceeded(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """MuPDF walks /StructTreeRoot quadratically on pages with thousands of
+        /MCID tags. When a page reaches _MCID_HANG_THRESHOLD, open_pdf must clear
+        /StructTreeRoot in memory (for both repair=True before glyph recovery runs
+        and repair=False for rendering), cache the decision per file identity, and
+        leave the source PDF bytes on disk untouched."""
+        import logging
+
+        import fitz
+
+        pdf_path = tmp_path / "dense_mcid_tagged.pdf"
         with fitz.open() as src:
             page = src.new_page()
             page.insert_text((72, 72), "Quarterly inflation 2.4 percent.")
+            # Append a content stream carrying _MCID_HANG_THRESHOLD marked-content tags.
+            mcid_stream = b"".join(
+                f"/P <</MCID {i}>> BDC EMC\n".encode("ascii")
+                for i in range(pdf_module._MCID_HANG_THRESHOLD)
+            )
+            extra_xref = src.get_new_xref()
+            src.update_object(extra_xref, "<< >>")
+            src.update_stream(extra_xref, mcid_stream)
+            orig_type, orig_val = src.xref_get_key(page.xref, "Contents")
+            inner = orig_val.strip()[1:-1].strip() if orig_type == "array" else orig_val.strip()
+            src.xref_set_key(page.xref, "Contents", f"[ {inner} {extra_xref} 0 R ]")
             struct_xref = src.get_new_xref()
             src.update_object(struct_xref, "<< /Type /StructTreeRoot >>")
             src.xref_set_key(src.pdf_catalog(), "StructTreeRoot", f"{struct_xref} 0 R")
@@ -269,6 +341,16 @@ class TestOpenPdf:
         with fitz.open(pdf_path) as raw_doc:
             assert raw_doc.xref_get_key(raw_doc.pdf_catalog(), "StructTreeRoot")[0] == "xref"
 
+        scan_calls = 0
+        orig_scan = pdf_module._first_page_exceeding_mcid_threshold
+
+        def spy_scan(doc, threshold):
+            nonlocal scan_calls
+            scan_calls += 1
+            return orig_scan(doc, threshold)
+
+        monkeypatch.setattr(pdf_module, "_first_page_exceeding_mcid_threshold", spy_scan)
+
         # 1. repair=True: /StructTreeRoot must ALREADY be cleared before glyph recovery runs.
         seen_during_repair: list[tuple[str, str]] = []
 
@@ -277,24 +359,29 @@ class TestOpenPdf:
             return GlyphRepairReport()
 
         monkeypatch.setattr(pdf_module, "repair_symbol_font_text", spy_repair)
-        with open_pdf(pdf_path, repair=True) as doc:
-            assert seen_during_repair == [("null", "null")]
-            assert doc.xref_get_key(doc.pdf_catalog(), "StructTreeRoot")[0] == "null"
-            assert "Quarterly inflation 2.4 percent." in doc[0].get_text("text")
-            assert doc[0].get_pixmap(dpi=72).width > 0
+        with caplog.at_level(logging.WARNING, logger="socr.core.pdf"):
+            with open_pdf(pdf_path, repair=True) as doc:
+                assert seen_during_repair == [("null", "null")]
+                assert doc.xref_get_key(doc.pdf_catalog(), "StructTreeRoot")[0] == "null"
+                assert "Quarterly inflation 2.4 percent." in doc[0].get_text("text")
+                assert doc[0].get_pixmap(dpi=72).width > 0
+        assert any("dropping /StructTreeRoot in memory" in rec.message for rec in caplog.records)
 
-        # 2. repair=False (rendering / rasterisation paths) must also clear /StructTreeRoot.
+        # 2. repair=False (rendering / rasterisation) reuses the cached decision and still strips.
         with open_pdf(pdf_path, repair=False) as doc:
             assert doc.xref_get_key(doc.pdf_catalog(), "StructTreeRoot")[0] == "null"
             assert doc[0].get_pixmap(dpi=72).width > 0
+        assert scan_calls == 1
 
         # 3. Source file on disk is untouched.
         assert pdf_path.read_bytes() == before_bytes
         with fitz.open(pdf_path) as raw_doc:
             assert raw_doc.xref_get_key(raw_doc.pdf_catalog(), "StructTreeRoot")[0] == "xref"
 
-    def test_open_pdf_tolerates_untagged_and_damaged_catalog(self, tmp_path, monkeypatch):
+    def test_open_pdf_tolerates_untagged_and_damaged_catalog(self, tmp_path, monkeypatch, caplog):
         """Untagged PDFs and handles with unreadable catalogs still open cleanly."""
+        import logging
+
         import fitz
 
         pdf_path = tmp_path / "untagged.pdf"
@@ -312,5 +399,7 @@ class TestOpenPdf:
                 raise RuntimeError("corrupt catalog")
 
         monkeypatch.setattr(pdf_module.fitz, "open", lambda path: _BrokenCatalogDoc())
-        doc = open_pdf(pdf_path, repair=False)
+        with caplog.at_level(logging.DEBUG, logger="socr.core.pdf"):
+            doc = open_pdf(pdf_path, repair=False)
         assert isinstance(doc, _BrokenCatalogDoc)
+        assert any("corrupt catalog" in rec.message for rec in caplog.records)

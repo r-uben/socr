@@ -53,6 +53,18 @@ _NO_REPAIR_NEEDED: set[tuple[str, int, int]] = set()
 #: — one 60 s scan became hours (#246).
 _REPAIR_PLAN: dict[tuple[str, int, int], GlyphRepairReport] = {}
 
+#: Per-page ``/MCID`` marker count at or above which MuPDF's ``/StructTreeRoot``
+#: walk degrades into multi-minute hangs. Measured across 51 normal tagged PDFs
+#: (29 Fed 2020-2026 + 22 non-Fed books/exports): max 511 ``/MCID``s/page (dense
+#: chart slide at 1,199 took 82 ms); the hanging FOMC 2016-03-16 p11 has 7,592
+#: (>32 min). Normal tagged PDFs keep ``/StructTreeRoot`` (and any ``/StructElem``
+#: ``/ActualText`` overrides) untouched.
+_MCID_HANG_THRESHOLD = 2_000
+
+#: Cached per-file decision for whether ``/StructTreeRoot`` must be dropped in
+#: memory on open, keyed by ``(path, size, mtime_ns)``.
+_STRUCT_TREE_STRIP_CACHE: dict[tuple[str, int, int], bool] = {}
+
 
 def _identity(path: Path) -> tuple[str, int, int] | None:
     try:
@@ -66,6 +78,7 @@ def reset_repair_cache() -> None:
     """Forget which files were found clean. For tests, and after rewriting a PDF."""
     _NO_REPAIR_NEEDED.clear()
     _REPAIR_PLAN.clear()
+    _STRUCT_TREE_STRIP_CACHE.clear()
 
 
 def apply_glyph_recovery(doc: fitz.Document, path: Path | str) -> GlyphRepairReport:
@@ -162,26 +175,71 @@ def probe_page_loads(path: Path | str) -> PageLoadProbe:
         doc.close()
 
 
-def _strip_struct_tree_in_memory(doc: fitz.Document) -> None:
-    """Drop PDF ``/StructTreeRoot`` on this in-memory handle only.
+def _first_page_exceeding_mcid_threshold(
+    doc: fitz.Document, threshold: int
+) -> tuple[int, int] | None:
+    """Return ``(page_num_1based, mcid_count)`` for the first page at/above *threshold*.
+
+    Reads only raw content streams (``page.read_contents()``), which does not
+    interpret text or walk ``/StructTreeRoot``.
+    """
+    for idx in range(len(doc)):
+        try:
+            count = doc[idx].read_contents().count(b"/MCID")
+        except Exception:
+            continue
+        if count >= threshold:
+            return idx + 1, count
+    return None
+
+
+def _strip_struct_tree_in_memory(doc: fitz.Document, path: Path | str | None = None) -> bool:
+    """Drop PDF ``/StructTreeRoot`` in memory ONLY when a page exceeds ``_MCID_HANG_THRESHOLD``.
 
     MuPDF's content-stream interpreter walks ``/StructTreeRoot`` quadratically
     on pages carrying thousands of tagged ``/MCID`` blocks (for example, vector
     charts exported with accessibility tags: 7,592 ``/MCID`` blocks hang
     ``get_text``, ``get_drawings``, and ``get_pixmap`` for 30+ minutes).
-    ``socr`` never reads the structure tree; clearing the catalog key in memory
-    turns a 32-minute hang into ~20 ms without modifying the file on disk.
+    Normal tagged PDFs keep ``/StructTreeRoot`` intact so ``/StructElem``
+    ``/ActualText`` substitutions (such as symbol-font minus signs) are preserved.
+    Returns ``True`` when ``/StructTreeRoot`` was cleared on *doc*.
     """
     try:
         if not getattr(doc, "is_pdf", False):
-            return
+            return False
         cat = doc.pdf_catalog()
         if cat <= 0:
-            return
-        if doc.xref_get_key(cat, "StructTreeRoot")[0] != "null":
-            doc.xref_set_key(cat, "StructTreeRoot", "null")
-    except Exception:  # pragma: no cover - damaged catalog/xref must still open
-        return
+            return False
+        if doc.xref_get_key(cat, "StructTreeRoot")[0] == "null":
+            return False
+
+        identity = _identity(Path(path)) if path is not None else None
+        cached = _STRUCT_TREE_STRIP_CACHE.get(identity) if identity is not None else None
+        if cached is False:
+            return False
+        if cached is None:
+            hit = _first_page_exceeding_mcid_threshold(doc, _MCID_HANG_THRESHOLD)
+            should_strip = hit is not None
+            if identity is not None:
+                _STRUCT_TREE_STRIP_CACHE[identity] = should_strip
+            if not should_strip:
+                return False
+            page_num, mcid_count = hit
+            label = Path(path).name if path is not None else "<memory>"
+            logger.warning(
+                "[pdf] %s: page %d has %d /MCID markers (>= %d); dropping /StructTreeRoot "
+                "in memory to prevent MuPDF hang",
+                label,
+                page_num,
+                mcid_count,
+                _MCID_HANG_THRESHOLD,
+            )
+
+        doc.xref_set_key(cat, "StructTreeRoot", "null")
+        return True
+    except Exception as exc:
+        logger.debug("could not inspect or drop /StructTreeRoot in memory: %s", exc)
+        return False
 
 
 def open_pdf(path: Path | str, *, repair: bool = True) -> fitz.Document:
@@ -191,11 +249,16 @@ def open_pdf(path: Path | str, *, repair: bool = True) -> fitz.Document:
     counting, rasterising to an image, splitting pages — where the recovery
     would cost a font scan and change nothing.
 
-    Returns a ``fitz.Document``; the caller owns closing it, exactly as with
-    ``fitz.open``.
+    On tagged PDFs where any page carries at least :data:`_MCID_HANG_THRESHOLD`
+    ``/MCID`` markers, ``/StructTreeRoot`` is cleared on the returned in-memory
+    ``fitz.Document`` before glyph recovery or rendering runs (the file on disk
+    is never modified). Callers should treat the returned handle as read-only
+    and avoid saving it back over the source file.
+
+    Returns a ``fitz.Document``; the caller owns closing it.
     """
     doc = fitz.open(path)
-    _strip_struct_tree_in_memory(doc)
+    _strip_struct_tree_in_memory(doc, path)
     if repair:
         apply_glyph_recovery(doc, path)
     return doc
