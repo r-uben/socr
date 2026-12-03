@@ -62,9 +62,12 @@ _REPAIR_PLAN: dict[tuple[str, int, int], GlyphRepairReport] = {}
 #: ``/ActualText`` overrides) untouched.
 _MCID_HANG_THRESHOLD = 2_000
 
-#: Matches actual inline marked-content property dictionaries (``<< ... /MCID N >> BDC``)
-#: rather than raw ``/MCID`` byte substrings inside PDF text strings or comments.
-_MCID_BDC_RE = re.compile(rb"<<[^<>]*/MCID\s+\d+\b[^<>]*>>\s*BDC\b")
+#: Matches actual inline marked-content property dictionaries (``<< ... /MCID N >> BDC``),
+#: allowing PDF hex strings (e.g. ``/ActualText <FEFF2212>``) inside the dictionary while
+#: ignoring raw ``/MCID`` byte substrings inside PDF text strings or comments.
+_MCID_BDC_RE = re.compile(
+    rb"<<(?:[^<>]|<[0-9A-Fa-f\s]*>)*?/MCID\s+\d+\b(?:[^<>]|<[0-9A-Fa-f\s]*>)*>>\s*BDC\b"
+)
 
 #: Cached per-file decision for whether ``/StructTreeRoot`` must be dropped in
 #: memory on open, keyed by ``(path, size, mtime_ns)``.
@@ -194,7 +197,8 @@ def _first_page_exceeding_mcid_threshold(
 
     Reads only raw content streams (``page.read_contents()`` and referenced Form
     XObjects via ``page.get_xobjects()``), which does not interpret text or walk
-    ``/StructTreeRoot``.
+    ``/StructTreeRoot``. Each unique Form XObject xref on a page is counted once
+    (a fast lower bound when the same form is invoked multiple times via ``/Do``).
     """
     xobj_counts: dict[int, int] = {}
     for idx in range(len(doc)):

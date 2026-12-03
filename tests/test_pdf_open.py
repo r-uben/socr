@@ -452,6 +452,27 @@ class TestOpenPdf:
         with open_pdf(xobj_pdf, repair=False) as doc:
             assert doc.xref_get_key(doc.pdf_catalog(), "StructTreeRoot")[0] == "null"
 
+        # 3. Tagged PDF whose BDC property dicts carry PDF hex strings (e.g.
+        #    /ActualText <FEFF2212>) must still be counted and stripped above threshold.
+        hex_pdf = tmp_path / "hex_actualtext_mcid.pdf"
+        with fitz.open() as src:
+            page = src.new_page()
+            mcid_hex_stream = b"".join(
+                f"/Span <</MCID {i} /ActualText <FEFF2212>>> BDC EMC\n".encode("ascii")
+                for i in range(pdf_module._MCID_HANG_THRESHOLD)
+            )
+            content_xref = src.get_new_xref()
+            src.update_object(content_xref, "<< >>")
+            src.update_stream(content_xref, mcid_hex_stream)
+            src.xref_set_key(page.xref, "Contents", f"{content_xref} 0 R")
+            struct_xref = src.get_new_xref()
+            src.update_object(struct_xref, "<< /Type /StructTreeRoot >>")
+            src.xref_set_key(src.pdf_catalog(), "StructTreeRoot", f"{struct_xref} 0 R")
+            src.save(hex_pdf)
+
+        with open_pdf(hex_pdf, repair=False) as doc:
+            assert doc.xref_get_key(doc.pdf_catalog(), "StructTreeRoot")[0] == "null"
+
     def test_open_pdf_tolerates_untagged_and_damaged_catalog(self, tmp_path, monkeypatch, caplog):
         """Untagged PDFs and handles with unreadable catalogs still open cleanly."""
         import logging
