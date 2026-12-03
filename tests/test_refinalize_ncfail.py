@@ -389,7 +389,8 @@ def test_bounded_header_exemption_accepts_edge_page_number_and_rejects_body_smug
         ({}, {"checksum": "sha256:wrong"}, "checksum mismatch"),
         ({}, {"ocria_finish": "length"}, "truncated reading"),
         ({}, {"ocria_text": "<table><tr><td>unclosed"}, "unclosed markup"),
-        # Blocking #1: shared omission of native number, native word, or native display math.
+        # Blocking #1: shared omission of native number, native word, native display math,
+        # full native lines whose tokens recur scattered elsewhere, or short words ("not", "GDP").
         (
             {"body": f"{_BROKEN_NATIVE}\n\nFootnote: excludes Alaska 17.4 percent."},
             {},
@@ -401,9 +402,67 @@ def test_bounded_header_exemption_accepts_edge_page_number_and_rejects_body_smug
             "shared omission of native 4+-letter word by both readers",
         ),
         (
-            {"body": f"{_BROKEN_NATIVE}\n\n$$y_t = \\alpha + \\beta x_t$$"},
+            {"body": f"{_BROKEN_NATIVE}\n\n$$x^2 + y^2$$"},
+            {
+                "ocria_text": _OCRIA_GOOD.replace("output rose.", "output rose.\n\nPlain x 2 y 2."),
+                "lighton_text": _LIGHTON_GOOD.replace(
+                    "output rose.", "output rose.\n\nPlain x 2 y 2."
+                ),
+            },
+            "shared omission of native display math block even when tokens recur in order",
+        ),
+        (
+            {"body": f"{_BROKEN_NATIVE}\n\nTotal business 4.0 percent.\n\nNot in GDP."},
             {},
-            "shared omission of native display math block by both readers",
+            "shared omission of whole native lines whose tokens recur scattered in table+prose",
+        ),
+        (
+            {"body": f"{_BROKEN_NATIVE}\n\nNote: 1. Annual rate."},
+            {
+                "ocria_text": _OCRIA_GOOD.replace(
+                    "<th>2002</th><th>2003</th>", "<th>Annual rate</th><th>1</th>"
+                ),
+                "lighton_text": _LIGHTON_GOOD.replace(
+                    "<th>2002</th><th>2003</th>", "<th>Annual rate</th><th>1</th>"
+                ),
+            },
+            "shared omission of native footnote whose words/digits recur in table header+cell",
+        ),
+        (
+            {"body": f"{_PROSE_ONLY_NATIVE}\n\nOutput did not fall in May."},
+            {
+                "ocria_text": (
+                    "<page_header><page_number>II-7</page_number></page_header>\n\n"
+                    f"{_PROSE_ONLY_TEXT}\n\nOutput did fall in May."
+                ),
+                "lighton_text": f"II-7\n\n{_PROSE_ONLY_TEXT}\n\nOutput did fall in May.",
+            },
+            "shared omission of short negation word 'not'",
+        ),
+        (
+            {
+                "body": (
+                    "> [page 1 unchecked: native_coverage=FAIL; scope=page; "
+                    "reason=text-like ink on this page has no visible text layer over it]\n\n"
+                    "Lead line one\n"
+                    "Lead line two\n"
+                    "II-7\n"
+                    "Tail line one\n"
+                    "Tail line two\n\n"
+                    "[page 1: uncovered text — see image]\n\n"
+                    "![Uncovered text page 1 region 1](figures/uncovered_text_p1_r1.png)"
+                )
+            },
+            {
+                "ocria_text": (
+                    "<page_header><page_number>II-7</page_number></page_header>\n\n"
+                    "Lead line one\nLead line two\nTail line one\nTail line two"
+                ),
+                "lighton_text": (
+                    "II-7\n\nLead line one\nLead line two\nTail line one\nTail line two"
+                ),
+            },
+            "interior line 'II-7' must not be excused by stripped <page_header> furniture",
         ),
         # Medium #5: Jaccard thresholds pinned per bucket.
         (
@@ -618,6 +677,51 @@ def test_crash_mid_apply_keeps_old_sidecar_and_rerun_recovers_cleanly(
         if e.get("kind") == ncfail.NATIVE_COVERAGE_TWO_READER_VERIFIED_KIND
     ]
     assert len(v_evs) == 1, f"crash recovery must not duplicate audit_log events: {v_evs}"
+
+
+def test_crash_after_sidecar_commit_in_sync_metadata_heals_on_rerun(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Medium #2: a crash inside ``_sync_metadata`` AFTER sidecar commit leaves the verified
+    sidecar on disk beside stale ``metadata.json`` / root index; rerunning ``--apply`` must
+    detect the mismatch and heal both metadata files instead of returning early forever."""
+    out, doc_dir = _make_run(tmp_path)
+    rdir = _write_readings(tmp_path)
+    real_write_json = ncfail.write_json
+
+    def crash_on_metadata(path: Path, data: dict) -> None:
+        if path == doc_dir / "metadata.json":
+            raise OSError("simulated crash writing metadata.json after sidecar commit")
+        real_write_json(path, data)
+
+    with monkeypatch.context() as m:
+        m.setattr(ncfail, "write_json", crash_on_metadata)
+        rc = ncfail.main([str(out), "--readings-dir", str(rdir), "--apply"])
+    assert rc == 1
+
+    # Sidecar IS committed as verified, while metadata.json & root index are still stale.
+    sc = json.loads((doc_dir / "pages" / "00001.json").read_text(encoding="utf-8"))
+    assert sc["status"] == "success"
+    stale_meta = json.loads((doc_dir / "metadata.json").read_text(encoding="utf-8"))
+    assert stale_meta["status"] == "partial" and stale_meta["pages_succeeded"] == 0
+
+    # Dry-run writes 0 bytes even with stale metadata.
+    before_dry = _snapshot(out)
+    assert ncfail.main([str(out), "--readings-dir", str(rdir)]) == 0
+    assert _snapshot(out) == before_dry
+
+    # Rerun with --apply heals metadata.json + root index cleanly.
+    assert ncfail.main([str(out), "--readings-dir", str(rdir), "--apply"]) == 0
+    healed_meta = json.loads((doc_dir / "metadata.json").read_text(encoding="utf-8"))
+    healed_root = json.loads((out / "metadata.json").read_text(encoding="utf-8"))
+    assert healed_meta["status"] == "completed" and healed_meta["pages_succeeded"] == 1
+    assert healed_root["files"][f"{_DOC}.pdf"]["status"] == "completed"
+    assert healed_root["files"][f"{_DOC}.pdf"]["pages_succeeded"] == 1
+
+    # Subsequent --apply is an exact 0-byte no-op.
+    after = _snapshot(out)
+    assert ncfail.main([str(out), "--readings-dir", str(rdir), "--apply"]) == 0
+    assert _snapshot(out) == after
 
 
 def test_genuine_fragment_mismatch_fails_loud_with_exit_1_and_skips_native_only(

@@ -111,6 +111,37 @@ _NCFAIL_FAILURE_MODES: frozenset[FailureMode] = frozenset(
 _ASSET_SUBDIRS = ("figures", "equations")
 _URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 _FAILED_TABLE_IMG_RE = re.compile(r"figures/failed_table_p\d+\.png$", re.IGNORECASE)
+_ORDERED_TOKEN_RE = re.compile(r"[A-Za-z]+|(?:(?<!\w)[-−])?\d+(?:,\d{3})*(?:\.\d+)?")
+
+
+def _ordered_tokens(text: str) -> tuple[str, ...]:
+    """Extract ordered lowercase word and signed-number tokens (including short words such as
+    ``not``, ``GDP``, ``CPI``, ``PCE``, ``Fed``), stripping thousands commas from numbers."""
+    out: list[str] = []
+    for raw in _ORDERED_TOKEN_RE.findall(text):
+        if raw[0].isalpha():
+            out.append(raw.lower())
+        else:
+            out.append(raw.replace("−", "-").replace(",", ""))
+    return tuple(out)
+
+
+def _count_contiguous_subseq(haystack: tuple[str, ...], needle: tuple[str, ...]) -> int:
+    """Count non-overlapping contiguous occurrences of *needle* inside *haystack*."""
+    n = len(needle)
+    if n == 0:
+        return 0
+    count = 0
+    i = 0
+    limit = len(haystack) - n
+    first = needle[0]
+    while i <= limit:
+        if haystack[i] == first and haystack[i : i + n] == needle:
+            count += 1
+            i += n
+        else:
+            i += 1
+    return count
 
 
 def _uncovered_text_img_re(page_num: int) -> re.Pattern[str]:
@@ -208,9 +239,15 @@ def _native_content_survives(
     *,
     running_furniture_pages: dict[str, frozenset[int]] | None = None,
 ) -> bool:
-    """Partial-witness anchor (``old_native ⊆ replacement``): blocks shared omissions where both
-    vision readers drop a footnote, sidebar, equation, number, or word already present in the
-    old native text layer."""
+    """Line-based partial-witness anchor (``old_native ⊆ replacement``): blocks shared omissions
+    where both vision readers drop a native line, footnote, short word (``not``, ``GDP``,
+    ``CPI``, ``Fed``), equation, or number already present in the old native text layer.
+
+    Every non-empty line of *old_text* (outside socr scaffolding/banners/image refs) must have
+    its complete ordered token sequence appear contiguously in *new_body* with at least equal
+    multiplicity. Only leading/trailing edge lines may alternatively be accounted for by a
+    validated stripped running header/footer line from *ship_raw_unfenced*.
+    """
     old_content = _extract_old_page_content(old_text, page_num)
     if not old_content.strip():
         return True
@@ -221,16 +258,8 @@ def _native_content_survives(
             return False
 
     old_lines = [ln for ln in old_content.splitlines() if ln.strip()]
-    if len(old_lines) > 2 * _FURNITURE_EDGE_LINE_COUNT:
-        interior = "\n".join(old_lines[_FURNITURE_EDGE_LINE_COUNT:-_FURNITURE_EDGE_LINE_COUNT])
-        body_nums = Counter(row_numbers(new_body))
-        for num, cnt in Counter(row_numbers(interior)).items():
-            if body_nums.get(num, 0) < cnt:
-                return False
-        body_words = Counter(w.lower() for w in _WORD_RE.findall(new_body))
-        for w, cnt in Counter(w.lower() for w in _WORD_RE.findall(interior)).items():
-            if body_words.get(w, 0) < cnt:
-                return False
+    n_lines = len(old_lines)
+    new_tokens = _ordered_tokens(new_body)
 
     safe_furn = _safe_stripped_furniture_text(
         ship_raw_unfenced,
@@ -238,14 +267,31 @@ def _native_content_survives(
         page_num=page_num,
         running_furniture_pages=running_furniture_pages,
     )
+    furn_token_lines = [_ordered_tokens(ln) for ln in safe_furn.splitlines() if ln.strip()]
+
+    required_seqs: Counter[tuple[str, ...]] = Counter()
+    for idx, line in enumerate(old_lines):
+        seq = _ordered_tokens(line)
+        if not seq:
+            continue
+        is_interior = (
+            n_lines > 2 * _FURNITURE_EDGE_LINE_COUNT
+            and _FURNITURE_EDGE_LINE_COUNT <= idx < n_lines - _FURNITURE_EDGE_LINE_COUNT
+        )
+        if not is_interior and any(
+            _count_contiguous_subseq(ft, seq) > 0 for ft in furn_token_lines
+        ):
+            continue
+        required_seqs[seq] += 1
+
+    for seq, needed in required_seqs.items():
+        if _count_contiguous_subseq(new_tokens, seq) < needed:
+            return False
+
     survival_corpus = f"{new_body}\n{safe_furn}" if safe_furn else new_body
     new_all_nums = Counter(row_numbers(survival_corpus))
     for num, cnt in Counter(row_numbers(old_content)).items():
         if new_all_nums.get(num, 0) < cnt:
-            return False
-    new_all_words = Counter(w.lower() for w in _WORD_RE.findall(survival_corpus))
-    for w, cnt in Counter(w.lower() for w in _WORD_RE.findall(old_content)).items():
-        if new_all_words.get(w, 0) < cnt:
             return False
     return True
 
@@ -574,8 +620,6 @@ def _rebuild_sidecar(
     )
     if old_status is PageStatus.ERROR and any(c.result is CheckResult.FAIL for c in surviving):
         final_output.status = PageStatus.ERROR
-    if surviving and final_output.failure_mode is FailureMode.TEXT_INK_UNREAD:
-        final_output.failure_mode = FailureMode.AUDIT_FAILED
 
     # Preserve any surviving non-canonical, non-native_coverage ``> [page ...]`` banner line
     # from old_text that apply_verdict_marks did not already emit.
@@ -668,6 +712,42 @@ def _rebuild_sidecar(
     return new_sc, final_output.text, ev
 
 
+def _metadata_needs_sync(doc_dir: Path, meta: dict, loaded: list[tuple[Path, dict]]) -> bool:
+    """True when at least one sidecar carries ``native_coverage_two_reader_verified`` AND
+    ``metadata.json`` or the root index still holds stale pre-commit counts or status
+    (e.g. after a crash between sidecar commit and ``_sync_metadata``)."""
+    if not any(
+        isinstance(e, dict) and e.get("kind") == NATIVE_COVERAGE_TWO_READER_VERIFIED_KIND
+        for _p, sc in loaded
+        for e in (sc.get("audit_events") or ())
+    ):
+        return False
+    all_scs = [sc for _p, sc in loaded]
+    n_ok = sum(1 for s in all_scs if s.get("status") == "success")
+    n_warn = sum(1 for s in all_scs if s.get("status") == "warning")
+    n_err = sum(1 for s in all_scs if s.get("status") == "error")
+    expected_status = "completed" if (n_warn == 0 and n_err == 0) else "partial"
+    if (
+        meta.get("pages_succeeded") != n_ok
+        or meta.get("pages_warned") != n_warn
+        or meta.get("pages_failed") != n_err
+        or meta.get("status") != expected_status
+    ):
+        return True
+    root_path = doc_dir.parent / "metadata.json"
+    if root_path.is_file():
+        root = read_json(root_path)
+        entry = (root.get("files") or {}).get(meta.get("key"))
+        if isinstance(entry, dict) and (
+            entry.get("pages_succeeded") != n_ok
+            or entry.get("pages_warned") != n_warn
+            or entry.get("pages_failed") != n_err
+            or entry.get("status") != expected_status
+        ):
+            return True
+    return False
+
+
 def _sync_metadata(
     doc_dir: Path,
     meta_path: Path,
@@ -732,6 +812,8 @@ def refinalize_document(
 
     targets = [(p, sc) for p, sc in loaded if selects_ncfail(sc)]
     if not targets:
+        if apply and _metadata_needs_sync(doc_dir, meta, loaded):
+            _sync_metadata(doc_dir, meta_path, meta, loaded, {})
         return []
 
     running_furniture_pages = _doc_running_furniture_pages(loaded)
