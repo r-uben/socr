@@ -412,7 +412,7 @@ def refinalize_page(
             if matched_clauses
             else clause_records(page_num, (CHART_SKELETON_LABEL,), CHART_SKELETON_KIND)
         )
-        reason_re = re.compile(r";\s*reason=([^\]]+)\]$")
+        reason_re = re.compile(r";\s*reason=(.+)\]$")
         kept_lines: list[str] = []
         in_leading = True
         for ln in body.splitlines():

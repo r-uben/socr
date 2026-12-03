@@ -283,6 +283,51 @@ def test_process_does_not_suppress_save_figures_phase_on_drawn_chart_page(
     assert side_off["unshipped_figure_kind"] == UNCAPTIONED_CROP_KIND
 
 
+def test_save_figures_zero_extracted_figures_live_defers_and_refinalize_upgrades(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Medium pin (Greenbook 2004-09 p12 shape): on a ``save_figures=True`` run where the
+    figure extractor finds 0 figures, the live path intentionally stays mark-only
+    (``CHART_SKELETON_KIND``, ``refs=[]``) during ``_phase_agentic`` so it never suppresses
+    the figure phase. Afterwards, because neither the body nor ``figure_refs`` carries a
+    picture, ``socr-refinalize-unshipped-figures`` upgrades the page to ``UNCAPTIONED_CROP_KIND``
+    with one whole-page PNG while keeping ``warning`` / ``partial`` (never restamping SUCCESS).
+    Also pins that a sidecar carrying ``figure_refs`` with no inline markdown link is left untouched."""
+    pdf = _pdf_holding(tmp_path / "no_regions_save_figs.pdf", SKELETON)
+    side_live, text_live, _meta_live, dir_live, _ = _run_process(
+        tmp_path, monkeypatch, pdf, "save-zero-figs", SKELETON, save_figures=True
+    )
+
+    # Live path with save_figures=True defers to the figure phase (mark-only, no PNG).
+    assert side_live["unshipped_figure_kind"] == CHART_SKELETON_KIND
+    assert side_live["unshipped_figure_refs"] == []
+    assert not side_live.get("figure_refs")
+    assert "![" not in text_live
+
+    # Pin belt-and-braces figure_refs guard: if sidecar["figure_refs"] is non-empty even
+    # without an inline markdown image in body, refinalize_page refuses to add a second PNG.
+    side_with_ref = dict(side_live)
+    side_with_ref["figure_refs"] = [{"figure_num": 1, "image_path": "figures/figure_1_page1.png"}]
+    assert tool.refinalize_page(side_with_ref, pdf, dir_live / "figures", 3, render=False) is None
+
+    # With 0 extracted figures, refinalize upgrades the refless CHART_SKELETON page to a
+    # whole-page PNG, replaces the banner, and stays WARNING / partial.
+    changes = tool.refinalize_document(dir_live, pdf_dir=tmp_path)
+    assert len(changes) == 1
+    assert changes[0].kind == UNCAPTIONED_CROP_KIND and changes[0].crops == 1
+
+    frag_after = (dir_live / "pages" / "00001.md").read_text(encoding="utf-8")
+    side_after = json.loads((dir_live / "pages" / "00001.json").read_text(encoding="utf-8"))
+    meta_after = json.loads((dir_live / "metadata.json").read_text(encoding="utf-8"))
+    pngs = list((dir_live / "figures").glob("unshipped_figure_p1_*.png"))
+    assert len(pngs) == 1 and f"](figures/{pngs[0].name})" in frag_after
+    assert side_after["unshipped_figure_kind"] == UNCAPTIONED_CROP_KIND
+    assert side_after["status"] == "warning"
+    assert meta_after["status"] == "partial"
+    fig_marks = [m for m in leading_mark_blocks(frag_after, 1) if "figure_text=UNKNOWN" in m]
+    assert len(fig_marks) == 1 and "picture of the full page" in fig_marks[0]
+
+
 def test_refinalize_upgrades_legacy_chart_skeleton_sidecar_including_older_wording(
     tmp_path: Path,
 ) -> None:
