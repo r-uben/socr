@@ -11,11 +11,18 @@ Safety invariants (fail closed):
   * DRY-RUN BY DEFAULT: without ``--apply``, verifies and reports counts without
     writing any file.
   * Strict identity & independence: every reading must carry a non-empty
-    ``input_checksum`` matching the document, match ``doc`` and ``page``, not be
-    truncated (``finish_reason == "length"``), and have closed markup. Every pair must
-    come from two distinct, independent vision models (verified by model ID and family;
-    non-vision engines such as ``native``, ``native+math``, ``marker``, and unidentified
-    ``vllm`` are ineligible).
+    ``input_checksum`` matching the document, match ``doc`` and ``page``, finish
+    cleanly (``finish_reason`` missing/empty or ``"stop"``), carry a recognized model
+    belonging to its reader directory's base family, and have closed markup. Every pair
+    must come from two distinct, recognized, independent vision-model families (non-vision
+    engines such as ``native``, ``native+math``, ``marker``, and unidentified ``vllm``
+    are ineligible).
+  * Dissenting-reader surfacing: when two independent readers agree bidirectionally while
+    another valid loaded reader (or an independent existing vision reading being replaced)
+    disagrees, the consensus table ships as ``warning`` (never ``success``) with a
+    canonical ``second_reader_numbers`` mark, ``dissenting_readers`` metadata on the
+    verified event and provenance log, and prior table distrust left unresolved in
+    ``tables_trust.json``.
   * Strict bidirectional table agreement + table-count floor: both readers must agree
     bidirectionally on ALL tables (no subset-table dropping) and carry at least as many
     tables as the page originally had (never shipping a tableless page as verified).
@@ -50,6 +57,7 @@ from socr.core.html_tables import convert_html_tables
 from socr.core.marks import (
     DISPUTED_TABLE_MARK_RE,
     MARK_FAMILIES,
+    SCOPE_PAGE,
     SOCR_MARKER_RE,
     UNVERIFIED_TABLE_MARK_RE,
     Check,
@@ -111,6 +119,17 @@ READER_SUBDIRS: dict[str, str] = {
     "paddleocr": "out_paddleocr",
     "qwen3vl": "out_qwen3vl",
     "gemini": "out_gemini",
+}
+
+#: Expected canonical base-model family for each reader directory under ``--readings-dir``.
+#: Readings whose ``model`` resolves to an unknown or mismatched family fail closed so
+#: custom serving aliases cannot bypass family-independence checks.
+_READER_FAMILIES: dict[str, str] = {
+    "ocria": "qwen",
+    "lighton": "lighton",
+    "paddleocr": "ernie",
+    "qwen3vl": "qwen",
+    "gemini": "gemini",
 }
 
 #: Strictly table-specific verdict checks that bidirectional two-reader table
@@ -181,7 +200,10 @@ _MODEL_FAMILY_MAP: tuple[tuple[str, str], ...] = (
     ("ocria", "qwen"),
     ("qwen", "qwen"),
     ("lighton", "lighton"),
-    ("paddleocr", "ernie"),
+    ("paddle", "ernie"),
+    ("pp-ocr", "ernie"),
+    ("ppocr", "ernie"),
+    ("pp-structure", "ernie"),
     ("ernie", "ernie"),
     ("gemini", "gemini"),
     ("deepseek", "deepseek"),
@@ -252,6 +274,7 @@ class VerifiedTableMatch:
     reader_b_model: str
     body_markdown: str
     keep_existing_body: bool = False
+    dissenting_readers: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -264,42 +287,49 @@ class PageRecoveryResult:
     before_status: str
     after_status: str
     winner_pair: str = ""
+    dissenting_count: int = 0
 
 
 def _model_family(identity: str) -> str:
-    """Return canonical base-model family for *identity*, or normalized lowercase."""
+    """Return canonical base-model family for *identity*, or ``""`` when unrecognized."""
     low = identity.strip().lower()
     if not low:
         return ""
     for tok, family in _MODEL_FAMILY_MAP:
         if tok in low:
             return family
-    return low
+    return ""
 
 
 def _models_independent(model_a: str, model_b: str) -> bool:
-    """True only when *model_a* and *model_b* are both non-empty and from distinct families."""
-    a = model_a.strip().lower()
-    b = model_b.strip().lower()
-    if not a or not b or a == b:
+    """True only when *model_a* and *model_b* both resolve to recognized, distinct families."""
+    fam_a = _model_family(model_a)
+    fam_b = _model_family(model_b)
+    if not fam_a or not fam_b:
         return False
-    return _model_family(a) != _model_family(b)
+    return fam_a != fam_b
 
 
 def _existing_vision_identity(sidecar: dict) -> str:
     """Return a concrete vision-model identity for an existing shipped page, or ``""`` when
-    the page was not produced by an allowlisted vision engine (fail closed on ``native``,
-    ``native+math``, ``marker``, ``nougat``, and bare ``vllm`` without ``provider_model``)."""
+    the page was not produced by an allowlisted vision engine with a recognized family (fail
+    closed on ``native``, ``native+math``, ``marker``, ``nougat``, bare ``vllm`` without
+    ``provider_model``, and unrecognized serving aliases)."""
     win = sidecar.get("winning_output") or {}
     engine = str(win.get("engine") or sidecar.get("engine") or "").strip().lower()
     provider_model = str(win.get("provider_model") or "").strip()
     provider_id = str(win.get("provider_id") or "").strip()
     if engine in _PURE_VISION_ENGINES:
-        return provider_model or provider_id or engine
+        ident = provider_model or provider_id or engine
+        return ident if _model_family(ident) else ""
     if engine == "vllm":
         ident = provider_model or provider_id
         low = ident.lower()
-        if ident and not any(bad in low for bad in ("native", "marker", "nougat", "pymupdf")):
+        if (
+            ident
+            and not any(bad in low for bad in ("native", "marker", "nougat", "pymupdf"))
+            and _model_family(ident)
+        ):
             return ident
     return ""
 
@@ -311,13 +341,15 @@ def _valid_reading(
     expected_doc: str,
     expected_page: int,
     min_tables: int,
+    expected_family: str = "",
 ) -> tuple[bool, str, str, str]:
     """Validate one reading JSON record. Returns ``(ok, raw_text, norm_tables, model)``.
 
     Fails closed unless the reading carries a non-empty ``input_checksum`` matching
-    *expected_checksum*, names *expected_doc* and *expected_page*, names a non-empty
-    ``model``, was not cut off (``finish_reason == "length"``), has closed markup, and
-    contains at least *min_tables* parsed markdown/HTML tables.
+    *expected_checksum*, names *expected_doc* and *expected_page*, names a recognized
+    ``model`` matching *expected_family* (when given), finished cleanly
+    (``finish_reason`` absent/empty or ``"stop"``), has closed markup, and contains at
+    least *min_tables* parsed markdown/HTML tables.
     """
     if not isinstance(rec, dict):
         return False, "", "", ""
@@ -336,10 +368,16 @@ def _valid_reading(
     except (TypeError, ValueError):
         return False, "", "", ""
     model = str(rec.get("model") or "").strip()
-    if not model:
+    fam = _model_family(model)
+    if not model or not fam:
         return False, "", "", ""
-    if rec.get("finish_reason") == "length":
+    if expected_family and fam != expected_family:
         return False, "", "", ""
+    raw_fr = rec.get("finish_reason")
+    if raw_fr is not None:
+        fr_str = str(raw_fr).strip().lower()
+        if fr_str and fr_str != "stop":
+            return False, "", "", ""
     raw = rec.get("text")
     if not isinstance(raw, str) or not raw.strip():
         return False, "", "", ""
@@ -352,6 +390,44 @@ def _valid_reading(
     if len(tables) < max(1, min_tables):
         return False, "", "", ""
     return True, raw, norm, model
+
+
+def _find_dissenting_readers(
+    ship_norm: str,
+    loaded: dict[str, tuple[str, str, str]],
+    *,
+    used_keys: frozenset[str],
+    existing_norm: str = "",
+    existing_identity: str = "",
+) -> tuple[dict[str, Any], ...]:
+    """Compare *ship_norm* against every other valid loaded vision reading (and an
+    existing vision reading when replacing it) and return structured dissent records
+    whenever any reader does not bidirectionally agree."""
+    candidates: list[tuple[str, str, str]] = [
+        (key, norm, model) for key, (_raw, norm, model) in loaded.items() if key not in used_keys
+    ]
+    if existing_norm and existing_identity and "existing" not in used_keys:
+        candidates.append(("existing", existing_norm, existing_identity))
+
+    dissents: list[dict[str, Any]] = []
+    for key, cand_norm, cand_model in sorted(candidates, key=lambda item: item[0]):
+        fwd = compare_readings(ship_norm, cand_norm, chart_picture=False)
+        bwd = compare_readings(cand_norm, ship_norm, chart_picture=False)
+        if fwd.outcome is Agreement.AGREE and bwd.outcome is Agreement.AGREE:
+            continue
+        if Agreement.DISAGREE in (fwd.outcome, bwd.outcome):
+            outcome = Agreement.DISAGREE.value
+        else:
+            outcome = fwd.outcome.value if fwd.outcome is not Agreement.AGREE else bwd.outcome.value
+        dissents.append(
+            {
+                "reader": key,
+                "model": cand_model,
+                "outcome": outcome,
+                "diff_count": len(fwd.differences) + len(bwd.differences),
+            }
+        )
+    return tuple(dissents)
 
 
 def _bi_agree(norm_a: str, norm_b: str) -> bool:
@@ -886,6 +962,7 @@ def verify_page_from_readings(
             expected_doc=doc_name,
             expected_page=page_num,
             min_tables=min_tables,
+            expected_family=_READER_FAMILIES.get(key, ""),
         )
         if ok:
             loaded[key] = (raw, norm, model)
@@ -924,9 +1001,17 @@ def verify_page_from_readings(
             return None
         raw_ship = raw_a if ship_key == key_a else raw_b
         raw_partner = raw_b if ship_key == key_a else raw_a
+        ship_norm = na if ship_key == key_a else nb
         ship_model = ma if ship_key == key_a else mb
         partner_model = mb if ship_key == key_a else ma
         cleaned = _clean_reading_for_ship(raw_ship)
+        dissents = _find_dissenting_readers(
+            ship_norm,
+            loaded,
+            used_keys=frozenset({key_a, key_b}),
+            existing_norm=existing_norm,
+            existing_identity=existing_identity,
+        )
         if bucket == "unverified":
             # Splice ONLY the verified table block(s) into the existing page so 100% of
             # existing prose, footnotes, equations, and figure links stay byte-for-byte intact.
@@ -941,6 +1026,7 @@ def verify_page_from_readings(
                 reader_b_model=partner_model,
                 body_markdown=spliced,
                 keep_existing_body=True,
+                dissenting_readers=dissents,
             )
         if not _corroborates_non_table_content(
             old_text,
@@ -958,6 +1044,7 @@ def verify_page_from_readings(
             reader_a_model=ship_model,
             reader_b_model=partner_model,
             body_markdown=cleaned,
+            dissenting_readers=dissents,
         )
 
     def _try_existing(tier: str, reader_key: str, winner_pair: str) -> VerifiedTableMatch | None:
@@ -968,6 +1055,11 @@ def verify_page_from_readings(
             return None
         if not _bi_agree(nk, existing_norm):
             return None
+        dissents = _find_dissenting_readers(
+            existing_norm,
+            loaded,
+            used_keys=frozenset({"existing", reader_key}),
+        )
         return VerifiedTableMatch(
             tier=tier,
             winner_source="existing",
@@ -976,6 +1068,7 @@ def verify_page_from_readings(
             reader_b_model=mk,
             body_markdown=_strip_table_marks_from_existing(old_text, page_num),
             keep_existing_body=True,
+            dissenting_readers=dissents,
         )
 
     # 1. Free OCRia-1 + LightOnOCR-2 strict bidirectional agreement ($0)
@@ -1157,7 +1250,30 @@ def _rebuild_page(
                 ),
             )
         )
-    keep_failed_img = any(c.check in (Check.FIGURE_TEXT, Check.CHART_REGION) for c in surviving)
+    if match.dissenting_readers and not any(
+        c.check == Check.SECOND_READER_NUMBERS for c in surviving
+    ):
+        has_disagree = any(
+            d.get("outcome") == Agreement.DISAGREE.value for d in match.dissenting_readers
+        )
+        dissent_summary = ", ".join(
+            f"{d['reader']} ({d['model']}, {d['outcome']}, {d['diff_count']} diff(s))"
+            for d in match.dissenting_readers
+        )
+        surviving.append(
+            VerdictClause(
+                check=Check.SECOND_READER_NUMBERS,
+                result=CheckResult.FAIL if has_disagree else CheckResult.UNKNOWN,
+                scope=SCOPE_PAGE,
+                reason=(
+                    f"independent reader(s) disagreed with the {match.winner_pair} "
+                    f"consensus table: {dissent_summary}"
+                ),
+            )
+        )
+    keep_failed_img = any(
+        c.check in (Check.FIGURE_TEXT, Check.CHART_REGION) for c in surviving
+    ) or bool(match.dissenting_readers)
     body = match.body_markdown
     if not match.keep_existing_body:
         body = _preserve_figure_links(
@@ -1233,6 +1349,22 @@ def _rebuild_page(
     )
     final_output.audit_passed = pub_passed
 
+    event_data: dict[str, Any] = {
+        "tier": match.tier,
+        "winner_pair": match.winner_pair,
+        "winner_source": match.winner_source,
+        "reader_a_model": match.reader_a_model,
+        "reader_b_model": match.reader_b_model,
+        "prior_bucket": bucket,
+    }
+    dissent_note = ""
+    if match.dissenting_readers:
+        event_data["dissenting_readers"] = [dict(d) for d in match.dissenting_readers]
+        readers_str = ", ".join(
+            f"{d['reader']}:{d['model']}({d['outcome']})" for d in match.dissenting_readers
+        )
+        dissent_note = f"; dissenting_readers=[{readers_str}]"
+
     event_dict = {
         "page_num": page_num,
         "kind": TABLE_TWO_READER_VERIFIED_KIND,
@@ -1240,16 +1372,9 @@ def _rebuild_page(
         "detail": (
             f"table(s) verified via bidirectional two-reader consensus "
             f"({match.winner_pair}: {match.reader_a_model} + {match.reader_b_model}, "
-            f"tier={match.tier}, prior={bucket})"
+            f"tier={match.tier}, prior={bucket}{dissent_note})"
         ),
-        "data": {
-            "tier": match.tier,
-            "winner_pair": match.winner_pair,
-            "winner_source": match.winner_source,
-            "reader_a_model": match.reader_a_model,
-            "reader_b_model": match.reader_b_model,
-            "prior_bucket": bucket,
-        },
+        "data": event_data,
     }
 
     winning_dict = final_output.to_dict()
@@ -1263,14 +1388,20 @@ def _rebuild_page(
     new_sidecar["page_fingerprint"] = _page_blob_key(winning_dict)
     new_sidecar["socr_version"] = _socr_version()
     new_sidecar["socr_source_digest"] = _socr_source_digest()
-    new_sidecar["table_ladder_disposition"] = "accepted"
+    new_sidecar["table_ladder_disposition"] = (
+        FailureMode.TABLE_UNVERIFIED.value if match.dissenting_readers else "accepted"
+    )
     new_sidecar["table_ladder_incomplete"] = False
     new_sidecar["native_table_unverifiable"] = False
     new_sidecar["native_table_structure_failed"] = False
     new_sidecar["scanned_table_evidence_failed"] = False
     new_sidecar["disposition"] = {
         "ending": "model_output",
-        "primary_reason": "two_reader_table_verified",
+        "primary_reason": (
+            "two_reader_table_verified_with_dissent"
+            if match.dissenting_readers
+            else "two_reader_table_verified"
+        ),
     }
     prior_events = [
         e
@@ -1551,7 +1682,7 @@ def refinalize_document(
             raise RuntimeError(f"{frag_path}: fragment does not match sidecar text")
         doc_md = _swap_page_in_doc_md(doc_md, page_num, old_text, new_text, md_paths[0])
 
-        log_rec = {
+        log_rec: dict[str, Any] = {
             "bucket": bucket,
             "tier": match.tier,
             "winner_pair": match.winner_pair,
@@ -1568,6 +1699,8 @@ def refinalize_document(
             },
             "socr_source_digest": new_sidecar["socr_source_digest"],
         }
+        if match.dissenting_readers:
+            log_rec["dissenting_readers"] = [dict(d) for d in match.dissenting_readers]
         planned.append((sc_path, new_text, new_sidecar, event_dict, log_rec))
         results.append(
             PageRecoveryResult(
@@ -1579,6 +1712,7 @@ def refinalize_document(
                 before_status=before_status,
                 after_status=new_sidecar["status"],
                 winner_pair=match.winner_pair,
+                dissenting_count=len(match.dissenting_readers),
             )
         )
 
@@ -1698,6 +1832,7 @@ def main(argv: list[str] | None = None) -> int:
 
     counts: Counter = Counter()
     transitions: Counter = Counter()
+    dissenting_pages = 0
     skipped: Counter = Counter()
     failed: list[tuple[Path, str]] = []
 
@@ -1717,6 +1852,8 @@ def main(argv: list[str] | None = None) -> int:
             counts[(r.bucket, r.outcome, r.tier)] += 1
             if r.outcome == "verified":
                 transitions[(r.before_status, r.after_status)] += 1
+                if r.dissenting_count:
+                    dissenting_pages += 1
 
     mode = "APPLIED" if args.apply else "DRY-RUN"
     print(f"=== {TOOL} ({mode}) ===")
@@ -1725,6 +1862,8 @@ def main(argv: list[str] | None = None) -> int:
     verified_n = sum(n for (_b, o, _t), n in counts.items() if o == "verified")
     unresolved_n = sum(n for (_b, o, _t), n in counts.items() if o == "unresolved")
     print(f"Total verified: {verified_n}, unresolved: {unresolved_n}")
+    if dissenting_pages:
+        print(f"  with dissenting reader(s) (marked warning): {dissenting_pages}")
     for (before, after), n in sorted(transitions.items()):
         print(f"  status {before} -> {after}: {n}")
     for reason, n in sorted(skipped.items()):

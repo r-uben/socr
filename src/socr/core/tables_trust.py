@@ -57,9 +57,10 @@ from socr.tables.source_evidence import LABEL_UNVERIFIED_KIND
 # distrust. It only arrives later in the pipeline.
 #: Audit event emitted when two independent vision readers agree bidirectionally
 #: on a page's tables (e.g. via ``socr-refinalize-tables``). Resolves prior
-#: value/structure table-distrust events chronologically; NEVER clears
-#: ``NON_RESOLVABLE_DISTRUST_KINDS`` (such as row-label binding doubts, which
-#: value-only agreement cannot verify).
+#: value/structure table-distrust events chronologically when unanimous (no
+#: ``data["dissenting_readers"]``); NEVER clears ``NON_RESOLVABLE_DISTRUST_KINDS``
+#: (such as row-label binding doubts, which value-only agreement cannot verify)
+#: and NEVER clears prior distrust when another valid loaded reader dissented.
 TABLE_TWO_READER_VERIFIED_KIND: str = "table_two_reader_verified"
 
 RESOLVING_KINDS: frozenset[str] = frozenset(
@@ -620,7 +621,10 @@ def build_tables_trust(
         if kind not in RESOLVING_KINDS:
             continue
         page_num = getattr(event, "page_num", 0)
-        table_id = (getattr(event, "data", None) or {}).get("table_id")
+        data = getattr(event, "data", None) or {}
+        if kind == TABLE_TWO_READER_VERIFIED_KIND and data.get("dissenting_readers"):
+            continue
+        table_id = data.get("table_id")
         if table_id is not None:
             resolved_table_last_idx[(page_num, str(table_id))] = idx
         elif kind in WHOLE_PAGE_RESOLVING_KINDS:
