@@ -1120,8 +1120,32 @@ def test_medium_guards_partial_pages_event_order_ditto_and_nested_lookup(tmp_pat
 
 
 def test_all_active_tiers_and_cli_dry_run(tmp_path: Path, capsys) -> None:
-    """Pins tiers 3b, 3d, 4, 5a, 5b, 5c, 5e and CLI dry-run default."""
+    """Pins tiers 2a, 2b, 2c, 2d, 3b, 3d, 4, 5a, 5b, 5c, 5d, 5e and CLI dry-run default."""
     tier_specs = [
+        (
+            "2a_ocria_paddleocr_agree",
+            "withheld",
+            "qwen",
+            [("out_ocria", "ocria-1"), ("out_paddleocr", "PaddlePaddle/PaddleOCR-VL-1.8")],
+        ),
+        (
+            "2b_lighton_paddleocr_agree",
+            "withheld",
+            "qwen",
+            [("out_lighton", "lighton-2"), ("out_paddleocr", "PaddlePaddle/PaddleOCR-VL-1.8")],
+        ),
+        (
+            "2c_qwen3vl_paddleocr_agree",
+            "withheld",
+            "qwen",
+            [("out_qwen3vl", "qwen3-vl-30b"), ("out_paddleocr", "PaddlePaddle/PaddleOCR-VL-1.8")],
+        ),
+        (
+            "2d_existing_paddleocr_agree",
+            "unverified",
+            "qwen",
+            [("out_paddleocr", "PaddlePaddle/PaddleOCR-VL-1.8")],
+        ),
         (
             "3b_lighton_qwen3vl_agree",
             "withheld",
@@ -1147,6 +1171,12 @@ def test_all_active_tiers_and_cli_dry_run(tmp_path: Path, capsys) -> None:
             "withheld",
             "qwen",
             [("out_gemini", "gemini-4"), ("out_qwen3vl", "qwen3-vl-30b")],
+        ),
+        (
+            "5d_gemini_paddleocr_agree",
+            "withheld",
+            "qwen",
+            [("out_gemini", "gemini-4"), ("out_paddleocr", "PaddlePaddle/PaddleOCR-VL-1.8")],
         ),
         ("5e_gemini_existing_agree", "unverified", "qwen", [("out_gemini", "gemini-4")]),
     ]
@@ -1923,3 +1953,315 @@ def test_preserve_figure_links_rewrites_absolute_target_inside_new_body(tmp_path
     assert rebuilt.count("figures/spliced_chart_p1.png") == 1
     assert "![Body chart](figures/spliced_chart_p1.png)" in rebuilt
     assert "![CDN](//cdn.example/a.png)" in rebuilt
+
+
+def test_paddleocr_tiers_ship_full_page_partner_body_and_preserve_provenance(
+    tmp_path: Path,
+) -> None:
+    """PaddleOCR-VL-1.8 tiers (2a, 2b, 2c, 5d) must ship the clean single-pass full-page
+    partner's body rather than PaddleOCR's 2-stage layout-cropped body (which can duplicate
+    overlapping footnote regions), while recording PaddleOCR as reader_b in provenance."""
+    clean_partner = f"{_HTML_REAL_TABLE}\n\nNote 1. Seasonally adjusted annual rate."
+    # Simulate 2-stage PP-DocLayoutV4 overlapping footnote box duplicating the footnote line.
+    paddle_with_dup = (
+        f"{_HTML_REAL_TABLE_EXPANDED}\n\n"
+        "Note 1. Seasonally adjusted annual rate.\n\n"
+        "Note 1. Seasonally adjusted annual rate."
+    )
+    cases = [
+        (
+            "2a_ocria_paddleocr_agree",
+            "out_ocria",
+            "llamaindex/OCRia-1",
+            "ocria",
+            "ocria+paddleocr",
+            "vllm",
+        ),
+        (
+            "2b_lighton_paddleocr_agree",
+            "out_lighton",
+            "lightonai/LightOnOCR-2-1B",
+            "lighton",
+            "lighton+paddleocr",
+            "vllm",
+        ),
+        (
+            "2c_qwen3vl_paddleocr_agree",
+            "out_qwen3vl",
+            "Qwen/Qwen3-VL-30B-A3B-Instruct",
+            "qwen3vl",
+            "qwen3vl+paddleocr",
+            "vllm",
+        ),
+        (
+            "5d_gemini_paddleocr_agree",
+            "out_gemini",
+            "gemini-4-neon",
+            "gemini",
+            "gemini+paddleocr",
+            "gemini",
+        ),
+    ]
+    for tier, partner_sub, partner_model, expected_source, expected_pair, expected_eng in cases:
+        doc_name = f"fed-{tier}"
+        doc_dir = _make_finished_doc(
+            tmp_path / f"out_{tier}",
+            doc_name,
+            page_text=(
+                "[page 1 failed: unverifiable table — see image]\n\n"
+                "Note 1. Seasonally adjusted annual rate."
+            ),
+            status="error",
+            failure_mode="table_withheld",
+            clauses=[],
+            audit_events=[
+                {"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}}
+            ],
+            trust_reasons=["table_ladder_withheld"],
+            tables_meta={
+                "shipped_text": 0,
+                "verified_text": 0,
+                "unverified_text": 0,
+                "withheld": 1,
+            },
+        )
+        r = tmp_path / f"r_{tier}"
+        _write_reading(r, partner_sub, doc_name, 1, text=clean_partner, model=partner_model)
+        _write_reading(
+            r,
+            "out_paddleocr",
+            doc_name,
+            1,
+            text=paddle_with_dup,
+            model="PaddlePaddle/PaddleOCR-VL-1.8",
+        )
+
+        res = refinalize_document(doc_dir, r, apply=True)
+        assert len(res) == 1
+        assert res[0].outcome == "verified", tier
+        assert res[0].tier == tier
+        assert res[0].winner_pair == expected_pair
+
+        frag_md = (doc_dir / "pages" / "00001.md").read_text(encoding="utf-8")
+        doc_md = (doc_dir / f"{doc_name}.md").read_text(encoding="utf-8")
+        sc = json.loads((doc_dir / "pages" / "00001.json").read_text(encoding="utf-8"))
+        # Clean partner body shipped (footnote appears once, not duplicated by layout crops).
+        assert frag_md.count("Seasonally adjusted annual rate.") == 1, tier
+        assert doc_md.count("Seasonally adjusted annual rate.") == 1, tier
+        assert sc["winning_output"]["engine"] == expected_eng, tier
+        assert sc["winning_output"]["provider_model"] == partner_model, tier
+        ev = next(e for e in sc["audit_events"] if e.get("kind") == "table_two_reader_verified")
+        assert ev["data"]["winner_source"] == expected_source
+        assert ev["data"]["winner_pair"] == expected_pair
+        assert ev["data"]["reader_a_model"] == partner_model
+        assert ev["data"]["reader_b_model"] == "PaddlePaddle/PaddleOCR-VL-1.8"
+
+
+def test_paddleocr_family_independence_tier_priority_and_prose_gate(tmp_path: Path) -> None:
+    """Pins ERNIE family independence (blocking paddleocr+ernie and paddleocr+paddleocr),
+    tier priority (1_strict_ab > 2a_ocria_paddleocr_agree > 5a_gemini_ocria_agree),
+    2d_existing_paddleocr_agree apply path, and fail-closed prose gate on paddleocr pairs."""
+    doc_name = "fed-paddle-guard"
+    withheld_body = (
+        "[page 1 failed: unverifiable table — see image]\n\nNote 1. Excludes Alaska 17.4 percent."
+    )
+
+    def _make_withheld(subdir: str) -> Path:
+        return _make_finished_doc(
+            tmp_path / subdir,
+            doc_name,
+            page_text=withheld_body,
+            status="error",
+            failure_mode="table_withheld",
+            clauses=[],
+            audit_events=[
+                {"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}}
+            ],
+            trust_reasons=["table_ladder_withheld"],
+            tables_meta={
+                "shipped_text": 0,
+                "verified_text": 0,
+                "unverified_text": 0,
+                "withheld": 1,
+            },
+        )
+
+    full_ok = f"{_HTML_REAL_TABLE}\n\nNote 1. Excludes Alaska 17.4 percent."
+    full_ok_exp = f"{_HTML_REAL_TABLE_EXPANDED}\n\nNote 1. Excludes Alaska 17.4 percent."
+    bad_table = _HTML_REAL_TABLE.replace("1.6", "99.9")
+    assert bad_table != _HTML_REAL_TABLE
+
+    # 1. Same-family ERNIE pairs MUST fail closed (ERNIE-4.5 + PaddleOCR-VL-1.8,
+    #    PaddleOCR-VL-1.6 + PaddleOCR-VL-1.8, and misplaced Qwen inside out_paddleocr).
+    for label, sub_a, mod_a, sub_b, mod_b in (
+        (
+            "ernie_vs_paddleocr",
+            "out_ocria",
+            "baidu/ERNIE-4.5-VL-28B",
+            "out_paddleocr",
+            "PaddlePaddle/PaddleOCR-VL-1.8",
+        ),
+        (
+            "paddle16_vs_paddle18",
+            "out_lighton",
+            "PaddlePaddle/PaddleOCR-VL-1.6",
+            "out_paddleocr",
+            "PaddlePaddle/PaddleOCR-VL-1.8",
+        ),
+        (
+            "misplaced_qwen_in_paddleocr",
+            "out_ocria",
+            "llamaindex/OCRia-1",
+            "out_paddleocr",
+            "Qwen/Qwen3-VL-30B-A3B-Instruct",
+        ),
+    ):
+        d = _make_withheld(f"ind_{label}")
+        r = tmp_path / f"r_ind_{label}"
+        _write_reading(r, sub_a, doc_name, 1, text=full_ok, model=mod_a)
+        _write_reading(r, sub_b, doc_name, 1, text=full_ok_exp, model=mod_b)
+        assert refinalize_document(d, r, apply=True)[0].outcome == "unresolved", label
+
+    # Existing paddleocr/ERNIE page paired with out_paddleocr MUST stay unresolved.
+    for idx, (eng, pmodel, rmod) in enumerate(
+        (
+            ("paddleocr", "", "PaddlePaddle/PaddleOCR-VL-1.8"),
+            ("paddleocr", "", "baidu/ERNIE-4.5-VL-28B"),
+            ("vllm", "PaddlePaddle/PaddleOCR-VL-1.8", "PaddlePaddle/PaddleOCR-VL-1.6"),
+        )
+    ):
+        d_ex = _make_finished_doc(
+            tmp_path / f"ex_pad_{idx}",
+            f"fed-ex-pad-{idx}",
+            page_text=_EXISTING_UNVERIFIED_MD,
+            status="warning",
+            failure_mode="none",
+            clauses=[],
+            audit_events=[
+                {"page_num": 1, "kind": "table_ladder_unverified", "data": {"table_id": "t0"}}
+            ],
+            trust_reasons=["table_ladder_unverified"],
+            tables_meta={
+                "shipped_text": 1,
+                "verified_text": 0,
+                "unverified_text": 1,
+                "withheld": 0,
+            },
+            engine=eng,
+            provider_model=pmodel,
+        )
+        r_ex = tmp_path / f"r_ex_pad_{idx}"
+        _write_reading(
+            r_ex, "out_paddleocr", f"fed-ex-pad-{idx}", 1, text=_HTML_REAL_TABLE, model=rmod
+        )
+        assert refinalize_document(d_ex, r_ex, apply=True)[0].outcome == "unresolved", (eng, pmodel)
+
+    # 2. Tier priority: free 2a_ocria_paddleocr_agree beats paid 5a_gemini_ocria_agree,
+    #    and 1_strict_ab beats 2a_ocria_paddleocr_agree.
+    d_prio_free = _make_withheld("prio_free")
+    r_prio_free = tmp_path / "r_prio_free"
+    _write_reading(r_prio_free, "out_ocria", doc_name, 1, text=full_ok, model="llamaindex/OCRia-1")
+    _write_reading(
+        r_prio_free, "out_lighton", doc_name, 1, text=bad_table, model="lightonai/LightOnOCR-2-1B"
+    )
+    _write_reading(
+        r_prio_free,
+        "out_paddleocr",
+        doc_name,
+        1,
+        text=full_ok_exp,
+        model="PaddlePaddle/PaddleOCR-VL-1.8",
+    )
+    _write_reading(r_prio_free, "out_gemini", doc_name, 1, text=full_ok, model="gemini-4-neon")
+    res_free = refinalize_document(d_prio_free, r_prio_free, apply=True)
+    assert res_free[0].outcome == "verified"
+    assert res_free[0].tier == "2a_ocria_paddleocr_agree"
+
+    d_prio_t1 = _make_withheld("prio_t1")
+    r_prio_t1 = tmp_path / "r_prio_t1"
+    _write_reading(r_prio_t1, "out_ocria", doc_name, 1, text=full_ok, model="llamaindex/OCRia-1")
+    _write_reading(
+        r_prio_t1, "out_lighton", doc_name, 1, text=full_ok_exp, model="lightonai/LightOnOCR-2-1B"
+    )
+    _write_reading(
+        r_prio_t1,
+        "out_paddleocr",
+        doc_name,
+        1,
+        text=full_ok_exp,
+        model="PaddlePaddle/PaddleOCR-VL-1.8",
+    )
+    res_t1 = refinalize_document(d_prio_t1, r_prio_t1, apply=True)
+    assert res_t1[0].outcome == "verified"
+    assert res_t1[0].tier == "1_strict_ab"
+
+    # 3. Fail-closed prose gate on 2a_ocria_paddleocr_agree: dropping footnote number 17.4
+    #    from shipped body must fail closed even when both tables agree.
+    d_drop = _make_withheld("prose_drop")
+    r_drop = tmp_path / "r_prose_drop"
+    _write_reading(
+        r_drop, "out_ocria", doc_name, 1, text=_HTML_REAL_TABLE, model="llamaindex/OCRia-1"
+    )
+    _write_reading(
+        r_drop,
+        "out_paddleocr",
+        doc_name,
+        1,
+        text=_HTML_REAL_TABLE_EXPANDED,
+        model="PaddlePaddle/PaddleOCR-VL-1.8",
+    )
+    assert refinalize_document(d_drop, r_drop, apply=True)[0].outcome == "unresolved"
+
+    # 4. 2d_existing_paddleocr_agree apply path keeps existing vision body & engine verbatim.
+    d_2d = _make_finished_doc(
+        tmp_path / "apply_2d",
+        "fed-2d",
+        page_text=_EXISTING_UNVERIFIED_MD,
+        status="warning",
+        failure_mode="none",
+        clauses=[],
+        audit_events=[
+            {"page_num": 1, "kind": "table_ladder_unverified", "data": {"table_id": "t0"}}
+        ],
+        trust_reasons=["table_ladder_unverified"],
+        tables_meta={"shipped_text": 1, "verified_text": 0, "unverified_text": 1, "withheld": 0},
+        engine="qwen",
+        provider_model="qwen3-vl:30b-a3b-instruct",
+    )
+    r_2d = tmp_path / "r_apply_2d"
+    _write_reading(
+        r_2d,
+        "out_paddleocr",
+        "fed-2d",
+        1,
+        text=_HTML_REAL_TABLE,
+        model="PaddlePaddle/PaddleOCR-VL-1.8",
+    )
+    res_2d = refinalize_document(d_2d, r_2d, apply=True)
+    assert res_2d[0].outcome == "verified" and res_2d[0].tier == "2d_existing_paddleocr_agree"
+    sc_2d = json.loads((d_2d / "pages" / "00001.json").read_text(encoding="utf-8"))
+    assert sc_2d["winning_output"]["engine"] == "qwen"
+    assert sc_2d["winning_output"]["provider_model"] == "qwen3-vl:30b-a3b-instruct"
+
+    # 5. Existing pure-vision paddleocr page IS eligible when paired with independent ocria.
+    d_ex_ok = _make_finished_doc(
+        tmp_path / "ex_pad_ok",
+        "fed-ex-pad-ok",
+        page_text=_EXISTING_UNVERIFIED_MD,
+        status="warning",
+        failure_mode="none",
+        clauses=[],
+        audit_events=[
+            {"page_num": 1, "kind": "table_ladder_unverified", "data": {"table_id": "t0"}}
+        ],
+        trust_reasons=["table_ladder_unverified"],
+        tables_meta={"shipped_text": 1, "verified_text": 0, "unverified_text": 1, "withheld": 0},
+        engine="paddleocr",
+        provider_model="",
+    )
+    r_ex_ok = tmp_path / "r_ex_pad_ok"
+    _write_reading(
+        r_ex_ok, "out_ocria", "fed-ex-pad-ok", 1, text=_HTML_REAL_TABLE, model="llamaindex/OCRia-1"
+    )
+    res_ex_ok = refinalize_document(d_ex_ok, r_ex_ok, apply=True)
+    assert res_ex_ok[0].outcome == "verified" and res_ex_ok[0].tier == "4_existing_agrees"

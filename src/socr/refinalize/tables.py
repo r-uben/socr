@@ -3,9 +3,9 @@
     socr-refinalize-tables <out_dir> --readings-dir <dir> [--apply]
 
 Applies strict bidirectional two-reader consensus across independent vision readers
-(OCRia-1, LightOnOCR-2, Qwen3-VL, Gemini, and/or an independent vision reading already
-shipped on the page) ONLY to pages that shipped with withheld or unverified tables,
-without re-OCRing clean pages.
+(OCRia-1, LightOnOCR-2, PaddleOCR-VL-1.8, Qwen3-VL, Gemini, and/or an independent vision
+reading already shipped on the page) ONLY to pages that shipped with withheld or
+unverified tables, without re-OCRing clean pages.
 
 Safety invariants (fail closed):
   * DRY-RUN BY DEFAULT: without ``--apply``, verifies and reports counts without
@@ -108,6 +108,7 @@ TOOL = "socr-refinalize-tables"
 READER_SUBDIRS: dict[str, str] = {
     "ocria": "out_ocria",
     "lighton": "out_lighton",
+    "paddleocr": "out_paddleocr",
     "qwen3vl": "out_qwen3vl",
     "gemini": "out_gemini",
 }
@@ -162,6 +163,7 @@ _PURE_VISION_ENGINES: frozenset[str] = frozenset(
         "deepseek-vllm",
         "ocria",
         "lighton",
+        "paddleocr",
     }
 )
 
@@ -171,10 +173,16 @@ _PURE_VISION_ENGINES: frozenset[str] = frozenset(
 #:     so ``ocria`` and ``qwen`` share base family ``"qwen"`` and are NOT independent.
 #:   * ``lightonai/LightOnOCR-2-1B`` uses ``LightOnOCRForConditionalGeneration``
 #:     (``model_type="mistral3"`` Pixtral-style vision encoder, trained by LightOn).
+#:   * ``PaddlePaddle/PaddleOCR-VL-1.8`` uses ``PaddleOCRVLForConditionalGeneration``
+#:     (NaViT dynamic vision encoder + ``ERNIE-4.5-0.3B`` decoder), so ``paddleocr``
+#:     and ``ernie`` share base family ``"ernie"`` and are independent of ``qwen``,
+#:     ``lighton``, and ``gemini``.
 _MODEL_FAMILY_MAP: tuple[tuple[str, str], ...] = (
     ("ocria", "qwen"),
     ("qwen", "qwen"),
     ("lighton", "lighton"),
+    ("paddleocr", "ernie"),
+    ("ernie", "ernie"),
     ("gemini", "gemini"),
     ("deepseek", "deepseek"),
     ("mistral", "mistral"),
@@ -870,7 +878,7 @@ def verify_page_from_readings(
     non-table prose, numbers, and math equations.
     """
     loaded: dict[str, tuple[str, str, str]] = {}
-    for key in ("ocria", "lighton", "qwen3vl", "gemini"):
+    for key in READER_SUBDIRS:
         rec = _load_reader_json(readings_dir, key, doc_name, page_num, rel_doc=rel_doc)
         ok, raw, norm, model = _valid_reading(
             rec,
@@ -975,7 +983,20 @@ def verify_page_from_readings(
     if match is not None:
         return match
 
-    # 2. Free 3rd reader Qwen3-VL-30B strict consensus ($0; never paired with OCRia-1
+    # 2. Free independent ERNIE reader PaddleOCR-VL-1.8 ($0; ERNIE-4.5-0.3B + NaViT,
+    #    independent of Qwen [OCRia-1/Qwen3-VL] and LightOnOCR-2). Always ships the
+    #    single-pass full-page partner's body so 2-stage layout-crop overlaps cannot
+    #    duplicate non-table footnotes or page furniture.
+    for cand in (
+        _try_pair("2a_ocria_paddleocr_agree", "ocria", "paddleocr", ship_key="ocria"),
+        _try_pair("2b_lighton_paddleocr_agree", "lighton", "paddleocr", ship_key="lighton"),
+        _try_pair("2c_qwen3vl_paddleocr_agree", "qwen3vl", "paddleocr", ship_key="qwen3vl"),
+        _try_existing("2d_existing_paddleocr_agree", "paddleocr", "existing+paddleocr"),
+    ):
+        if cand is not None:
+            return cand
+
+    # 3. Free 3rd reader Qwen3-VL-30B strict consensus ($0; never paired with OCRia-1
     #    because both share the Qwen base-model family)
     for cand in (
         _try_pair("3b_lighton_qwen3vl_agree", "lighton", "qwen3vl", ship_key="qwen3vl"),
@@ -984,17 +1005,18 @@ def verify_page_from_readings(
         if cand is not None:
             return cand
 
-    # 3. Existing unverified vision page agrees with OCRia-1 or LightOnOCR-2 ($0)
+    # 4. Existing unverified vision page agrees with OCRia-1 or LightOnOCR-2 ($0)
     for key in ("ocria", "lighton"):
         cand = _try_existing("4_existing_agrees", key, f"existing+{key}")
         if cand is not None:
             return cand
 
-    # 4. Paid tail reader Gemini paired strictly with an independent vision reader
+    # 5. Paid tail reader Gemini paired strictly with an independent vision reader
     for cand in (
         _try_pair("5a_gemini_ocria_agree", "gemini", "ocria", ship_key="gemini"),
         _try_pair("5b_gemini_lighton_agree", "gemini", "lighton", ship_key="gemini"),
         _try_pair("5c_gemini_qwen3vl_agree", "gemini", "qwen3vl", ship_key="gemini"),
+        _try_pair("5d_gemini_paddleocr_agree", "gemini", "paddleocr", ship_key="gemini"),
         _try_existing("5e_gemini_existing_agree", "gemini", "gemini+existing"),
     ):
         if cand is not None:
@@ -1662,7 +1684,10 @@ def main(argv: list[str] | None = None) -> int:
         "--readings-dir",
         type=Path,
         required=True,
-        help="Directory holding out_ocria/, out_lighton/, optional out_qwen3vl/, out_gemini/",
+        help=(
+            "Directory holding out_ocria/, out_lighton/, optional out_paddleocr/, "
+            "out_qwen3vl/, out_gemini/"
+        ),
     )
     parser.add_argument(
         "--apply",
