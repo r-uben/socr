@@ -17,12 +17,15 @@ Safety invariants (fail closed):
     must come from two distinct, recognized, independent vision-model families (non-vision
     engines such as ``native``, ``native+math``, ``marker``, and unidentified ``vllm``
     are ineligible).
-  * Dissenting-reader surfacing: when two independent readers agree bidirectionally while
-    another valid loaded reader (or an independent existing vision reading being replaced)
-    disagrees, the consensus table ships as ``warning`` (never ``success``) with a
-    canonical ``second_reader_numbers`` mark, ``dissenting_readers`` metadata on the
-    verified event and provenance log, and prior table distrust left unresolved in
-    ``tables_trust.json``.
+  * Dissenting-reader & contested-split surfacing: when two independent readers agree
+    bidirectionally while another valid loaded reader (or an independent existing vision
+    reading being replaced) disagrees, or cleanly finishes with fewer than ``min_tables``
+    tables, the consensus table ships as ``warning`` (never ``success``) with a canonical
+    ``second_reader_numbers`` mark, ``dissenting_readers`` metadata on the verified event
+    and provenance log, and prior table distrust left unresolved in ``tables_trust.json``.
+    If the dissenting readers themselves contain an independent bidirectionally agreeing
+    pair (a 2-vs-2 contested split), verification fails closed (``unresolved``) rather than
+    shipping either side by tier order.
   * Strict bidirectional table agreement + table-count floor: both readers must agree
     bidirectionally on ALL tables (no subset-table dropping) and carry at least as many
     tables as the page originally had (never shipping a tableless page as verified).
@@ -200,7 +203,8 @@ _MODEL_FAMILY_MAP: tuple[tuple[str, str], ...] = (
     ("ocria", "qwen"),
     ("qwen", "qwen"),
     ("lighton", "lighton"),
-    ("paddle", "ernie"),
+    ("paddleocr", "ernie"),
+    ("paddle-ocr", "ernie"),
     ("pp-ocr", "ernie"),
     ("ppocr", "ernie"),
     ("pp-structure", "ernie"),
@@ -334,6 +338,66 @@ def _existing_vision_identity(sidecar: dict) -> str:
     return ""
 
 
+def _parse_reading_status(
+    rec: dict | None,
+    *,
+    expected_checksum: str,
+    expected_doc: str,
+    expected_page: int,
+    min_tables: int,
+    expected_family: str = "",
+) -> tuple[str, str, str, str, int]:
+    """Validate one reading JSON record and classify table-count shortfalls separately.
+
+    Returns ``(status, raw_text, norm_tables, model, table_count)`` where ``status`` is:
+      * ``"ok"`` — passed every identity, family, ``finish_reason``, markup, and
+        ``min_tables`` check; eligible for consensus pairing.
+      * ``"missing_tables"`` — passed every integrity check (valid identity, family,
+        clean ``finish_reason``, non-empty text, closed markup) but emitted fewer than
+        ``max(1, min_tables)`` tables; ineligible to pair, counted as an ``UNKNOWN``
+        dissenting reader because dropping a table is itself a disagreement.
+      * ``"invalid"`` — failed an identity, family, ``finish_reason``, emptiness, or
+        closed-markup check; ignored completely.
+    """
+    if not isinstance(rec, dict):
+        return "invalid", "", "", "", 0
+    rec_chk = str(rec.get("input_checksum") or "").strip()
+    if not expected_checksum or rec_chk != expected_checksum:
+        return "invalid", "", "", "", 0
+    rec_doc = str(rec.get("doc") or "").strip()
+    if rec_doc != expected_doc:
+        return "invalid", "", "", "", 0
+    raw_page = rec.get("page") if rec.get("page") is not None else rec.get("page_num")
+    if isinstance(raw_page, bool) or raw_page is None:
+        return "invalid", "", "", "", 0
+    try:
+        if int(raw_page) != expected_page:
+            return "invalid", "", "", "", 0
+    except (TypeError, ValueError):
+        return "invalid", "", "", "", 0
+    model = str(rec.get("model") or "").strip()
+    fam = _model_family(model)
+    if not model or not fam:
+        return "invalid", "", "", "", 0
+    if expected_family and fam != expected_family:
+        return "invalid", "", "", "", 0
+    raw_fr = rec.get("finish_reason")
+    if raw_fr is not None:
+        fr_str = str(raw_fr).strip().lower()
+        if fr_str and fr_str != "stop":
+            return "invalid", "", "", "", 0
+    raw = rec.get("text")
+    if not isinstance(raw, str) or not raw.strip():
+        return "invalid", "", "", "", 0
+    if has_unclosed_markup(raw):
+        return "invalid", "", "", "", 0
+    norm = normalize_html_table_for_comparison(raw)
+    tables = extract_markdown_table_blocks(norm) if norm.strip() else []
+    if len(tables) < max(1, min_tables):
+        return "missing_tables", raw, norm, model, len(tables)
+    return "ok", raw, norm, model, len(tables)
+
+
 def _valid_reading(
     rec: dict | None,
     *,
@@ -351,45 +415,27 @@ def _valid_reading(
     (``finish_reason`` absent/empty or ``"stop"``), has closed markup, and contains at
     least *min_tables* parsed markdown/HTML tables.
     """
-    if not isinstance(rec, dict):
-        return False, "", "", ""
-    rec_chk = str(rec.get("input_checksum") or "").strip()
-    if not expected_checksum or rec_chk != expected_checksum:
-        return False, "", "", ""
-    rec_doc = str(rec.get("doc") or "").strip()
-    if rec_doc != expected_doc:
-        return False, "", "", ""
-    raw_page = rec.get("page") if rec.get("page") is not None else rec.get("page_num")
-    if isinstance(raw_page, bool) or raw_page is None:
-        return False, "", "", ""
-    try:
-        if int(raw_page) != expected_page:
-            return False, "", "", ""
-    except (TypeError, ValueError):
-        return False, "", "", ""
-    model = str(rec.get("model") or "").strip()
-    fam = _model_family(model)
-    if not model or not fam:
-        return False, "", "", ""
-    if expected_family and fam != expected_family:
-        return False, "", "", ""
-    raw_fr = rec.get("finish_reason")
-    if raw_fr is not None:
-        fr_str = str(raw_fr).strip().lower()
-        if fr_str and fr_str != "stop":
-            return False, "", "", ""
-    raw = rec.get("text")
-    if not isinstance(raw, str) or not raw.strip():
-        return False, "", "", ""
-    if has_unclosed_markup(raw):
-        return False, "", "", ""
-    norm = normalize_html_table_for_comparison(raw)
-    if not norm.strip():
-        return False, "", "", ""
-    tables = extract_markdown_table_blocks(norm)
-    if len(tables) < max(1, min_tables):
+    status, raw, norm, model, _n_tables = _parse_reading_status(
+        rec,
+        expected_checksum=expected_checksum,
+        expected_doc=expected_doc,
+        expected_page=expected_page,
+        min_tables=min_tables,
+        expected_family=expected_family,
+    )
+    if status != "ok":
         return False, "", "", ""
     return True, raw, norm, model
+
+
+def _has_competing_independent_pair(dissent_norms: list[tuple[str, str]]) -> bool:
+    """True when dissenting readers themselves contain two distinct, independent vision
+    readers that bidirectionally agree on a different table reading (a 2-vs-2 split)."""
+    for idx, (norm_i, model_i) in enumerate(dissent_norms):
+        for norm_j, model_j in dissent_norms[idx + 1 :]:
+            if _models_independent(model_i, model_j) and _bi_agree(norm_i, norm_j):
+                return True
+    return False
 
 
 def _find_dissenting_readers(
@@ -399,10 +445,16 @@ def _find_dissenting_readers(
     used_keys: frozenset[str],
     existing_norm: str = "",
     existing_identity: str = "",
-) -> tuple[dict[str, Any], ...]:
+    shortfall_readers: dict[str, tuple[str, int]] | None = None,
+    min_tables: int = 1,
+) -> tuple[bool, tuple[dict[str, Any], ...]]:
     """Compare *ship_norm* against every other valid loaded vision reading (and an
-    existing vision reading when replacing it) and return structured dissent records
-    whenever any reader does not bidirectionally agree."""
+    existing vision reading when replacing it) plus clean table-shortfall readers.
+
+    Returns ``(contested, dissents)``. When ``contested`` is ``True``, the dissenting
+    readers contain an independent bidirectionally agreeing pair of their own (a 2-vs-2
+    split) and the caller must fail closed rather than shipping either side by tier order.
+    """
     candidates: list[tuple[str, str, str]] = [
         (key, norm, model) for key, (_raw, norm, model) in loaded.items() if key not in used_keys
     ]
@@ -410,6 +462,7 @@ def _find_dissenting_readers(
         candidates.append(("existing", existing_norm, existing_identity))
 
     dissents: list[dict[str, Any]] = []
+    dissent_norms: list[tuple[str, str]] = []
     for key, cand_norm, cand_model in sorted(candidates, key=lambda item: item[0]):
         fwd = compare_readings(ship_norm, cand_norm, chart_picture=False)
         bwd = compare_readings(cand_norm, ship_norm, chart_picture=False)
@@ -419,6 +472,7 @@ def _find_dissenting_readers(
             outcome = Agreement.DISAGREE.value
         else:
             outcome = fwd.outcome.value if fwd.outcome is not Agreement.AGREE else bwd.outcome.value
+        dissent_norms.append((cand_norm, cand_model))
         dissents.append(
             {
                 "reader": key,
@@ -427,7 +481,24 @@ def _find_dissenting_readers(
                 "diff_count": len(fwd.differences) + len(bwd.differences),
             }
         )
-    return tuple(dissents)
+
+    if _has_competing_independent_pair(dissent_norms):
+        return True, ()
+
+    for key, (cand_model, n_tables) in sorted((shortfall_readers or {}).items()):
+        if key in used_keys:
+            continue
+        dissents.append(
+            {
+                "reader": key,
+                "model": cand_model,
+                "outcome": Agreement.UNKNOWN.value,
+                "diff_count": 0,
+                "reason": f"dropped table(s): found {n_tables} < {max(1, min_tables)}",
+            }
+        )
+    dissents.sort(key=lambda item: str(item["reader"]))
+    return False, tuple(dissents)
 
 
 def _bi_agree(norm_a: str, norm_b: str) -> bool:
@@ -954,9 +1025,10 @@ def verify_page_from_readings(
     non-table prose, numbers, and math equations.
     """
     loaded: dict[str, tuple[str, str, str]] = {}
+    shortfall: dict[str, tuple[str, int]] = {}
     for key in READER_SUBDIRS:
         rec = _load_reader_json(readings_dir, key, doc_name, page_num, rel_doc=rel_doc)
-        ok, raw, norm, model = _valid_reading(
+        status, raw, norm, model, n_tables = _parse_reading_status(
             rec,
             expected_checksum=checksum,
             expected_doc=doc_name,
@@ -964,8 +1036,10 @@ def verify_page_from_readings(
             min_tables=min_tables,
             expected_family=_READER_FAMILIES.get(key, ""),
         )
-        if ok:
+        if status == "ok":
             loaded[key] = (raw, norm, model)
+        elif status == "missing_tables":
+            shortfall[key] = (model, n_tables)
 
     old_text = str((sidecar.get("winning_output") or {}).get("text") or "")
     has_non_resolvable_distrust = any(
@@ -1005,13 +1079,17 @@ def verify_page_from_readings(
         ship_model = ma if ship_key == key_a else mb
         partner_model = mb if ship_key == key_a else ma
         cleaned = _clean_reading_for_ship(raw_ship)
-        dissents = _find_dissenting_readers(
+        contested, dissents = _find_dissenting_readers(
             ship_norm,
             loaded,
             used_keys=frozenset({key_a, key_b}),
             existing_norm=existing_norm,
             existing_identity=existing_identity,
+            shortfall_readers=shortfall,
+            min_tables=min_tables,
         )
+        if contested:
+            return None
         if bucket == "unverified":
             # Splice ONLY the verified table block(s) into the existing page so 100% of
             # existing prose, footnotes, equations, and figure links stay byte-for-byte intact.
@@ -1055,11 +1133,15 @@ def verify_page_from_readings(
             return None
         if not _bi_agree(nk, existing_norm):
             return None
-        dissents = _find_dissenting_readers(
+        contested, dissents = _find_dissenting_readers(
             existing_norm,
             loaded,
             used_keys=frozenset({"existing", reader_key}),
+            shortfall_readers=shortfall,
+            min_tables=min_tables,
         )
+        if contested:
+            return None
         return VerifiedTableMatch(
             tier=tier,
             winner_source="existing",
@@ -1250,27 +1332,38 @@ def _rebuild_page(
                 ),
             )
         )
-    if match.dissenting_readers and not any(
-        c.check == Check.SECOND_READER_NUMBERS for c in surviving
-    ):
+    if match.dissenting_readers:
         has_disagree = any(
             d.get("outcome") == Agreement.DISAGREE.value for d in match.dissenting_readers
         )
-        dissent_summary = ", ".join(
-            f"{d['reader']} ({d['model']}, {d['outcome']}, {d['diff_count']} diff(s))"
-            for d in match.dissenting_readers
+        new_result = CheckResult.FAIL if has_disagree else CheckResult.UNKNOWN
+        existing_sr = [c for c in surviving if c.check == Check.SECOND_READER_NUMBERS]
+        has_stronger_or_equal = any(
+            c.result is CheckResult.FAIL or new_result is CheckResult.UNKNOWN for c in existing_sr
         )
-        surviving.append(
-            VerdictClause(
-                check=Check.SECOND_READER_NUMBERS,
-                result=CheckResult.FAIL if has_disagree else CheckResult.UNKNOWN,
-                scope=SCOPE_PAGE,
-                reason=(
-                    f"independent reader(s) disagreed with the {match.winner_pair} "
-                    f"consensus table: {dissent_summary}"
-                ),
+        if not has_stronger_or_equal:
+            # Replace any weaker UNKNOWN second_reader_numbers clause when a reader
+            # actively disagrees (FAIL), rather than letting UNKNOWN shadow FAIL.
+            surviving = [c for c in surviving if c.check != Check.SECOND_READER_NUMBERS]
+            dissent_summary = ", ".join(
+                (
+                    f"{d['reader']} ({d['model']}, {d['outcome']}, {d['reason']})"
+                    if d.get("reason")
+                    else f"{d['reader']} ({d['model']}, {d['outcome']}, {d['diff_count']} diff(s))"
+                )
+                for d in match.dissenting_readers
             )
-        )
+            surviving.append(
+                VerdictClause(
+                    check=Check.SECOND_READER_NUMBERS,
+                    result=new_result,
+                    scope=SCOPE_PAGE,
+                    reason=(
+                        f"independent reader(s) disagreed with the {match.winner_pair} "
+                        f"consensus table: {dissent_summary}"
+                    ),
+                )
+            )
     keep_failed_img = any(
         c.check in (Check.FIGURE_TEXT, Check.CHART_REGION) for c in surviving
     ) or bool(match.dissenting_readers)

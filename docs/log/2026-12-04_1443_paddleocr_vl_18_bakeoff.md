@@ -126,26 +126,31 @@ on every disagreement):
 
 - **10 / 11 (91%)** matched `gemini-4-neon` with zero numeric differences across every table cell.
 - **1 / 11 (`1995-05-23-greenbook-supplement__p00015`)** exposed a genuine correlated small-VLM
-  error verified directly on the 300 DPI PNG: the `Volume (mbd)` column prints decimal values
-  (`9.399`, `8.700`, ..., `10.113` million barrels/day), and all three local small models
-  (`OCRia-1`, `LightOnOCR-2`, `PaddleOCR-VL-1.8`) misread the faint decimal point as a thousands
-  comma (`9,399`, ..., `10,113`), whereas `gemini-4-neon` read `9.399`..`10.113` correctly.
+  error verified directly on the 300 DPI PNG across all 10 cells of the `Volume (mbd)` row
+  (1994 Nov–1995 Mar, 1994 Qtr-1–Qtr-4, 1995 Qtr-1):
+  - Printed on PNG and read by `gemini-4-neon`: `9.399, 8.700, 8.310, 8.567, 9.333, 8.918, 9.531, 10.113, 8.939, 8.736`
+  - Read by `OCRia-1` and `PaddleOCR-VL-1.8`: `9,399, 8,700, 8,310, 8,567, 9,333, 8,918, 9,531, 10,113, 8,939, 8,736`
+  - Read by `LightOnOCR-2-1B`: `9,399, 8,700, 8,310, 8,356, 8,356, 8,918, 9,531, 8,939, 8,736` (missed `10.113` and misread decimal points as thousands commas)
 
 ### Design consequence implemented in PR #1443
 
 Because 2-of-3 agreement is valuable (`10/11` exact) yet carries real non-zero correlated-error
 risk (`1/11` 1,000× decimal-vs-comma error), `socr-refinalize-tables` NEVER restamps a split
-2-of-3 recovery as clean `success`:
+2-of-3 recovery as clean `success`, and fails closed completely on contested 2-vs-2 splits:
 
 1. `_find_dissenting_readers` checks every other valid loaded reader (and an existing vision
-   reading when replacing it) against the winning consensus table.
-2. When any valid reader disagrees, the recovered table still ships (replacing the withheld
-   marker) as `status="warning"`, `audit_passed=False`, `failure_mode="numbers_disagree_with_second_reader"`
-   (or `"second_reader_unusable"` on `UNKNOWN`), with a canonical
+   reading when replacing it), plus clean readers that dropped below `min_tables` tables.
+2. If the dissenting readers themselves contain an independent bidirectionally agreeing pair
+   (a contested 2-vs-2 split), verification fails closed (`unresolved`) so tier order never
+   ships and locks one side against an equally independent competing pair.
+3. On non-contested dissent (2-vs-1, 2-vs-1-vs-1, or a clean table-shortfall reader), the
+   recovered table ships (replacing the withheld marker) as `status="warning"`,
+   `audit_passed=False`, `failure_mode="numbers_disagree_with_second_reader"` (or
+   `"second_reader_unusable"` when every dissent is `UNKNOWN`), with a canonical
    `> [page N unchecked: second_reader_numbers=...]` mark, the preserved `failed_table_pN.png`
    reference, structured `dissenting_readers` metadata on `table_two_reader_verified` and
    `refinalized_tables.json`, and prior table distrust kept live in `tables_trust.json`
    (`build_tables_trust` skips resolution whenever `data["dissenting_readers"]` is non-empty).
-3. On `1995-05-23-greenbook-supplement__p00015`, this surfaces `lighton` as dissenting at `$0`
+4. On `1995-05-23-greenbook-supplement__p00015`, this surfaces `lighton` as dissenting at `$0`
    (and both `gemini` and `lighton` when Gemini is loaded), preventing silent citation corruption
    at every output layer (page markdown, sidecar, `tables_trust.json`, `metadata.json`, CLI).

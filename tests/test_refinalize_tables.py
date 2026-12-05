@@ -2130,6 +2130,13 @@ def test_paddleocr_family_independence_tier_priority_and_prose_gate(tmp_path: Pa
             "out_paddleocr",
             "custom-vllm-serving-alias",
         ),
+        (
+            "unrelated_paddlenlp_in_paddleocr",
+            "out_ocria",
+            "llamaindex/OCRia-1",
+            "out_paddleocr",
+            "PaddleNLP/uie-base",
+        ),
     ):
         d = _make_withheld(f"ind_{label}")
         r = tmp_path / f"r_ind_{label}"
@@ -2197,9 +2204,8 @@ def test_paddleocr_family_independence_tier_priority_and_prose_gate(tmp_path: Pa
     #    - 1_strict_ab > 2a_ocria_paddleocr_agree > 5a_gemini_ocria_agree
     #    - 2a_ocria_paddleocr_agree > 2c_qwen3vl_paddleocr_agree (ships ocria, not qwen3vl)
     #    - 2b_lighton_paddleocr_agree > 3b_lighton_qwen3vl_agree (ships lighton, not qwen3vl)
-    #    - 2d_existing_paddleocr_agree > 3d_existing_qwen3vl_agree
+    #    - 2c_qwen3vl_paddleocr_agree > 3d_existing_qwen3vl_agree on unverified gemini page
     #    - 2b_lighton_paddleocr_agree > 4_existing_agrees on unverified qwen page
-    #    - 2d_existing_paddleocr_agree > 4_existing_agrees on unverified mistral page
     d_prio_free = _make_withheld("prio_free")
     r_prio_free = tmp_path / "r_prio_free"
     _write_reading(r_prio_free, "out_ocria", doc_name, 1, text=full_ok, model="llamaindex/OCRia-1")
@@ -2295,10 +2301,10 @@ def test_paddleocr_family_independence_tier_priority_and_prose_gate(tmp_path: Pa
     assert sc_2b_3b["winning_output"]["provider_model"] == "lightonai/LightOnOCR-2-1B"
     assert sc_2b_3b["status"] == "success"
 
-    # Tier 2d beats Tier 3d and Tier 4 on unverified existing pages.
-    d_2d_vs_3d = _make_finished_doc(
-        tmp_path / "prio_2d_vs_3d",
-        "fed-2d-3d",
+    # Tier 2c beats Tier 3d on an unverified gemini page when paddleocr and qwen3vl both agree.
+    d_2c_vs_3d = _make_finished_doc(
+        tmp_path / "prio_2c_vs_3d",
+        "fed-2c-3d",
         page_text=_EXISTING_UNVERIFIED_MD,
         status="warning",
         failure_mode="none",
@@ -2311,25 +2317,24 @@ def test_paddleocr_family_independence_tier_priority_and_prose_gate(tmp_path: Pa
         engine="gemini",
         provider_model="gemini-4-neon",
     )
-    r_2d_vs_3d = tmp_path / "r_2d_vs_3d"
+    r_2c_vs_3d = tmp_path / "r_2c_vs_3d"
     _write_reading(
-        r_2d_vs_3d,
+        r_2c_vs_3d,
         "out_paddleocr",
-        "fed-2d-3d",
+        "fed-2c-3d",
         1,
         text=_HTML_REAL_TABLE,
         model="PaddlePaddle/PaddleOCR-VL-1.8",
     )
     _write_reading(
-        r_2d_vs_3d,
+        r_2c_vs_3d,
         "out_qwen3vl",
-        "fed-2d-3d",
+        "fed-2c-3d",
         1,
         text=_HTML_REAL_TABLE_EXPANDED,
         model="Qwen/Qwen3-VL-30B-A3B-Instruct",
     )
-    # Tier 2c beats Tier 3d on an unverified gemini page when paddleocr and qwen3vl both agree.
-    res_2c_vs_3d = refinalize_document(d_2d_vs_3d, r_2d_vs_3d, apply=True)
+    res_2c_vs_3d = refinalize_document(d_2c_vs_3d, r_2c_vs_3d, apply=True)
     assert res_2c_vs_3d[0].tier == "2c_qwen3vl_paddleocr_agree"
     assert res_2c_vs_3d[0].after_status == "success"
 
@@ -2492,17 +2497,153 @@ def test_dissenting_readers_surface_warning_and_block_trust_clearance(
     assert trust_dissent.untrusted_pages == [1]
     assert trust_dissent.resolved_pages == []
 
-    # 2. End-to-end withheld page: ocria + paddleocr agree on "9,399" while BOTH lighton and
-    #    gemini read "9.399" (reproducing 1995-05-23-greenbook-supplement p15).
+    # 2a. Contested 2-vs-2 split MUST fail closed (unresolved): when ocria + paddleocr agree
+    #     on "1,600" while an independent pair lighton + gemini agree on "1.6", neither side
+    #     may win by tier order or lock the page.
     corrupted_table = _HTML_REAL_TABLE.replace("1.6", "1,600")
     corrupted_exp = _HTML_REAL_TABLE_EXPANDED.replace("1.6", "1,600")
-    assert corrupted_table != _HTML_REAL_TABLE
+    third_distinct_exp = _HTML_REAL_TABLE_EXPANDED.replace("1.6", "1.9")
+    assert corrupted_table != _HTML_REAL_TABLE and third_distinct_exp != _HTML_REAL_TABLE_EXPANDED
 
-    doc_name = "fed-dissent-withheld"
     page_text = (
         "[page 1 failed: unverifiable table — see image]\n\n"
         "![Failed table page 1](figures/failed_table_p1.png)"
     )
+    d_2v2 = _make_finished_doc(
+        tmp_path / "out_contested_2v2",
+        "fed-contested-2v2",
+        page_text=page_text,
+        status="error",
+        failure_mode="table_withheld",
+        clauses=[
+            {"check": "table_structure", "result": "FAIL", "scope": "table", "reason": "withheld"}
+        ],
+        audit_events=[{"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}}],
+        trust_reasons=["table_ladder_withheld"],
+    )
+    r_2v2 = tmp_path / "r_contested_2v2"
+    _write_reading(
+        r_2v2, "out_ocria", "fed-contested-2v2", 1, text=corrupted_table, model="llamaindex/OCRia-1"
+    )
+    _write_reading(
+        r_2v2,
+        "out_paddleocr",
+        "fed-contested-2v2",
+        1,
+        text=corrupted_exp,
+        model="PaddlePaddle/PaddleOCR-VL-1.8",
+    )
+    _write_reading(
+        r_2v2,
+        "out_lighton",
+        "fed-contested-2v2",
+        1,
+        text=_HTML_REAL_TABLE_EXPANDED,
+        model="lightonai/LightOnOCR-2-1B",
+    )
+    _write_reading(
+        r_2v2, "out_gemini", "fed-contested-2v2", 1, text=_HTML_REAL_TABLE, model="gemini-4-neon"
+    )
+    res_2v2 = refinalize_document(d_2v2, r_2v2, apply=True)
+    assert len(res_2v2) == 1 and res_2v2[0].outcome == "unresolved"
+    assert (d_2v2 / "pages" / "00001.md").read_text(encoding="utf-8") == page_text
+    assert "1,600" not in (d_2v2 / "fed-contested-2v2.md").read_text(encoding="utf-8")
+
+    # Contested 2-vs-2 on an unverified page: existing (qwen) + lighton agree on 1.6 while
+    # ocria + paddleocr agree on 1,600 -> MUST stay unresolved and leave existing page intact.
+    d_ex_2v2 = _make_finished_doc(
+        tmp_path / "out_ex_2v2",
+        "fed-ex-2v2",
+        page_text=_EXISTING_UNVERIFIED_MD,
+        status="warning",
+        failure_mode="none",
+        clauses=[],
+        audit_events=[
+            {"page_num": 1, "kind": "table_ladder_unverified", "data": {"table_id": "t0"}}
+        ],
+        trust_reasons=["table_ladder_unverified"],
+        tables_meta={"shipped_text": 1, "verified_text": 0, "unverified_text": 1, "withheld": 0},
+        engine="qwen",
+        provider_model="qwen3-vl:30b-a3b-instruct",
+    )
+    r_ex_2v2 = tmp_path / "r_ex_2v2"
+    _write_reading(
+        r_ex_2v2, "out_ocria", "fed-ex-2v2", 1, text=corrupted_table, model="llamaindex/OCRia-1"
+    )
+    _write_reading(
+        r_ex_2v2,
+        "out_paddleocr",
+        "fed-ex-2v2",
+        1,
+        text=corrupted_exp,
+        model="PaddlePaddle/PaddleOCR-VL-1.8",
+    )
+    _write_reading(
+        r_ex_2v2,
+        "out_lighton",
+        "fed-ex-2v2",
+        1,
+        text=_HTML_REAL_TABLE_EXPANDED,
+        model="lightonai/LightOnOCR-2-1B",
+    )
+    assert refinalize_document(d_ex_2v2, r_ex_2v2, apply=True)[0].outcome == "unresolved"
+    assert (d_ex_2v2 / "pages" / "00001.md").read_text(encoding="utf-8") == _EXISTING_UNVERIFIED_MD
+
+    # Same-family dissenters (ocria + qwen3vl both Qwen) do NOT form an independent competing
+    # pair against lighton + paddleocr -> ships WARNING with both dissenters recorded.
+    d_same_fam = _make_finished_doc(
+        tmp_path / "out_same_fam_dis",
+        "fed-same-fam-dis",
+        page_text=page_text,
+        status="error",
+        failure_mode="table_withheld",
+        clauses=[],
+        audit_events=[{"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}}],
+        trust_reasons=["table_ladder_withheld"],
+    )
+    r_same_fam = tmp_path / "r_same_fam_dis"
+    _write_reading(
+        r_same_fam,
+        "out_lighton",
+        "fed-same-fam-dis",
+        1,
+        text=corrupted_table,
+        model="lightonai/LightOnOCR-2-1B",
+    )
+    _write_reading(
+        r_same_fam,
+        "out_paddleocr",
+        "fed-same-fam-dis",
+        1,
+        text=corrupted_exp,
+        model="PaddlePaddle/PaddleOCR-VL-1.8",
+    )
+    _write_reading(
+        r_same_fam,
+        "out_ocria",
+        "fed-same-fam-dis",
+        1,
+        text=_HTML_REAL_TABLE,
+        model="llamaindex/OCRia-1",
+    )
+    _write_reading(
+        r_same_fam,
+        "out_qwen3vl",
+        "fed-same-fam-dis",
+        1,
+        text=_HTML_REAL_TABLE_EXPANDED,
+        model="Qwen/Qwen3-VL-30B-A3B-Instruct",
+    )
+    res_sf = refinalize_document(d_same_fam, r_same_fam, apply=True)
+    assert res_sf[0].outcome == "verified"
+    assert res_sf[0].tier == "2b_lighton_paddleocr_agree"
+    assert res_sf[0].after_status == "warning"
+    assert res_sf[0].dissenting_count == 2
+
+    # 2b. Non-contested split (2-vs-1-vs-1): ocria + paddleocr agree on "1,600", while lighton
+    #     reads "1.9" and gemini reads "1.6" (reproducing 1995-05-23-greenbook-supplement p15
+    #     where lighton and gemini also disagreed with each other).
+    doc_name = "fed-dissent-withheld"
     d_out = tmp_path / "out_dissent"
     doc_dir = _make_finished_doc(
         d_out,
@@ -2533,7 +2674,7 @@ def test_dissenting_readers_surface_warning_and_block_trust_clearance(
         "out_lighton",
         doc_name,
         1,
-        text=_HTML_REAL_TABLE_EXPANDED,
+        text=third_distinct_exp,
         model="lightonai/LightOnOCR-2-1B",
     )
     _write_reading(r_dis, "out_gemini", doc_name, 1, text=_HTML_REAL_TABLE, model="gemini-4-neon")
@@ -2774,6 +2915,126 @@ def test_dissenting_readers_surface_warning_and_block_trust_clearance(
     assert {"page_judge", "second_reader_numbers"}.issubset(checks_combo)
     frag_combo = (d_combo / "pages" / "00001.md").read_text(encoding="utf-8")
     assert "page_judge=FAIL" in frag_combo and "second_reader_numbers=FAIL" in frag_combo
+
+    # 6. Pre-existing weaker second_reader_numbers=UNKNOWN clause is upgraded to FAIL (and
+    #    second_reader_unusable -> numbers_disagree_with_second_reader) on active dissent.
+    d_upg = _make_finished_doc(
+        tmp_path / "out_upg_dis",
+        "fed-upg-dis",
+        page_text=page_text,
+        status="warning",
+        failure_mode="second_reader_unusable",
+        clauses=[
+            {
+                "check": "second_reader_numbers",
+                "result": "UNKNOWN",
+                "scope": "page",
+                "reason": "earlier second reading was unusable",
+            }
+        ],
+        audit_events=[{"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}}],
+        trust_reasons=["table_ladder_withheld"],
+    )
+    r_upg = tmp_path / "r_upg_dis"
+    _write_reading(
+        r_upg, "out_ocria", "fed-upg-dis", 1, text=corrupted_table, model="llamaindex/OCRia-1"
+    )
+    _write_reading(
+        r_upg,
+        "out_paddleocr",
+        "fed-upg-dis",
+        1,
+        text=corrupted_exp,
+        model="PaddlePaddle/PaddleOCR-VL-1.8",
+    )
+    _write_reading(
+        r_upg,
+        "out_lighton",
+        "fed-upg-dis",
+        1,
+        text=_HTML_REAL_TABLE_EXPANDED,
+        model="lightonai/LightOnOCR-2-1B",
+    )
+    res_upg = refinalize_document(d_upg, r_upg, apply=True)
+    assert res_upg[0].after_status == "warning"
+    sc_upg = json.loads((d_upg / "pages" / "00001.json").read_text(encoding="utf-8"))
+    assert sc_upg["failure_mode"] == "numbers_disagree_with_second_reader"
+    sr_clauses = [
+        c for c in sc_upg["verdict"]["clauses"] if c.get("check") == "second_reader_numbers"
+    ]
+    assert len(sr_clauses) == 1 and sr_clauses[0]["result"] == "FAIL"
+    frag_upg = (d_upg / "pages" / "00001.md").read_text(encoding="utf-8")
+    assert "second_reader_numbers=FAIL" in frag_upg
+    assert "second_reader_numbers=UNKNOWN" not in frag_upg
+
+    # 7. Clean table-shortfall reader (dropped the table while finishing cleanly with stop)
+    #    counts as an UNKNOWN dissent -> demotes SUCCESS to WARNING with
+    #    second_reader_numbers=UNKNOWN, failure_mode="second_reader_unusable", and keeps
+    #    tables_trust.json untrusted.
+    d_drop_tbl = _make_finished_doc(
+        tmp_path / "out_shortfall_dis",
+        "fed-shortfall-dis",
+        page_text=page_text,
+        status="error",
+        failure_mode="table_withheld",
+        clauses=[],
+        audit_events=[{"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}}],
+        trust_reasons=["table_ladder_withheld"],
+    )
+    r_drop_tbl = tmp_path / "r_shortfall_dis"
+    _write_reading(
+        r_drop_tbl,
+        "out_ocria",
+        "fed-shortfall-dis",
+        1,
+        text=_HTML_REAL_TABLE,
+        model="llamaindex/OCRia-1",
+    )
+    _write_reading(
+        r_drop_tbl,
+        "out_paddleocr",
+        "fed-shortfall-dis",
+        1,
+        text=_HTML_REAL_TABLE_EXPANDED,
+        model="PaddlePaddle/PaddleOCR-VL-1.8",
+    )
+    _write_reading(
+        r_drop_tbl,
+        "out_lighton",
+        "fed-shortfall-dis",
+        1,
+        text="# Inflation Summary\n\nNarrative commentary without any table.",
+        model="lightonai/LightOnOCR-2-1B",
+    )
+    res_sf_tbl = refinalize_document(d_drop_tbl, r_drop_tbl, apply=True)
+    assert res_sf_tbl[0].outcome == "verified"
+    assert res_sf_tbl[0].after_status == "warning"
+    assert res_sf_tbl[0].dissenting_count == 1
+    sc_sf_tbl = json.loads((d_drop_tbl / "pages" / "00001.json").read_text(encoding="utf-8"))
+    assert sc_sf_tbl["status"] == "warning"
+    assert sc_sf_tbl["audit_passed"] is False
+    assert sc_sf_tbl["failure_mode"] == "second_reader_unusable"
+    assert any(
+        c.get("check") == "second_reader_numbers" and c.get("result") == "UNKNOWN"
+        for c in sc_sf_tbl["verdict"]["clauses"]
+    )
+    ev_sf_tbl = next(
+        e for e in sc_sf_tbl["audit_events"] if e.get("kind") == TABLE_TWO_READER_VERIFIED_KIND
+    )
+    assert ev_sf_tbl["data"]["dissenting_readers"] == [
+        {
+            "reader": "lighton",
+            "model": "lightonai/LightOnOCR-2-1B",
+            "outcome": "unknown",
+            "diff_count": 0,
+            "reason": "dropped table(s): found 0 < 1",
+        }
+    ]
+    trust_sf_tbl = json.loads((d_drop_tbl / "tables_trust.json").read_text(encoding="utf-8"))
+    assert trust_sf_tbl["untrusted_pages"] == [1]
+    assert "second_reader_numbers=UNKNOWN" in (d_drop_tbl / "pages" / "00001.md").read_text(
+        encoding="utf-8"
+    )
 
 
 def test_finish_reason_allowlist_fails_closed_on_non_stop_values(tmp_path: Path) -> None:
