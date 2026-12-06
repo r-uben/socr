@@ -87,6 +87,48 @@ def test_gemma_crop_gutter_matches_reconstruct_detector() -> None:
     assert plan.full_page_unverified is False
 
 
+def _two_block_page() -> fitz.Document:
+    doc = fitz.open()
+    page = doc.new_page(width=400, height=600)
+    page.insert_text((50, 100), "Top section text here.", fontsize=12)
+    page.insert_text((50, 420), "Bottom section continues.", fontsize=12)
+    return doc
+
+
+def test_find_tables_failure_fails_closed_through_guard() -> None:
+    """find_tables() raising must not yield a verified (audit_passed=True) page.
+
+    Control: the same page with find_tables() working gets split crops and
+    audit_passed=True. The raising case must differ: full-page, unverified.
+    """
+    text = "Top section text here.\n\nBottom section continues."
+
+    doc = _two_block_page()
+    plan_ok = plan_gemma_page_crops(doc[0])
+    out_ok = apply_gemma_output_guards(
+        text,
+        page_num=1,
+        max_output_tokens=4096,
+        full_page_unverified=plan_ok.full_page_unverified,
+    )
+    doc.close()
+    assert len(plan_ok.clips) == 2
+    assert out_ok.audit_passed is True
+
+    doc = _two_block_page()
+    with patch.object(fitz.Page, "find_tables", side_effect=RuntimeError("tables boom")):
+        plan_err = plan_gemma_page_crops(doc[0])
+    out_err = apply_gemma_output_guards(
+        text,
+        page_num=1,
+        max_output_tokens=4096,
+        full_page_unverified=plan_err.full_page_unverified,
+    )
+    doc.close()
+    assert plan_err.full_page_unverified is True
+    assert out_err.audit_passed is False
+
+
 def test_parse_token_usage_ignores_total_tokens() -> None:
     stderr = "prompt_tokens: 100\ntotal_tokens: 9999\ncompletion_tokens: 42"
     inp, out = parse_token_usage(stderr, "")
