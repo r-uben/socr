@@ -52,6 +52,8 @@ _BAD_PAGE_STATUSES = frozenset({"warning", "error"})
 _CLEAN_DOC_STATUS = "completed"
 #: The page status that counts as affirmative completion evidence.
 _CLEAN_PAGE_STATUS = "success"
+#: The page failure_mode value that means no recorded failure mode.
+_CLEAN_FAILURE_MODE = "none"
 _TABLES_TRUST_FILENAME = "tables_trust.json"
 #: Hand-placed marker in a text dir (named in the library config's comments).
 #: Read as evidence only; socr never writes or deletes it.
@@ -368,6 +370,7 @@ def doc_status(cfg: LibraryConfig, doc_dir: Path) -> dict[str, Any]:
     meta = _read_json(doc_dir / cfg.metadata)
     status = meta.get("status") if isinstance(meta, dict) else None
     has_status = isinstance(status, str) and bool(status)
+    is_completed = has_status and status == _CLEAN_DOC_STATUS
     bad_pages: list[str] = []
     valid_pages: set[int] = set()
     pages_dir = doc_dir / "pages"
@@ -383,23 +386,38 @@ def doc_status(cfg: LibraryConfig, doc_dir: Path) -> dict[str, Any]:
                 continue
             file_num = _canonical_sidecar_page_num(sidecar)
             page_status = rec.get("status")
+            failure_mode = rec.get("failure_mode")
             audit_passed = rec.get("audit_passed")
             is_provisional = "terminal" in rec and rec["terminal"] is not True
             is_bad_status = isinstance(page_status, str) and page_status in _BAD_PAGE_STATUSES
+            is_bad_failure_mode = failure_mode is not None and (
+                not isinstance(failure_mode, str) or failure_mode != _CLEAN_FAILURE_MODE
+            )
             has_identity_mismatch = _has_recorded_page_mismatch(rec, file_num)
-            if is_bad_status or audit_passed is False or is_provisional or has_identity_mismatch:
+            if (
+                (is_completed and file_num is None)
+                or is_bad_status
+                or is_bad_failure_mode
+                or audit_passed is False
+                or is_provisional
+                or has_identity_mismatch
+            ):
                 bad_pages.append(sidecar.stem)
                 continue
-            if file_num is not None and page_status == _CLEAN_PAGE_STATUS:
+            if (
+                file_num is not None
+                and page_status == _CLEAN_PAGE_STATUS
+                and rec.get("failure_mode", _CLEAN_FAILURE_MODE) == _CLEAN_FAILURE_MODE
+                and audit_passed is True
+            ):
                 valid_pages.add(file_num)
     missing_pages = False
-    if has_status and status == _CLEAN_DOC_STATUS and isinstance(meta, dict) and "pages" in meta:
-        page_count = meta.get("pages")
-        if page_count is not None:
-            if type(page_count) is not int or page_count < 1:
-                missing_pages = True
-            else:
-                missing_pages = sum(1 for n in valid_pages if 1 <= n <= page_count) != page_count
+    if is_completed:
+        page_count = meta.get("pages") if isinstance(meta, dict) else None
+        if type(page_count) is not int or page_count < 1:
+            missing_pages = True
+        else:
+            missing_pages = sum(1 for n in valid_pages if 1 <= n <= page_count) != page_count
     trust_unverified = _has_tables_trust_issue(doc_dir)
     marker = (doc_dir / UNVERIFIED_MARKER).exists()
     if (
