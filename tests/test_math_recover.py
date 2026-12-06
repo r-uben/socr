@@ -443,6 +443,32 @@ def test_recover_rejects_structurally_invalid_latex(tmp_path: Path):
     assert result.crop_path is not None
 
 
+def test_recover_rejects_embedded_page_marker_and_splice_keeps_native(tmp_path: Path):
+    # The LaTeX syntax gate accepts 'y=2x\n## Page 3'; the output contract would then
+    # read that line as a page boundary. The candidate must be rejected, not spliced.
+    from ocr_output_contract import PAGE_MARKER_RE
+
+    _doc, page = _page([(100, _EQ)])
+    regions = recover_math_regions(
+        page,
+        ocr=lambda png, **kwargs: "y=2x\n## Page 3",
+        crop_dir=tmp_path / "equations",
+        page_num=7,
+    )
+
+    [result] = regions
+    assert result.validation_ok is False
+    assert "boundary marker" in result.validation_reason
+    assert result.resolved is False
+    assert result.crop_path is not None
+    assert (tmp_path / result.crop_path).is_file()
+
+    spliced = splice_math(page, _EQ, regions)
+    assert spliced.startswith(_EQ)
+    assert "y=2x" not in spliced
+    assert PAGE_MARKER_RE.search(spliced) is None
+
+
 def test_recover_render_failure_remains_explicit():
     page = MagicMock()
     text_dict = {
