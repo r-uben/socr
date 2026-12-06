@@ -133,7 +133,9 @@ def plan_gemma_page_crops(page) -> GemmaCropPlan:
         if gutter is not None:
             clips = _two_column_clips(page, gutter, forbidden)
     except Exception:
-        clips = None
+        # Column layout is unknown: a horizontal split could cut across both
+        # columns, so fail closed instead of falling through to single-column.
+        return GemmaCropPlan(clips=(("full", fitz.Rect(rect)),), full_page_unverified=True)
     if clips is None:
         clips = _single_column_clips(page, forbidden)
     if clips is None:
