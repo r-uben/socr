@@ -1545,3 +1545,52 @@ def test_completed_doc_clean_control_clears_unverified_index_and_manifest(tmp_pa
     assert "doc" not in cfg.unverified.read_text().split()
     manifest_doc = json.loads(cfg.manifest.read_text())["documents"]["doc"]
     assert manifest_doc["state"] == lib.VERIFIED
+
+
+@pytest.mark.parametrize(
+    ("page_record", "expected_state"),
+    [
+        ({"page_num": 1, "status": "pending"}, lib.UNVERIFIED),
+        ({"page_num": 1, "status": "skipped"}, lib.UNVERIFIED),
+        ({"page_num": 1, "status": "unknown_custom"}, lib.UNVERIFIED),
+        ({"page_num": 1, "status": "pending", "audit_passed": True}, lib.UNVERIFIED),
+        ({"page_num": 1, "status": "success"}, lib.VERIFIED),
+    ],
+    ids=["pending", "skipped", "unknown_status", "pending_with_audit_true", "success_control"],
+)
+def test_completed_doc_requires_affirmative_success_page_status(
+    tmp_path, page_record, expected_state
+):
+    cfg = lib.load_library_config(_write_cfg(tmp_path))
+    d = _completed_doc(cfg, "doc", page_count=1)
+    (d / "pages" / "00001.json").write_text(json.dumps(page_record))
+    cfg.index_dir.mkdir(parents=True, exist_ok=True)
+    cfg.unverified.write_text("doc\n")
+
+    assert lib.doc_status(cfg, d)["state"] == expected_state
+    lib.refresh_index(cfg, frozenset({"doc"}))
+    unverified_entries = cfg.unverified.read_text().split()
+    manifest_doc = json.loads(cfg.manifest.read_text())["documents"]["doc"]
+    assert manifest_doc["state"] == expected_state
+    if expected_state == lib.UNVERIFIED:
+        assert "doc" in unverified_entries
+    else:
+        assert "doc" not in unverified_entries
+
+
+def test_completed_doc_with_non_ascii_digit_sidecar_filename_does_not_crash_refresh(tmp_path):
+    cfg = lib.load_library_config(_write_cfg(tmp_path))
+    bad_doc = _completed_doc(cfg, "doc", page_count=1)
+    (bad_doc / "pages" / "00001.json").rename(bad_doc / "pages" / "².json")
+    _completed_doc(cfg, "clean", page_count=1)
+    cfg.index_dir.mkdir(parents=True, exist_ok=True)
+    cfg.unverified.write_text("doc\n")
+
+    assert lib.doc_status(cfg, bad_doc)["state"] == lib.UNVERIFIED
+    lib.refresh_index(cfg, frozenset({"doc", "clean"}))
+    unverified_entries = cfg.unverified.read_text().split()
+    assert "doc" in unverified_entries
+    assert "clean" not in unverified_entries
+    docs = json.loads(cfg.manifest.read_text())["documents"]
+    assert docs["doc"]["state"] == lib.UNVERIFIED
+    assert docs["clean"]["state"] == lib.VERIFIED

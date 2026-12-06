@@ -50,6 +50,8 @@ JOURNAL_NAME = ".promote.journal.json"
 _BAD_PAGE_STATUSES = frozenset({"warning", "error"})
 #: The document status that is trusted (ocr_output_contract.Status.COMPLETED).
 _CLEAN_DOC_STATUS = "completed"
+#: The page status that counts as affirmative completion evidence.
+_CLEAN_PAGE_STATUS = "success"
 _TABLES_TRUST_FILENAME = "tables_trust.json"
 #: Hand-placed marker in a text dir (named in the library config's comments).
 #: Read as evidence only; socr never writes or deletes it.
@@ -341,7 +343,7 @@ def _has_tables_trust_issue(doc_dir: Path) -> bool:
 
 def _canonical_sidecar_page_num(sidecar: Path) -> int | None:
     """1-based page number when *sidecar* has canonical ``NNNNN.json`` naming."""
-    if not sidecar.stem.isdigit():
+    if not (sidecar.stem.isascii() and sidecar.stem.isdigit()):
         return None
     num = int(sidecar.stem)
     if num < 1 or sidecar.name != f"{num:05d}.json":
@@ -388,10 +390,7 @@ def doc_status(cfg: LibraryConfig, doc_dir: Path) -> dict[str, Any]:
             if is_bad_status or audit_passed is False or is_provisional or has_identity_mismatch:
                 bad_pages.append(sidecar.stem)
                 continue
-            has_valid_evidence = (isinstance(page_status, str) and bool(page_status)) or (
-                audit_passed is True
-            )
-            if file_num is not None and has_valid_evidence:
+            if file_num is not None and page_status == _CLEAN_PAGE_STATUS:
                 valid_pages.add(file_num)
     missing_pages = False
     if has_status and status == _CLEAN_DOC_STATUS and isinstance(meta, dict) and "pages" in meta:
