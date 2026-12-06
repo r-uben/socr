@@ -1048,3 +1048,38 @@ def test_real_process_resume_preserves_verified_status_verdict_and_text_coverage
     assert "native_coverage=FAIL" not in frag1_after
     assert _PROSE_ONLY_TEXT in frag1_after
     assert resumed_result.status.value == "success"
+
+
+def test_content_filtered_reader_cannot_verify_page(tmp_path: Path) -> None:
+    readings = _write_readings(tmp_path, ocria_finish="content_filter")
+    assert ncfail.verify_ncfail_page(_DOC, 1, _CHECKSUM, readings) is None
+
+
+@pytest.mark.parametrize("retry", [False, True], ids=["apply", "retry"])
+@pytest.mark.parametrize("blocker", ["missing", "audit", "trust", "error", "missing-with-error"])
+def test_incomplete_document_stays_partial(tmp_path: Path, retry: bool, blocker: str) -> None:
+    out, doc = _make_run(tmp_path)
+    readings = _write_readings(tmp_path)
+    if retry:
+        # The verified sidecar is already committed. Both metadata files now need checking.
+        ncfail.refinalize_document(doc, readings, apply=True)
+    meta_path = doc / "metadata.json"
+    meta = json.loads(meta_path.read_text())
+    if blocker in ("missing", "missing-with-error", "audit"):
+        meta["pages"] = 2
+    if blocker in ("error", "missing-with-error"):
+        meta["error"] = "missing page"
+    if blocker == "audit":
+        sibling = {"page_num": 2, "terminal": True, "status": "success", "audit_passed": False}
+        (doc / "pages" / "00002.json").write_text(json.dumps(sibling))
+    if blocker == "trust":
+        (doc / "tables_trust.json").write_text(
+            json.dumps({"untrusted_pages": [1], "pages": {"1": {"reasons": ["disputed table"]}}})
+        )
+    meta_path.write_text(json.dumps(meta))
+
+    results = ncfail.refinalize_document(doc, readings, apply=True)
+    assert [r.outcome for r in results] == ([] if retry else ["verified"])
+    doc_status = json.loads(meta_path.read_text())["status"]
+    root_status = json.loads((out / "metadata.json").read_text())["files"][meta["key"]]["status"]
+    assert (doc_status, root_status) == ("partial", "partial")
