@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 
 from socr.core.config import PipelineConfig
+from socr.core.normalizer import OutputNormalizer
 from socr.core.result import FailureMode, PageOutput, PageStatus
 from socr.engines.base import BaseEngine, is_cli_failure_placeholder, reports_empty_response
 from socr.routing.cascade_policy import extract_cli_actionable_error
@@ -185,11 +186,12 @@ class MarkerEngine(BaseEngine):
                             engine=self.name,
                             failure_mode=FailureMode.CLI_ERROR,
                             audit_passed=False,
-                            error=f"CLI reported OCR failure for page {page_num}",
+                            error=f"CLI reported OCR failure for page {page_num}"
+                            + (f" ({cli_note})" if cli_note else ""),
                         )
                     )
                     continue
-                if not cleaned.strip():
+                if not cleaned.strip() and not OutputNormalizer.is_engine_blank_page_sentinel(text):
                     outputs.append(
                         PageOutput(
                             page_num=page_num,

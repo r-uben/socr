@@ -77,10 +77,21 @@ def _run_marker_with_output(tmp_path: Path, markdown: str, layout: str) -> PageO
     return outs[0]
 
 
+# Raw text that is itself a placeholder line: caught by the raw-text check.
+_RAW_PLACEHOLDER = "*[OCR failed for page 1]*\n"
+# Raw text that is NOT a placeholder line until Marker's artifact is stripped: only the
+# cleaned-text check catches it (``[MISSING_PAGE_POST:1]`` is removed by _clean_output).
+_CLEANED_PLACEHOLDER = "[MISSING_PAGE_POST:1] *[OCR failed for page 1]*\n"
+
+
 @pytest.mark.parametrize("layout", [_CANONICAL, _ALTERNATE])
-def test_marker_cli_failure_placeholder_is_error_not_success(tmp_path: Path, layout: str) -> None:
-    out = _run_marker_with_output(tmp_path, "*[OCR failed for page 1]*\n", layout)
+@pytest.mark.parametrize("markdown", [_RAW_PLACEHOLDER, _CLEANED_PLACEHOLDER])
+def test_marker_cli_failure_placeholder_is_error_not_success(
+    tmp_path: Path, layout: str, markdown: str
+) -> None:
+    out = _run_marker_with_output(tmp_path, markdown, layout)
     assert out.status is PageStatus.ERROR
+    assert out.failure_mode is FailureMode.CLI_ERROR
     assert out.audit_passed is False
     assert not out.text
 
@@ -89,5 +100,15 @@ def test_marker_cli_failure_placeholder_is_error_not_success(tmp_path: Path, lay
 def test_marker_frontmatter_only_output_is_error_not_success(tmp_path: Path, layout: str) -> None:
     out = _run_marker_with_output(tmp_path, "---\ntitle: scan\n---\n", layout)
     assert out.status is PageStatus.ERROR
+    assert out.failure_mode is FailureMode.EMPTY_OUTPUT
     assert out.audit_passed is False
     assert not (out.text or "").strip()
+
+
+@pytest.mark.parametrize("layout", [_CANONICAL, _ALTERNATE])
+def test_marker_blank_page_sentinel_is_not_failed_as_empty(tmp_path: Path, layout: str) -> None:
+    # Marker's own "this page is empty" reading: cleans to nothing, but is exempt from
+    # EMPTY_OUTPUT, exactly as BaseEngine.process_pages exempts it (base.py:502-506).
+    out = _run_marker_with_output(tmp_path, "[MISSING_PAGE_EMPTY:1]\n", layout)
+    assert out.failure_mode is not FailureMode.EMPTY_OUTPUT
+    assert out.status is not PageStatus.ERROR
