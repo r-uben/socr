@@ -339,16 +339,26 @@ def _has_tables_trust_issue(doc_dir: Path) -> bool:
     return not recognized
 
 
-def _sidecar_page_num(rec: dict[str, Any], sidecar: Path) -> int | None:
-    """1-based page number from a sidecar dict, falling back to its numeric stem."""
-    num = rec.get("page_num")
-    if num is None and isinstance(rec.get("winning_output"), dict):
-        num = rec["winning_output"].get("page_num")
-    if num is None and sidecar.stem.isdigit():
-        parsed = int(sidecar.stem)
-        if parsed >= 1:
-            return parsed
-    return num if type(num) is int and num >= 1 else None
+def _canonical_sidecar_page_num(sidecar: Path) -> int | None:
+    """1-based page number when *sidecar* has canonical ``NNNNN.json`` naming."""
+    if not sidecar.stem.isdigit():
+        return None
+    num = int(sidecar.stem)
+    if num < 1 or sidecar.name != f"{num:05d}.json":
+        return None
+    return num
+
+
+def _has_recorded_page_mismatch(rec: dict[str, Any], file_num: int | None) -> bool:
+    """True when any recorded page identity in *rec* disagrees with *file_num*."""
+    for container in (rec, rec.get("winning_output")):
+        if not isinstance(container, dict):
+            continue
+        if "page_num" in container and container["page_num"] is not None:
+            recorded = container["page_num"]
+            if file_num is None or type(recorded) is not int or recorded != file_num:
+                return True
+    return False
 
 
 def doc_status(cfg: LibraryConfig, doc_dir: Path) -> dict[str, Any]:
@@ -357,22 +367,32 @@ def doc_status(cfg: LibraryConfig, doc_dir: Path) -> dict[str, Any]:
     status = meta.get("status") if isinstance(meta, dict) else None
     has_status = isinstance(status, str) and bool(status)
     bad_pages: list[str] = []
-    seen_pages: set[int] = set()
+    valid_pages: set[int] = set()
     pages_dir = doc_dir / "pages"
     if pages_dir.is_dir():
         for sidecar in page_sidecar_paths(pages_dir):
             rec = _read_json(sidecar)
-            if not isinstance(rec, dict):
-                bad_pages.append(sidecar.stem)
-                continue
-            page_status = rec.get("status")
-            if (isinstance(page_status, str) and page_status in _BAD_PAGE_STATUSES) or (
-                rec.get("audit_passed") is False
+            if (
+                not isinstance(rec, dict)
+                or not rec
+                or ("status" not in rec and rec.get("audit_passed") is not True)
             ):
                 bad_pages.append(sidecar.stem)
-            num = _sidecar_page_num(rec, sidecar)
-            if num is not None:
-                seen_pages.add(num)
+                continue
+            file_num = _canonical_sidecar_page_num(sidecar)
+            page_status = rec.get("status")
+            audit_passed = rec.get("audit_passed")
+            is_provisional = "terminal" in rec and rec["terminal"] is not True
+            is_bad_status = isinstance(page_status, str) and page_status in _BAD_PAGE_STATUSES
+            has_identity_mismatch = _has_recorded_page_mismatch(rec, file_num)
+            if is_bad_status or audit_passed is False or is_provisional or has_identity_mismatch:
+                bad_pages.append(sidecar.stem)
+                continue
+            has_valid_evidence = (isinstance(page_status, str) and bool(page_status)) or (
+                audit_passed is True
+            )
+            if file_num is not None and has_valid_evidence:
+                valid_pages.add(file_num)
     missing_pages = False
     if has_status and status == _CLEAN_DOC_STATUS and isinstance(meta, dict) and "pages" in meta:
         page_count = meta.get("pages")
@@ -380,7 +400,7 @@ def doc_status(cfg: LibraryConfig, doc_dir: Path) -> dict[str, Any]:
             if type(page_count) is not int or page_count < 1:
                 missing_pages = True
             else:
-                missing_pages = bool(set(range(1, page_count + 1)) - seen_pages)
+                missing_pages = sum(1 for n in valid_pages if 1 <= n <= page_count) != page_count
     trust_unverified = _has_tables_trust_issue(doc_dir)
     marker = (doc_dir / UNVERIFIED_MARKER).exists()
     if (
