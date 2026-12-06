@@ -18,7 +18,7 @@ from pathlib import Path
 
 from socr.core.config import PipelineConfig
 from socr.core.result import FailureMode, PageOutput, PageStatus
-from socr.engines.base import BaseEngine, reports_empty_response
+from socr.engines.base import BaseEngine, is_cli_failure_placeholder, reports_empty_response
 from socr.routing.cascade_policy import extract_cli_actionable_error
 
 logger = logging.getLogger(__name__)
@@ -172,7 +172,37 @@ class MarkerEngine(BaseEngine):
                     )
                     continue
 
-                text = self._clean_output(text, self.name)
+                # Every read path (canonical and alternate) gets the same two checks as
+                # BaseEngine: a CLI failure marker, raw or cleaned, is a failure; and an
+                # answer that cleans to nothing (frontmatter only) is a failure, never a
+                # SUCCESS with no text.
+                cleaned = self._clean_output(text, self.name)
+                if is_cli_failure_placeholder(text) or is_cli_failure_placeholder(cleaned):
+                    outputs.append(
+                        PageOutput(
+                            page_num=page_num,
+                            status=PageStatus.ERROR,
+                            engine=self.name,
+                            failure_mode=FailureMode.CLI_ERROR,
+                            audit_passed=False,
+                            error=f"CLI reported OCR failure for page {page_num}",
+                        )
+                    )
+                    continue
+                if not cleaned.strip():
+                    outputs.append(
+                        PageOutput(
+                            page_num=page_num,
+                            status=PageStatus.ERROR,
+                            engine=self.name,
+                            failure_mode=FailureMode.EMPTY_OUTPUT,
+                            audit_passed=False,
+                            error=f"answer for page {page_num} held no text after cleaning",
+                        )
+                    )
+                    continue
+
+                text = cleaned
                 elapsed = time.time() - start
                 outputs.append(
                     PageOutput(
