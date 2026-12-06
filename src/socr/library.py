@@ -44,11 +44,13 @@ DEFAULT_STAGING_NAME = ".socr-staging"
 LOCK_NAME = ".library.lock"
 JOURNAL_NAME = ".promote.journal.json"
 
-#: Page statuses that make a document unverified. Anything else (including an
-#: absent or unreadable status) is not evidence of a problem.
+#: Page statuses that make a document unverified. Non-string or absent status
+#: inside a valid sidecar dict is ignored, while unreadable sidecars and
+#: ``audit_passed=False`` also mark the document unverified.
 _BAD_PAGE_STATUSES = frozenset({"warning", "error"})
 #: The document status that is trusted (ocr_output_contract.Status.COMPLETED).
 _CLEAN_DOC_STATUS = "completed"
+_TABLES_TRUST_FILENAME = "tables_trust.json"
 #: Hand-placed marker in a text dir (named in the library config's comments).
 #: Read as evidence only; socr never writes or deletes it.
 UNVERIFIED_MARKER = "UNVERIFIED.txt"
@@ -309,21 +311,85 @@ def _read_json(path: Path) -> Any:
         return None
 
 
+def _has_tables_trust_issue(doc_dir: Path) -> bool:
+    """True when ``tables_trust.json`` exists and reports distrust or is unreadable."""
+    trust_path = doc_dir / _TABLES_TRUST_FILENAME
+    if not (trust_path.exists() or trust_path.is_symlink()):
+        return False
+    trust = _read_json(trust_path)
+    if not isinstance(trust, dict):
+        return True
+    recognized = False
+    for key in ("untrusted_page_count", "table_flags_n"):
+        if key in trust and trust[key] is not None:
+            recognized = True
+            val = trust[key]
+            if type(val) is not int or val != 0:
+                return True
+    if "untrusted_pages" in trust and trust["untrusted_pages"] is not None:
+        recognized = True
+        pages_list = trust["untrusted_pages"]
+        if not isinstance(pages_list, list) or bool(pages_list):
+            return True
+    if "pages" in trust and trust["pages"] is not None:
+        recognized = True
+        pages_map = trust["pages"]
+        if not isinstance(pages_map, dict) or bool(pages_map):
+            return True
+    return not recognized
+
+
+def _sidecar_page_num(rec: dict[str, Any], sidecar: Path) -> int | None:
+    """1-based page number from a sidecar dict, falling back to its numeric stem."""
+    num = rec.get("page_num")
+    if num is None and isinstance(rec.get("winning_output"), dict):
+        num = rec["winning_output"].get("page_num")
+    if num is None and sidecar.stem.isdigit():
+        parsed = int(sidecar.stem)
+        if parsed >= 1:
+            return parsed
+    return num if type(num) is int and num >= 1 else None
+
+
 def doc_status(cfg: LibraryConfig, doc_dir: Path) -> dict[str, Any]:
     """Status of one processed document directory, read from what the pipeline wrote."""
     meta = _read_json(doc_dir / cfg.metadata)
     status = meta.get("status") if isinstance(meta, dict) else None
+    has_status = isinstance(status, str) and bool(status)
     bad_pages: list[str] = []
+    seen_pages: set[int] = set()
     pages_dir = doc_dir / "pages"
     if pages_dir.is_dir():
         for sidecar in page_sidecar_paths(pages_dir):
             rec = _read_json(sidecar)
-            page_status = rec.get("status") if isinstance(rec, dict) else None
-            if isinstance(page_status, str) and page_status in _BAD_PAGE_STATUSES:
+            if not isinstance(rec, dict):
                 bad_pages.append(sidecar.stem)
-    has_status = isinstance(status, str) and bool(status)
+                continue
+            page_status = rec.get("status")
+            if (isinstance(page_status, str) and page_status in _BAD_PAGE_STATUSES) or (
+                rec.get("audit_passed") is False
+            ):
+                bad_pages.append(sidecar.stem)
+            num = _sidecar_page_num(rec, sidecar)
+            if num is not None:
+                seen_pages.add(num)
+    missing_pages = False
+    if has_status and status == _CLEAN_DOC_STATUS and isinstance(meta, dict) and "pages" in meta:
+        page_count = meta.get("pages")
+        if page_count is not None:
+            if type(page_count) is not int or page_count < 1:
+                missing_pages = True
+            else:
+                missing_pages = bool(set(range(1, page_count + 1)) - seen_pages)
+    trust_unverified = _has_tables_trust_issue(doc_dir)
     marker = (doc_dir / UNVERIFIED_MARKER).exists()
-    if marker or bad_pages or (has_status and status != _CLEAN_DOC_STATUS):
+    if (
+        marker
+        or bad_pages
+        or trust_unverified
+        or missing_pages
+        or (has_status and status != _CLEAN_DOC_STATUS)
+    ):
         state = UNVERIFIED
     elif has_status:
         state = VERIFIED
