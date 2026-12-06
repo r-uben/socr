@@ -1262,6 +1262,17 @@ def native_header_row(
     return _merge_multiline_header_rows(header_grid)
 
 
+def _fit_row_width(row: list[str], expected_cols: int) -> list[str] | None:
+    """Pad short rows or trim empty trailing padding; abstain on non-empty overflow."""
+    if len(row) < expected_cols:
+        return row + [""] * (expected_cols - len(row))
+    if len(row) > expected_cols:
+        if any(cell.strip() for cell in row[expected_cols:]):
+            return None
+        return row[:expected_cols]
+    return list(row)
+
+
 def repair_collapsed_header(
     grid: list[list[str]],
     words: list,
@@ -1280,12 +1291,14 @@ def repair_collapsed_header(
     if header_row is None:
         return None
 
-    if len(header_row) != expected_cols:
-        # Pad or trim to match the modal data width (never drop data columns).
-        if len(header_row) < expected_cols:
-            header_row = header_row + [""] * (expected_cols - len(header_row))
-        else:
-            header_row = header_row[:expected_cols]
+    fitted_header = _fit_row_width(header_row, expected_cols)
+    if fitted_header is None:
+        logger.debug(
+            "header_repair: declined — overwide header has non-empty trailing cell(s) %r",
+            header_row[expected_cols:],
+        )
+        return None
+    header_row = fitted_header
 
     if not _header_is_faithful(header_row, expected_cols):
         logger.debug(
@@ -1297,11 +1310,14 @@ def repair_collapsed_header(
     data_start = _first_data_row_idx(grid, expected_cols)
     body_rows: list[list[str]] = []
     for row in grid[data_start:]:
-        if len(row) < expected_cols:
-            row = row + [""] * (expected_cols - len(row))
-        elif len(row) > expected_cols:
-            row = row[:expected_cols]
-        body_rows.append(row)
+        fitted_row = _fit_row_width(row, expected_cols)
+        if fitted_row is None:
+            logger.debug(
+                "header_repair: declined — overwide body row has non-empty trailing cell(s) %r",
+                row[expected_cols:],
+            )
+            return None
+        body_rows.append(fitted_row)
 
     if not body_rows:
         return None
@@ -1364,11 +1380,14 @@ def flatten_multiband_header(
 
     body_rows: list[list[str]] = []
     for row in grid[data_start:]:
-        if len(row) < expected_cols:
-            row = row + [""] * (expected_cols - len(row))
-        elif len(row) > expected_cols:
-            row = row[:expected_cols]
-        body_rows.append(row)
+        fitted_row = _fit_row_width(row, expected_cols)
+        if fitted_row is None:
+            logger.debug(
+                "header_repair: declined flatten — overwide row trailing cell(s) %r",
+                row[expected_cols:],
+            )
+            return None
+        body_rows.append(fitted_row)
 
     logger.debug("header_repair: flattened %d header band(s)", data_start)
     return [header_row] + body_rows

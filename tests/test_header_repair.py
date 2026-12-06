@@ -265,6 +265,136 @@ class TestRepairCollapsedHeader:
         assert count == 0
         assert out == good_md
 
+    def test_refuses_overwide_nonempty_body_row_without_truncating(self):
+        page = _make_probability_table_page()
+        collapsed_md = _md_table(
+            ["Currency", "-23% to -14% to -5% to +5% to +14% to +23% or more", "Side"],
+            [
+                ["Euro1", "1", "2", "16", "49", "23", "8", "1"],
+                ["Euro2", "1", "2", "16", "49", "23", "8", "1"],
+                ["Yen1", "0", "3", "15", "40", "29", "9", "4", "987654321"],
+            ],
+        )
+
+        out, count = repair_table_headers_on_page(page, collapsed_md)
+
+        assert count == 0
+        assert "987654321" in out
+        assert out == collapsed_md
+
+    def test_refuses_overwide_nonempty_native_header_without_truncating(self):
+        doc = fitz.open()
+        page = doc.new_page(width=700, height=400)
+        hdr1 = ["-23%", "-14%", "-5%", "+5%", "+14%", "+23%", "+30%"]
+        hdr2 = ["or more", "to", "to", "+/-4%", "to", "to", "or more"]
+        for x, tok in zip(_DATA_XS, hdr1):
+            page.insert_text((x, 100), tok, fontsize=9)
+        for x, tok in zip(_DATA_XS, hdr2):
+            page.insert_text((x, 118), tok, fontsize=9)
+        page.insert_text((_LABEL_X, 140), "Euro1", fontsize=9)
+        for x, val in zip(_DATA_XS[:6], ["1", "2", "16", "49", "23", "8"]):
+            page.insert_text((x, 140), val, fontsize=9)
+        page.insert_text((_LABEL_X, 170), "Yen1", fontsize=9)
+        for x, val in zip(_DATA_XS, ["0", "3", "15", "40", "29", "9", "4"]):
+            page.insert_text((x, 170), val, fontsize=9)
+
+        collapsed_md = _md_table(
+            ["Currency", "-23% to +23%", "Side"],
+            [
+                ["Euro1", "1", "2", "16", "49", "23", "8"],
+                ["Euro2", "1", "2", "16", "49", "23", "8"],
+            ],
+        )
+
+        out, count = repair_table_headers_on_page(page, collapsed_md)
+
+        assert count == 0
+        assert out == collapsed_md
+
+    def test_trims_strictly_empty_trailing_body_padding(self):
+        page = _make_probability_table_page()
+        collapsed_md = _md_table(
+            ["Currency", "-23% to -14% to -5% to +5% to +14% to +23% or more", "Side"],
+            [
+                ["Euro1", "1", "2", "16", "49", "23", "8", "1"],
+                ["Euro2", "1", "2", "16", "49", "23", "8", "1"],
+                ["Yen1", "0", "3", "15", "40", "29", "9", "4", ""],
+            ],
+        )
+
+        out, count = repair_table_headers_on_page(page, collapsed_md)
+
+        assert count == 1
+        from socr.tables.reconcile import find_table_blocks
+
+        grid = find_table_blocks(out)[0].grid
+        assert len(grid[0]) == 8
+        assert grid[-1] == ["Yen1", "0", "3", "15", "40", "29", "9", "4"]
+
+
+def _make_spanning_flatten_page() -> fitz.Page:
+    """Synthetic 4-lane spanning-header page for flatten_multiband_header."""
+    doc = fitz.open()
+    page = doc.new_page(width=600, height=400)
+    # Spanning group band: "Group A" covers cols 1-2, "Group B" covers cols 3-4.
+    page.insert_text((170.0, 90.0), "GroupA", fontsize=9)
+    page.insert_text((300.0, 90.0), "GroupB", fontsize=9)
+    # Leaf band.
+    xs = [150.0, 215.0, 280.0, 345.0]
+    for x, tok in zip(xs, ["Q1", "Q2", "Q3", "Q4"]):
+        page.insert_text((x, 110.0), tok, fontsize=9)
+    # Data rows.
+    for y, label, vals in [
+        (140.0, "Alpha", ["10", "20", "30", "40"]),
+        (165.0, "Beta", ["11", "21", "31", "41"]),
+        (190.0, "Gamma", ["12", "22", "32", "42"]),
+    ]:
+        page.insert_text((40.0, y), label, fontsize=9)
+        for x, val in zip(xs, vals):
+            page.insert_text((x, y), val, fontsize=9)
+    return page
+
+
+class TestFlattenMultibandHeaderNoTruncate:
+    def test_refuses_overwide_nonempty_body_row_without_truncating(self):
+        page = _make_spanning_flatten_page()
+        padded_md = _md_table(
+            ["", "GroupA", "", "GroupB", ""],
+            [
+                ["", "Q1", "Q2", "Q3", "Q4"],
+                ["Alpha", "10", "20", "30", "40"],
+                ["Beta", "11", "21", "31", "41"],
+                ["Gamma", "12", "22", "32", "42", "987654321"],
+            ],
+        )
+
+        out, count = repair_table_headers_on_page(page, padded_md)
+
+        assert count == 0
+        assert "987654321" in out
+        assert out == padded_md
+
+    def test_trims_strictly_empty_trailing_body_padding(self):
+        page = _make_spanning_flatten_page()
+        padded_md = _md_table(
+            ["", "GroupA", "", "GroupB", ""],
+            [
+                ["", "Q1", "Q2", "Q3", "Q4"],
+                ["Alpha", "10", "20", "30", "40"],
+                ["Beta", "11", "21", "31", "41"],
+                ["Gamma", "12", "22", "32", "42", ""],
+            ],
+        )
+
+        out, count = repair_table_headers_on_page(page, padded_md)
+
+        assert count == 1
+        from socr.tables.reconcile import find_table_blocks
+
+        grid = find_table_blocks(out)[0].grid
+        assert grid[0] == ["", "GroupA Q1", "GroupA Q2", "GroupB Q3", "GroupB Q4"]
+        assert grid[-1] == ["Gamma", "12", "22", "32", "42"]
+
 
 class TestRepairTooNarrowSpanningHeader:
     def test_repairs_width_and_right_edge_header_binding_from_geometry(self):
