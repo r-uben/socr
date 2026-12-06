@@ -10,7 +10,7 @@ Safety invariants (fail closed):
   * DRY-RUN BY DEFAULT: without ``--apply``, verifies and reports counts without writing a byte.
   * Strict identity & independence: every reading must carry a non-empty ``input_checksum``
     matching the page/document, match ``doc`` and ``page``, come from two distinct model families,
-    finish cleanly (``finish_reason`` absent, null, or "stop"), and have closed markup.
+    finish cleanly (``finish_reason`` absent, null, blank, or case-insensitive "stop"), and have closed markup.
   * Strict two-reader consensus + native partial-witness anchoring:
     - Equal parsed table count (blocks multi-panel charts where one reader hallucinates tables).
     - Strict bidirectional table agreement when tables are present.
@@ -203,7 +203,9 @@ def _valid_page_reading(
         return False, "", "", ""
     model = str(rec.get("model") or "").strip()
     finish_reason = rec.get("finish_reason")
-    if not model or (finish_reason is not None and str(finish_reason).strip().lower() != "stop"):
+    if not model or (
+        finish_reason is not None and str(finish_reason).strip().lower() not in ("", "stop")
+    ):
         return False, "", "", ""
     raw = rec.get("text")
     if not isinstance(raw, str) or not raw.strip() or has_unclosed_markup(raw):
@@ -730,11 +732,33 @@ def _rebuild_sidecar(
     return new_sc, final_output.text, ev
 
 
-def _page_summary(doc_dir: Path, meta: dict, sidecars: list[dict]) -> dict:
+def _root_record(root_path: Path, meta: dict) -> tuple[dict, dict | None]:
+    root = read_json(root_path) if root_path.is_file() else {}
+    entry = (root.get("files") or {}).get(meta.get("key"))
+    return root, entry if isinstance(entry, dict) else None
+
+
+def _page_summary(doc_dir: Path, meta: dict, sidecars: list[dict], entry: dict | None) -> dict:
     statuses = Counter(sc.get("status") for sc in sidecars)
     expected = int(meta.get("pages") or 0)
     trust_path = doc_dir / "tables_trust.json"
-    trust = read_json(trust_path) if trust_path.is_file() else {}
+    try:
+        trust = read_json(trust_path)
+    except FileNotFoundError:
+        trust = {}
+    except (OSError, ValueError):
+        trust = None
+    if not isinstance(trust, dict):
+        trust = {"untrusted_pages": ["unreadable"]}
+    retry_pending = any(
+        meta.get(key) or (entry and entry.get(key))
+        for key in (
+            "halt_retry_pending",
+            "equation_lane_retry_pending",
+            "table_escalation_retry_pending",
+            "table_judge_retry_pending",
+        )
+    )
     complete = (
         expected > 0
         and len(sidecars) == expected
@@ -746,6 +770,8 @@ def _page_summary(doc_dir: Path, meta: dict, sidecars: list[dict]) -> dict:
             for sc in sidecars
         )
         and not meta.get("error")
+        and not str(meta.get("fingerprint") or "").endswith(":pre-figures")
+        and not retry_pending
         and not trust.get("untrusted_pages")
         and not trust.get("untrusted_page_count")
         and not trust.get("pages")
@@ -768,12 +794,10 @@ def _metadata_needs_sync(doc_dir: Path, meta: dict, loaded: list[tuple[Path, dic
         for e in (sc.get("audit_events") or ())
     ):
         return False
-    summary = _page_summary(doc_dir, meta, [sc for _p, sc in loaded])
+    _, entry = _root_record(doc_dir.parent / "metadata.json", meta)
+    summary = _page_summary(doc_dir, meta, [sc for _p, sc in loaded], entry)
     if any(meta.get(k) != v for k, v in summary.items()):
         return True
-    root_path = doc_dir.parent / "metadata.json"
-    root = read_json(root_path) if root_path.is_file() else None
-    entry = (root.get("files") or {}).get(meta.get("key")) if isinstance(root, dict) else None
     if isinstance(entry, dict) and any(entry.get(k) != v for k, v in summary.items()):
         return True
     if "tables" in meta:
@@ -797,16 +821,14 @@ def _sync_metadata(
     overrides: dict[int, dict],
 ) -> None:
     all_scs = [overrides.get(int(sc.get("page_num") or int(p.stem)), sc) for p, sc in loaded]
-    summary = _page_summary(doc_dir, meta, all_scs)
+    root_path = doc_dir.parent / "metadata.json"
+    root, entry = _root_record(root_path, meta)
+    summary = _page_summary(doc_dir, meta, all_scs, entry)
     meta.update(summary)
     write_json(meta_path, meta)
-    root_path = doc_dir.parent / "metadata.json"
-    if root_path.is_file():
-        root = read_json(root_path)
-        entry = (root.get("files") or {}).get(meta.get("key"))
-        if isinstance(entry, dict):
-            entry.update(summary)
-            write_json(root_path, root)
+    if entry is not None:
+        entry.update(summary)
+        write_json(root_path, root)
     recount_tables(doc_dir, meta_path, meta, sidecar_overrides=overrides)
 
 
