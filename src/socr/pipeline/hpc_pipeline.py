@@ -67,7 +67,13 @@ class HPCPipeline:
         self._page_images: dict[int, Image.Image] = {}
 
     def process(self, pdf_path: Path, output_dir: Path | None = None) -> EngineResult:
-        """Process a document through the HPC pipeline."""
+        """Fail closed immediately; HPCPipeline is retired/disabled (0a-07)."""
+        raise RuntimeError(
+            "HPCPipeline is retired/disabled due to silent-loss defects "
+            "(it bypassed the agentic page-major verification loop and wrote "
+            "unverified outputs). Use UnifiedPipeline with vLLM instead "
+            "(e.g. PipelineConfig with qwen_backend='vllm' and qwen_vllm_url=...)."
+        )
         start_time = time.time()
         out_dir = output_dir or self.config.output_dir
         doc = DocumentHandle.from_path(pdf_path)

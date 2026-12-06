@@ -938,7 +938,15 @@ def cli(ctx: click.Context) -> None:
 @cli.command()
 @click.argument("pdf_path", type=click.Path(exists=True, path_type=Path))
 @click.option("-o", "--output-dir", type=click.Path(path_type=Path), help="Output directory")
-@click.option("--hpc-sequential", is_flag=True, help="Use HPC sequential pipeline (vLLM)")
+@click.option(
+    "--hpc-sequential",
+    is_flag=True,
+    help=(
+        "REMOVED — rejected with an error (GH-517 / 0a-07). HPCPipeline is "
+        "disabled; use the standard vLLM-backed agentic pipeline instead "
+        "(e.g. --qwen-backend vllm)."
+    ),
+)
 @click.option("--unified", is_flag=True, help="Agentic orchestrator (compatibility)")
 @common_options
 def process(
@@ -965,6 +973,21 @@ def process(
     # Refused before --dry-run returns, so a dry run does not preview a lie.
     if (hpc_sequential or config.hpc.enabled) and config.retry_failed_pages:
         raise click.UsageError("--retry-failed-pages is not supported with --hpc-sequential.")
+
+    # 0a-07: Fail-closed containment of HPCPipeline / --hpc-sequential / hpc.enabled.
+    # Refused before dry-run, model probes, preflight, mkdir, or pipeline construction.
+    if hpc_sequential or config.hpc.enabled:
+        raise click.UsageError(
+            "--hpc-sequential / hpc.enabled is disabled (GH-517 / 0a-07).\n"
+            "\n"
+            "HPCPipeline is retired/disabled due to silent-loss defects "
+            "(it bypassed the agentic page-major verification loop and wrote "
+            "unverified outputs).\n"
+            "\n"
+            "Use the standard vLLM-backed agentic pipeline instead "
+            "(for example: 'socr process <PDF> --qwen-backend vllm "
+            "--qwen-vllm-url http://127.0.0.1:8000/v1' with 'hpc.enabled: false')."
+        )
 
     # GH-368: --dry-run was consulted only inside process_batch, so
     # `socr process <pdf> --dry-run` ran the full real pipeline -- a supposedly
@@ -1000,60 +1023,19 @@ def process(
             console.print(f"[blue]Output:[/blue] {resolved_out}", soft_wrap=True)
         return
 
-    # GH-517: `hpc.enabled` selects the HPC lane, from a config file as well as
-    # from the flag. It was written here and read NOWHERE, so `hpc.enabled: true`
-    # in a YAML did nothing and the lane was reachable only through
-    # `--hpc-sequential`. A config key that looks like a switch and is not one
-    # misleads exactly the way a flag does (GH-142's whole thesis), and its
-    # sibling `hpc.audit_enabled` IS read (hpc_pipeline.py), which made the dead
-    # ones more convincing, not less.
-    if hpc_sequential:
-        config.hpc.enabled = True
-        config.hpc.sequential = True
+    # UnifiedPipeline is the sole orchestrator: analyze -> agentic -> assemble.
+    # --unified is kept as a backwards-compatible no-op.
+    if config.primary_engine == EngineType.AUTO:
+        from socr.engines.registry import resolve_auto_engine_for_config
 
-    if config.hpc.enabled:
-        from socr.pipeline.hpc_pipeline import HPCPipeline
+        config.primary_engine = resolve_auto_engine_for_config(config)
+        if not config.quiet:
+            console.print(f"[dim]Auto-selected engine: {config.primary_engine.value}[/dim]")
 
-        # `sequential` is the only HPC mode there is: HPCPipeline exists for
-        # sequential model loading on a single GPU, and no other path reads the
-        # field. Setting it False asked for a mode that does not exist, and
-        # silently running the sequential one anyway would be the "flag that
-        # lies" failure at the YAML layer -- so it is refused, not ignored.
-        if not config.hpc.sequential:
-            raise click.UsageError(
-                "hpc.sequential: false is not supported (GH-517).\n"
-                "\n"
-                "The HPC lane has one mode -- sequential model loading for a "
-                "single GPU -- and HPCPipeline implements only that. Nothing "
-                "reads the field to select anything else, so accepting false "
-                "would run the sequential pipeline while your config said "
-                "otherwise.\n"
-                "\n"
-                "Omit the key -- it defaults to true (GH-536) -- or set "
-                "'hpc.sequential: true'. To use the default agentic pipeline "
-                "instead, set 'hpc.enabled: false'."
-            )
+    from socr.pipeline.orchestrator import UnifiedPipeline
 
-        pipeline = HPCPipeline(config)
-        _preflight_gate(config, pipeline, allow_missing)
-    else:
-        # Resolve AUTO only for the lane that uses it (cubic P2 on #535).
-        # `HPCPipeline` reads its models from `config.hpc`, never
-        # `primary_engine`, so probing the engine registry for an HPC run cost
-        # startup latency to pick a value nothing would read.
-        if config.primary_engine == EngineType.AUTO:
-            from socr.engines.registry import resolve_auto_engine_for_config
-
-            config.primary_engine = resolve_auto_engine_for_config(config)
-            if not config.quiet:
-                console.print(f"[dim]Auto-selected engine: {config.primary_engine.value}[/dim]")
-
-        # UnifiedPipeline is the sole orchestrator: analyze -> agentic -> assemble.
-        # --unified is kept as a backwards-compatible no-op.
-        from socr.pipeline.orchestrator import UnifiedPipeline
-
-        pipeline = UnifiedPipeline(config)
-        _preflight_gate(config, pipeline, allow_missing)
+    pipeline = UnifiedPipeline(config)
+    _preflight_gate(config, pipeline, allow_missing)
 
     try:
         result = pipeline.process(pdf_path, output_dir)
@@ -1123,7 +1105,16 @@ def preflight_cmd(**kwargs) -> None:
     """
     allow_missing = kwargs.pop("allow_missing", ())
     config = build_config(**kwargs)
-    if config.primary_engine == EngineType.AUTO and not config.hpc.enabled:
+    if config.hpc.enabled:
+        raise click.UsageError(
+            "hpc.enabled is disabled (GH-517 / 0a-07).\n"
+            "\n"
+            "HPCPipeline is retired/disabled due to silent-loss defects.\n"
+            "\n"
+            "Set 'hpc.enabled: false' and use the standard vLLM-backed agentic "
+            "pipeline instead (for example: --qwen-backend vllm)."
+        )
+    if config.primary_engine == EngineType.AUTO:
         from socr.engines.registry import resolve_auto_engine_for_config
 
         config.primary_engine = resolve_auto_engine_for_config(config)
@@ -1172,16 +1163,13 @@ def batch(
     # a pipeline that has none, which is a feature, not a bug fix.
     if config.hpc.enabled:
         raise click.UsageError(
-            "hpc.enabled is set, but 'socr batch' does not implement the HPC "
-            "lane (GH-517).\n"
+            "hpc.enabled is disabled (GH-517 / 0a-07), and 'socr batch' does not "
+            "implement the HPC lane.\n"
             "\n"
-            "HPCPipeline has no batch entry point. Running the batch anyway "
-            "would use the ordinary agentic pipeline while your config asked "
-            "for HPC.\n"
+            "HPCPipeline is retired/disabled due to silent-loss defects.\n"
             "\n"
-            "Process the files one at a time with 'socr process <PDF> "
-            "--hpc-sequential', or set 'hpc.enabled: false' to batch with the "
-            "default pipeline."
+            "Set 'hpc.enabled: false' to batch with the standard vLLM-backed "
+            "agentic pipeline (for example: --qwen-backend vllm)."
         )
 
     # Resolve AUTO engine
