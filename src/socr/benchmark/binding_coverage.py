@@ -500,11 +500,6 @@ def measure_manifest(manifest: Path, pdf_root: Path) -> CoverageReport:
     return CoverageReport(summary=summary, regions=regions, pages=selected_pages)
 
 
-def run_binding_coverage(manifest: Path, pdf_root: Path) -> CoverageReport:
-    """Compatibility alias for callers that prefer an imperative name."""
-    return measure_manifest(manifest, pdf_root)
-
-
 def summary_text(report: CoverageReport) -> str:
     """Render the human format separately from JSON."""
     summary = report.summary

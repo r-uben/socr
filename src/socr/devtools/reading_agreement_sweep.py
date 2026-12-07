@@ -24,12 +24,14 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import itertools
 import json
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import ModuleType
 
 #: The fixture, relative to the repository root.
 FIXTURE = Path("tests/fixtures/reading_agreement_sweep/baseline.json")
@@ -110,17 +112,27 @@ print(json.dumps(sweep.capture(compare)))
 """
 
 
+def _hermetic() -> ModuleType:
+    name = "socr.devtools._hermetic"
+    cached = sys.modules.get(name)
+    if cached is not None:
+        return cached
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name("_hermetic.py"))
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 def capture_from(src: Path) -> dict:
     """:func:`capture` for the socr package under ``src``, in an isolated child."""
-    done = subprocess.run(
-        [sys.executable, "-I", "-c", _RUNNER, str(src)],
-        capture_output=True,
-        text=True,
-        check=False,
+    return _hermetic().run_isolated_json(
+        _RUNNER,
+        str(src),
+        env=None,
+        error_type=SystemExit,
     )
-    if done.returncode:
-        raise SystemExit(f"capture failed:\n{done.stderr}")
-    return json.loads(done.stdout)
 
 
 def _revision(root: Path) -> str:
@@ -156,10 +168,12 @@ def dumps(content: dict) -> str:
 
 
 def _repo_root() -> Path:
-    for parent in [Path.cwd(), *Path.cwd().parents]:
-        if (parent / "pyproject.toml").is_file() and (parent / "tests").is_dir():
-            return parent
-    raise SystemExit("run from inside a socr checkout (no pyproject.toml + tests/ found)")
+    return _hermetic().find_checkout_root(
+        files=("pyproject.toml",),
+        dirs=("tests",),
+        error_type=SystemExit,
+        error_message="run from inside a socr checkout (no pyproject.toml + tests/ found)",
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
