@@ -1534,3 +1534,76 @@ def test_a_two_word_entry_does_not_delete_the_whole_second_label_line(tmp_path: 
     assert [c.count for s in one.series for c in s.cells] == [2, 3, 4, 5, 6]
     assert [c.count for s in many.series for c in s.cells] == [2, 3, 4, 5, 6]
     assert [b.label for b in one.bins][1:] == [b.label for b in many.bins][1:]
+
+
+def test_chart_reader_split_preserves_module_boundaries_and_reexports() -> None:
+    """W2-05: chart_reader split owns distinct layers, keeps acyclic imports, and re-exports."""
+    import ast
+    import importlib
+
+    import socr.figures.chart_reader as cr
+
+    geom = importlib.import_module("socr.figures.chart_geometry")
+    axes_legend = importlib.import_module("socr.figures.chart_axes_legend")
+    series = importlib.import_module("socr.figures.chart_series")
+
+    expected_owners = [
+        (
+            geom,
+            "socr.figures.chart_geometry",
+            (
+                "Mark",
+                "Frame",
+                "WordRow",
+                "Bin",
+                "page_marks",
+                "find_frames",
+                "region_word_rows",
+                "read_bins",
+            ),
+        ),
+        (
+            axes_legend,
+            "socr.figures.chart_axes_legend",
+            ("YCalibration", "LegendEntry", "calibrate_y", "read_legend"),
+        ),
+        (
+            series,
+            "socr.figures.chart_series",
+            ("Cell", "SeriesReading", "read_solid_series", "read_dashed_series"),
+        ),
+        (
+            cr,
+            "socr.figures.chart_reader",
+            (
+                "PanelReading",
+                "PageReading",
+                "read_chart_page",
+                "verify_panel",
+                "panel_block",
+                "crop_digest",
+            ),
+        ),
+    ]
+    for mod, mod_name, names in expected_owners:
+        for name in names:
+            obj = getattr(mod, name)
+            assert obj.__module__ == mod_name, f"{name} should be defined in {mod_name}"
+            assert getattr(cr, name) is obj, f"chart_reader.{name} must re-export {mod_name}.{name}"
+
+    def imported_modules(mod) -> set[str]:
+        tree = ast.parse(Path(mod.__file__).read_text(encoding="utf-8"))
+        mods: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                mods.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                mods.add(node.module)
+        return mods
+
+    assert "socr.figures.chart_reader" not in imported_modules(geom)
+    assert "socr.figures.chart_axes_legend" not in imported_modules(geom)
+    assert "socr.figures.chart_series" not in imported_modules(geom)
+    assert "socr.figures.chart_reader" not in imported_modules(axes_legend)
+    assert "socr.figures.chart_series" not in imported_modules(axes_legend)
+    assert "socr.figures.chart_reader" not in imported_modules(series)
