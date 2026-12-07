@@ -321,8 +321,11 @@ def test_index_files_are_correct(tmp_path):
     cfg = lib.load_library_config(_write_cfg(tmp_path))
     for stem in ("clean", "warned", "partial", "absent"):
         _pdf(cfg.pdf_dir / f"{stem}.pdf")
-    _fake_doc(cfg.text_dir, "clean")
-    _fake_doc(cfg.text_dir, "warned", pages=("success", "warning"))
+    _completed_doc(cfg, "clean", page_count=1)
+    _completed_doc(cfg, "warned", page_count=2)
+    (cfg.text_dir / "warned" / "pages" / "00002.json").write_text(
+        json.dumps({"page_num": 2, "status": "warning", "audit_passed": False})
+    )
     _fake_doc(cfg.text_dir, "partial", status="partial")
     info = lib.refresh_index(cfg)
     assert info["missing_text"] == ["absent"]
@@ -333,7 +336,7 @@ def test_index_files_are_correct(tmp_path):
     ]
     docs = json.loads(cfg.manifest.read_text())["documents"]
     assert docs["clean"]["status"] == "completed" and docs["clean"]["state"] == "verified"
-    assert docs["warned"]["bad_pages"] == ["00001"]
+    assert docs["warned"]["bad_pages"] == ["00002"]
     assert docs["partial"]["status"] == "partial"
     assert docs["absent"]["status"] == "missing_text"
     assert not list(cfg.index_dir.glob("*.tmp"))
@@ -383,7 +386,8 @@ def test_curated_entry_leaves_only_when_socr_processed_it_clean(tmp_path):
     lib.refresh_index(cfg, frozenset({"legacy"}))  # processed, but was never listed
     assert "curated" in cfg.unverified.read_text().split()
     # socr re-processed 'curated' and it came out completed: it leaves the list
-    (cfg.text_dir / "curated" / "metadata.json").write_text(json.dumps({"status": "completed"}))
+    shutil.rmtree(cfg.text_dir / "curated")
+    _completed_doc(cfg, "curated", page_count=1)
     lib.refresh_index(cfg)  # not processed this run: curated entry stays
     assert "curated" in cfg.unverified.read_text().split()
     lib.refresh_index(cfg, frozenset({"curated"}))
@@ -1137,7 +1141,7 @@ def test_969_a_bare_basename_still_promotes(tmp_path):
 def test_970_non_string_page_status_does_not_abort_the_refresh(tmp_path):
     cfg = lib.load_library_config(_write_cfg(tmp_path))
     _pdf(cfg.pdf_dir / "a.pdf")
-    d = _fake_doc(cfg.text_dir, "a", pages=("success",))
+    d = _completed_doc(cfg, "a", page_count=1)
     (d / "pages" / "00001.json").write_text(json.dumps({"status": ["warning"]}))
     (d / "pages" / "00002.json").write_text(json.dumps({"status": {"x": "error"}}))
     summary = lib.refresh_index(cfg)
@@ -1260,3 +1264,452 @@ def test_dry_run_rerun_sees_the_journal_as_recovery_would_resolve_it(tmp_path, h
     (cfg.index_dir / lib.JOURNAL_NAME).unlink()
     res = _run("--config", str(cfg_path), "--dry-run", "--rerun", "a")
     assert res.exit_code != 0 and "already exists" in res.output
+
+
+def _completed_doc(
+    cfg: lib.LibraryConfig,
+    stem: str,
+    *,
+    page_count: int = 2,
+    present_pages: tuple[int, ...] | None = None,
+    audit_passed: bool = True,
+) -> Path:
+    _pdf(cfg.pdf_dir / f"{stem}.pdf")
+    d = cfg.text_doc_dir(stem)
+    (d / "pages").mkdir(parents=True, exist_ok=True)
+    (d / f"{stem}.md").write_text("body")
+    (d / "metadata.json").write_text(json.dumps({"status": "completed", "pages": page_count}))
+    for n in range(1, page_count + 1) if present_pages is None else present_pages:
+        (d / "pages" / f"{n:05d}.json").write_text(
+            json.dumps({"page_num": n, "status": "success", "audit_passed": audit_passed})
+        )
+    return d
+
+
+@pytest.mark.parametrize(
+    "trust_payload",
+    [
+        json.dumps(
+            {"untrusted_page_count": 1, "table_flags_n": 0, "untrusted_pages": [], "pages": {}}
+        ),
+        json.dumps(
+            {"untrusted_page_count": 0, "table_flags_n": 1, "untrusted_pages": [], "pages": {}}
+        ),
+        json.dumps(
+            {"untrusted_page_count": 0, "table_flags_n": 0, "untrusted_pages": [1], "pages": {}}
+        ),
+        json.dumps(
+            {
+                "untrusted_page_count": 0,
+                "table_flags_n": 0,
+                "untrusted_pages": [],
+                "pages": {"1": ["x"]},
+            }
+        ),
+        json.dumps({}),
+        "{not json",
+        "[]",
+    ],
+    ids=[
+        "untrusted_page_count_only",
+        "table_flags_n_only",
+        "untrusted_pages_only",
+        "pages_only",
+        "empty_dict",
+        "corrupt_json",
+        "non_dict_json",
+    ],
+)
+def test_completed_doc_with_tables_trust_distrust_or_corrupt_stays_unverified(
+    tmp_path, trust_payload
+):
+    cfg = lib.load_library_config(_write_cfg(tmp_path))
+    d = _completed_doc(cfg, "doc")
+    (d / "tables_trust.json").write_text(trust_payload)
+    cfg.index_dir.mkdir(parents=True, exist_ok=True)
+    cfg.unverified.write_text("doc\n")
+
+    info = lib.doc_status(cfg, d)
+    assert info["state"] == lib.UNVERIFIED
+
+    summary = lib.refresh_index(cfg, frozenset({"doc"}))
+    assert "doc" in summary["unverified"]
+    assert "doc" in cfg.unverified.read_text().split()
+    manifest_doc = json.loads(cfg.manifest.read_text())["documents"]["doc"]
+    assert manifest_doc["state"] == lib.UNVERIFIED
+
+
+def test_completed_doc_with_advisory_only_tables_trust_is_verified(tmp_path):
+    cfg = lib.load_library_config(_write_cfg(tmp_path))
+    d = _completed_doc(cfg, "doc")
+    (d / "tables_trust.json").write_text(
+        json.dumps(
+            {
+                "untrusted_page_count": 0,
+                "untrusted_pages": [],
+                "table_flags_n": 0,
+                "pages": {},
+                "native_cell_advisory": {"page_count": 1, "pages": [1], "table_flags_n": 1},
+            }
+        )
+    )
+    cfg.index_dir.mkdir(parents=True, exist_ok=True)
+    cfg.unverified.write_text("doc\n")
+
+    assert lib.doc_status(cfg, d)["state"] == lib.VERIFIED
+    summary = lib.refresh_index(cfg, frozenset({"doc"}))
+    assert "doc" not in summary["unverified"]
+
+
+@pytest.mark.parametrize(
+    "bad_content",
+    ["{not json", "[]", b"\xff\xfe"],
+    ids=["invalid_json", "non_dict", "invalid_utf8"],
+)
+def test_completed_doc_with_unreadable_sidecar_stays_unverified(tmp_path, bad_content):
+    cfg = lib.load_library_config(_write_cfg(tmp_path))
+    d = _completed_doc(cfg, "doc")
+    target = d / "pages" / "00002.json"
+    if isinstance(bad_content, bytes):
+        target.write_bytes(bad_content)
+    else:
+        target.write_text(bad_content)
+    cfg.index_dir.mkdir(parents=True, exist_ok=True)
+    cfg.unverified.write_text("doc\n")
+
+    info = lib.doc_status(cfg, d)
+    assert info["state"] == lib.UNVERIFIED
+    assert "00002" in info["bad_pages"]
+
+    summary = lib.refresh_index(cfg, frozenset({"doc"}))
+    assert "doc" in summary["unverified"]
+    assert "doc" in cfg.unverified.read_text().split()
+    manifest_doc = json.loads(cfg.manifest.read_text())["documents"]["doc"]
+    assert manifest_doc["state"] == lib.UNVERIFIED
+
+
+def test_completed_doc_with_audit_passed_false_stays_unverified(tmp_path):
+    cfg = lib.load_library_config(_write_cfg(tmp_path))
+    d = _completed_doc(cfg, "doc")
+    (d / "pages" / "00001.json").write_text(
+        json.dumps({"page_num": 1, "status": "success", "audit_passed": False})
+    )
+    cfg.index_dir.mkdir(parents=True, exist_ok=True)
+    cfg.unverified.write_text("doc\n")
+
+    info = lib.doc_status(cfg, d)
+    assert info["state"] == lib.UNVERIFIED
+    assert "00001" in info["bad_pages"]
+
+    summary = lib.refresh_index(cfg, frozenset({"doc"}))
+    assert "doc" in summary["unverified"]
+    assert "doc" in cfg.unverified.read_text().split()
+
+
+@pytest.mark.parametrize("present_pages", [(1,), ()], ids=["one_missing", "all_missing"])
+def test_completed_doc_with_missing_expected_page_sidecar_stays_unverified(tmp_path, present_pages):
+    cfg = lib.load_library_config(_write_cfg(tmp_path))
+    d = _completed_doc(cfg, "doc", page_count=2, present_pages=present_pages)
+    if not present_pages:
+        shutil.rmtree(d / "pages")
+    cfg.index_dir.mkdir(parents=True, exist_ok=True)
+    cfg.unverified.write_text("doc\n")
+
+    info = lib.doc_status(cfg, d)
+    assert info["state"] == lib.UNVERIFIED
+
+    summary = lib.refresh_index(cfg, frozenset({"doc"}))
+    assert "doc" in summary["unverified"]
+    assert "doc" in cfg.unverified.read_text().split()
+    manifest_doc = json.loads(cfg.manifest.read_text())["documents"]["doc"]
+    assert manifest_doc["state"] == lib.UNVERIFIED
+
+
+def test_legacy_doc_without_status_and_without_pages_stays_unknown(tmp_path):
+    cfg = lib.load_library_config(_write_cfg(tmp_path))
+    _pdf(cfg.pdf_dir / "legacy.pdf")
+    d = cfg.text_doc_dir("legacy")
+    d.mkdir(parents=True)
+    (d / "legacy.md").write_text("old text")
+    (d / "metadata.json").write_text(json.dumps({"model": "old", "pages": 2}))
+
+    info = lib.doc_status(cfg, d)
+    assert info["state"] == lib.UNKNOWN
+    summary = lib.refresh_index(cfg)
+    assert "legacy" not in summary["unverified"]
+
+
+def test_completed_doc_with_renamed_sidecar_and_mismatched_page_num_stays_unverified(tmp_path):
+    cfg = lib.load_library_config(_write_cfg(tmp_path))
+    d = _completed_doc(cfg, "doc", page_count=1)
+    (d / "pages" / "00001.json").rename(d / "pages" / "00002.json")
+    cfg.index_dir.mkdir(parents=True, exist_ok=True)
+    cfg.unverified.write_text("doc\n")
+
+    info = lib.doc_status(cfg, d)
+    assert info["state"] == lib.UNVERIFIED
+
+    lib.refresh_index(cfg, frozenset({"doc"}))
+    assert "doc" in cfg.unverified.read_text().split()
+    manifest_doc = json.loads(cfg.manifest.read_text())["documents"]["doc"]
+    assert manifest_doc["state"] == lib.UNVERIFIED
+
+
+def test_completed_doc_with_winning_output_page_num_mismatch_stays_unverified(tmp_path):
+    cfg = lib.load_library_config(_write_cfg(tmp_path))
+    d = _completed_doc(cfg, "doc", page_count=2)
+    (d / "pages" / "00002.json").write_text(
+        json.dumps(
+            {
+                "page_num": 2,
+                "status": "success",
+                "audit_passed": True,
+                "winning_output": {"page_num": 1},
+            }
+        )
+    )
+    cfg.index_dir.mkdir(parents=True, exist_ok=True)
+    cfg.unverified.write_text("doc\n")
+
+    info = lib.doc_status(cfg, d)
+    assert info["state"] == lib.UNVERIFIED
+    assert "00002" in info["bad_pages"]
+
+    lib.refresh_index(cfg, frozenset({"doc"}))
+    assert "doc" in cfg.unverified.read_text().split()
+    manifest_doc = json.loads(cfg.manifest.read_text())["documents"]["doc"]
+    assert manifest_doc["state"] == lib.UNVERIFIED
+
+
+def test_completed_doc_with_noncanonical_sidecar_filename_stays_unverified(tmp_path):
+    cfg = lib.load_library_config(_write_cfg(tmp_path))
+    d = _completed_doc(cfg, "doc", page_count=1)
+    (d / "pages" / "00001.json").rename(d / "pages" / "1.json")
+    cfg.index_dir.mkdir(parents=True, exist_ok=True)
+    cfg.unverified.write_text("doc\n")
+
+    info = lib.doc_status(cfg, d)
+    assert info["state"] == lib.UNVERIFIED
+
+    lib.refresh_index(cfg, frozenset({"doc"}))
+    assert "doc" in cfg.unverified.read_text().split()
+    manifest_doc = json.loads(cfg.manifest.read_text())["documents"]["doc"]
+    assert manifest_doc["state"] == lib.UNVERIFIED
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"page_num": 1},
+        {"page_num": 1, "status": "success", "audit_passed": True, "terminal": False},
+    ],
+    ids=["empty_dict", "page_num_only", "provisional_terminal_false"],
+)
+def test_completed_doc_with_empty_or_provisional_sidecar_stays_unverified(tmp_path, payload):
+    cfg = lib.load_library_config(_write_cfg(tmp_path))
+    d = _completed_doc(cfg, "doc", page_count=1)
+    (d / "pages" / "00001.json").write_text(json.dumps(payload))
+    cfg.index_dir.mkdir(parents=True, exist_ok=True)
+    cfg.unverified.write_text("doc\n")
+
+    info = lib.doc_status(cfg, d)
+    assert info["state"] == lib.UNVERIFIED
+    assert "00001" in info["bad_pages"]
+
+    lib.refresh_index(cfg, frozenset({"doc"}))
+    assert "doc" in cfg.unverified.read_text().split()
+    manifest_doc = json.loads(cfg.manifest.read_text())["documents"]["doc"]
+    assert manifest_doc["state"] == lib.UNVERIFIED
+
+
+def test_completed_doc_with_huge_declared_page_count_stays_unverified_without_oom(tmp_path):
+    cfg = lib.load_library_config(_write_cfg(tmp_path))
+    d = _completed_doc(cfg, "doc", page_count=1)
+    # Provide the metadata tables block so refresh_index does not enter out-of-scope table_counts.
+    (d / "metadata.json").write_text(
+        json.dumps(
+            {
+                "status": "completed",
+                "pages": 10**12,
+                "tables": {
+                    "shipped_text": 0,
+                    "verified_text": 0,
+                    "unverified_text": 0,
+                    "withheld": 0,
+                },
+            }
+        )
+    )
+    cfg.index_dir.mkdir(parents=True, exist_ok=True)
+    cfg.unverified.write_text("doc\n")
+
+    assert lib.doc_status(cfg, d)["state"] == lib.UNVERIFIED
+    lib.refresh_index(cfg, frozenset({"doc"}))
+    assert "doc" in cfg.unverified.read_text().split()
+    manifest_doc = json.loads(cfg.manifest.read_text())["documents"]["doc"]
+    assert manifest_doc["state"] == lib.UNVERIFIED
+
+
+def test_completed_doc_clean_control_clears_unverified_index_and_manifest(tmp_path):
+    cfg = lib.load_library_config(_write_cfg(tmp_path))
+    d = _completed_doc(cfg, "doc", page_count=2)
+    for n in (1, 2):
+        (d / "pages" / f"{n:05d}.json").write_text(
+            json.dumps({"page_num": n, "status": "success", "audit_passed": True, "terminal": True})
+        )
+    cfg.index_dir.mkdir(parents=True, exist_ok=True)
+    cfg.unverified.write_text("doc\n")
+
+    assert lib.doc_status(cfg, d)["state"] == lib.VERIFIED
+    lib.refresh_index(cfg, frozenset({"doc"}))
+    assert "doc" not in cfg.unverified.read_text().split()
+    manifest_doc = json.loads(cfg.manifest.read_text())["documents"]["doc"]
+    assert manifest_doc["state"] == lib.VERIFIED
+
+
+@pytest.mark.parametrize(
+    ("page_record", "expected_state"),
+    [
+        ({"page_num": 1, "status": "pending"}, lib.UNVERIFIED),
+        ({"page_num": 1, "status": "skipped"}, lib.UNVERIFIED),
+        ({"page_num": 1, "status": "unknown_custom"}, lib.UNVERIFIED),
+        ({"page_num": 1, "status": "pending", "audit_passed": True}, lib.UNVERIFIED),
+        (
+            {
+                "page_num": 1,
+                "status": "success",
+                "failure_mode": "text_ink_unread",
+                "audit_passed": True,
+            },
+            lib.UNVERIFIED,
+        ),
+        (
+            {"page_num": 1, "status": "success", "failure_mode": 123, "audit_passed": True},
+            lib.UNVERIFIED,
+        ),
+        (
+            {"page_num": 1, "status": "success", "failure_mode": None, "audit_passed": True},
+            lib.UNVERIFIED,
+        ),
+        ({"page_num": 1, "status": "success"}, lib.UNVERIFIED),
+        ({"page_num": 1, "status": "success", "audit_passed": None}, lib.UNVERIFIED),
+        ({"page_num": 1, "status": "success", "audit_passed": "yes"}, lib.UNVERIFIED),
+        (
+            {"page_num": 1, "status": "success", "failure_mode": "none", "audit_passed": True},
+            lib.VERIFIED,
+        ),
+    ],
+    ids=[
+        "pending",
+        "skipped",
+        "unknown_status",
+        "pending_with_audit_true",
+        "failure_mode_text_ink_unread",
+        "failure_mode_non_string",
+        "failure_mode_none_literal",
+        "missing_audit_passed",
+        "audit_passed_none",
+        "audit_passed_non_bool",
+        "success_control",
+    ],
+)
+def test_completed_doc_requires_affirmative_success_page_status(
+    tmp_path, page_record, expected_state
+):
+    cfg = lib.load_library_config(_write_cfg(tmp_path))
+    d = _completed_doc(cfg, "doc", page_count=1)
+    (d / "pages" / "00001.json").write_text(json.dumps(page_record))
+    cfg.index_dir.mkdir(parents=True, exist_ok=True)
+    cfg.unverified.write_text("doc\n")
+
+    assert lib.doc_status(cfg, d)["state"] == expected_state
+    lib.refresh_index(cfg, frozenset({"doc"}))
+    unverified_entries = cfg.unverified.read_text().split()
+    manifest_doc = json.loads(cfg.manifest.read_text())["documents"]["doc"]
+    assert manifest_doc["state"] == expected_state
+    if expected_state == lib.UNVERIFIED:
+        assert "doc" in unverified_entries
+    else:
+        assert "doc" not in unverified_entries
+
+
+def test_completed_doc_non_none_failure_mode_is_recorded_in_bad_pages(tmp_path):
+    cfg = lib.load_library_config(_write_cfg(tmp_path))
+    d = _completed_doc(cfg, "doc", page_count=1)
+    (d / "pages" / "00001.json").write_text(
+        json.dumps(
+            {
+                "page_num": 1,
+                "status": "success",
+                "failure_mode": "text_ink_unread",
+                "audit_passed": True,
+            }
+        )
+    )
+    info = lib.doc_status(cfg, d)
+    assert info["state"] == lib.UNVERIFIED
+    assert info["bad_pages"] == ["00001"]
+
+
+def test_completed_doc_with_non_ascii_digit_sidecar_filename_does_not_crash_refresh(tmp_path):
+    cfg = lib.load_library_config(_write_cfg(tmp_path))
+    bad_doc = _completed_doc(cfg, "doc", page_count=1)
+    (bad_doc / "pages" / "00001.json").rename(bad_doc / "pages" / "².json")
+    _completed_doc(cfg, "clean", page_count=1)
+    cfg.index_dir.mkdir(parents=True, exist_ok=True)
+    cfg.unverified.write_text("doc\n")
+
+    assert lib.doc_status(cfg, bad_doc)["state"] == lib.UNVERIFIED
+    lib.refresh_index(cfg, frozenset({"doc", "clean"}))
+    unverified_entries = cfg.unverified.read_text().split()
+    assert "doc" in unverified_entries
+    assert "clean" not in unverified_entries
+    docs = json.loads(cfg.manifest.read_text())["documents"]
+    assert docs["doc"]["state"] == lib.UNVERIFIED
+    assert docs["clean"]["state"] == lib.VERIFIED
+
+
+def test_completed_doc_with_noncanonical_filename_without_page_num_is_bad_page(tmp_path):
+    cfg = lib.load_library_config(_write_cfg(tmp_path))
+    d = _completed_doc(cfg, "doc", page_count=1)
+    (d / "pages" / "1.json").write_text(json.dumps({"status": "success", "audit_passed": True}))
+    cfg.index_dir.mkdir(parents=True, exist_ok=True)
+    cfg.unverified.write_text("doc\n")
+
+    info = lib.doc_status(cfg, d)
+    assert info["state"] == lib.UNVERIFIED
+    assert "1" in info["bad_pages"]
+    lib.refresh_index(cfg, frozenset({"doc"}))
+    assert "doc" in cfg.unverified.read_text().split()
+    assert json.loads(cfg.manifest.read_text())["documents"]["doc"]["state"] == lib.UNVERIFIED
+
+
+@pytest.mark.parametrize(
+    ("meta_payload", "empty_pages_dir"),
+    [
+        ({"status": "completed"}, False),
+        ({"status": "completed", "pages": None}, False),
+        ({"status": "completed"}, True),
+    ],
+    ids=["absent_pages_no_dir", "null_pages_no_dir", "absent_pages_empty_dir"],
+)
+def test_completed_doc_with_absent_or_null_pages_and_no_sidecars_stays_unverified(
+    tmp_path, meta_payload, empty_pages_dir
+):
+    cfg = lib.load_library_config(_write_cfg(tmp_path))
+    _pdf(cfg.pdf_dir / "doc.pdf")
+    d = cfg.text_doc_dir("doc")
+    d.mkdir(parents=True)
+    (d / "doc.md").write_text("body")
+    (d / "metadata.json").write_text(json.dumps(meta_payload))
+    if empty_pages_dir:
+        (d / "pages").mkdir()
+    cfg.index_dir.mkdir(parents=True, exist_ok=True)
+    cfg.unverified.write_text("doc\n")
+
+    info = lib.doc_status(cfg, d)
+    assert info["state"] == lib.UNVERIFIED
+    lib.refresh_index(cfg, frozenset({"doc"}))
+    assert "doc" in cfg.unverified.read_text().split()
+    assert json.loads(cfg.manifest.read_text())["documents"]["doc"]["state"] == lib.UNVERIFIED
