@@ -36,6 +36,7 @@ from socr.core.result import FailureMode, PageOutput, PageStatus
 from socr.core.state import DocumentState
 from socr.judge.table_verdict import (
     CAUSE_BINDING_CONTRADICTION,
+    CAUSE_DETAIL_PHRASES,
     CAUSE_GUARD_ERROR,
     CAUSE_GUARD_NOT_CLEARED,
     CAUSE_INSUFFICIENT_CORROBORATION,
@@ -1166,3 +1167,26 @@ class TestLegacySidecarEventsAreNormalizedOnRestore:
             True,
         )
         assert data["cause"] == CAUSE_RUNG_UNAVAILABLE
+
+
+def test_unverified_cause_set_is_derived_from_phrase_table():
+    # W1-05: the closed cause set is derived from the fixed-phrase table. The
+    # explicit list is the pre-derivation definition, kept as the equivalence
+    # reference: deriving the set must not add, drop or rename a cause.
+    explicit_before = frozenset(
+        {
+            CAUSE_NO_WITNESS,
+            CAUSE_RUNG_UNAVAILABLE,
+            CAUSE_RUNG_NOT_ACCEPTED,
+            CAUSE_BINDING_CONTRADICTION,
+            CAUSE_GUARD_NOT_CLEARED,
+            CAUSE_GUARD_ERROR,
+            CAUSE_NO_RUNGS_CONFIGURED,
+            CAUSE_INSUFFICIENT_CORROBORATION,
+            CAUSE_WITNESS_PREPARATION_ERROR,
+            CAUSE_MISSING_TABLE_TERMINAL,
+            CAUSE_UNKNOWN,
+        }
+    )
+    assert frozenset(CAUSE_DETAIL_PHRASES) == explicit_before
+    assert TABLE_LADDER_UNVERIFIED_CAUSES == explicit_before
