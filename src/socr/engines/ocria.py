@@ -2,7 +2,7 @@
 
 Calls ``llamaindex/ocria-1:bf16`` via either:
   1. Ollama HTTP ``/api/chat`` (respecting ``OLLAMA_HOST`` via
-     :func:`socr.tables.extract.resolve_ollama_host`, with ``think: False``
+     :func:`socr.core.ollama_utils.resolve_ollama_host`, with ``think: False``
      and ``temperature: 0``), or
   2. An OpenAI-compatible vLLM endpoint when ``base_url`` or the
      ``OCRIA_BASE_URL`` environment variable is configured (e.g., Bocconi
@@ -28,9 +28,9 @@ from socr.core.ollama_utils import (
     host_reachable,
     ollama_endpoint,
     raise_for_status_redacted,
+    resolve_ollama_host,
     safe_host_label,
 )
-from socr.tables.extract import resolve_ollama_host
 
 logger = logging.getLogger(__name__)
 
