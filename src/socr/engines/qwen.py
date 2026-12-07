@@ -46,7 +46,7 @@ LOCAL_BACKENDS = _LOCAL_BACKENDS
 
 def _probe_cloud(model: str) -> tuple[bool, str]:
     """A real 1-token generation on *model* at the resolved Ollama host."""
-    from socr.tables.extract import resolve_ollama_host
+    from socr.core.ollama_utils import resolve_ollama_host
 
     return probe_model_generation(
         resolve_ollama_host().rstrip("/"), model, DEFAULT_PROBE_TIMEOUT_SEC

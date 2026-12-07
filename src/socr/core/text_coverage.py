@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from socr.tables.image_locate import DETECT_DPI
+from socr.core.constants import DETECT_DPI
 
 logger = logging.getLogger(__name__)
 

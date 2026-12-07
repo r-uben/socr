@@ -37,6 +37,83 @@ _CLOUD_TAG_RE = re.compile(r"(?::cloud|-cloud)$")
 _UNREACHABLE_MSG = "Ollama is not running or not installed"
 _TIMEOUT_MSG = "Ollama did not respond (timeout)"
 
+DEFAULT_OLLAMA_HOST = "http://localhost:11434"
+
+
+def _bracket_bare_ipv6(candidate: str) -> str:
+    """Bracket an unbracketed IPv6 literal in *candidate* (scheme optional).
+
+    ``OLLAMA_HOST=::1`` is a spelling users and shell exports actually produce,
+    and RFC 3986 requires the brackets: without them ``http://::1`` is not a
+    URL, ``urlsplit`` cannot find a port in it, and httpx cannot connect to it.
+
+    A host token is read as a bare IPv6 literal when it holds more than one
+    colon and does not already start with ``[`` — one colon is a port
+    (``gpu-node:9999``), more than one cannot be. That also brackets the
+    ambiguous ``::1:11434``, which has no unambiguous reading: RFC 3986 says a
+    port after an IPv6 literal needs the brackets, so this is treated as an
+    address, not as address-plus-port.
+    """
+    scheme, sep, rest = candidate.partition("://")
+    if not sep:
+        scheme, rest = "http", candidate
+    hostpart, slash, tail = rest.partition("/")
+    # GH-976: ``user:pass@`` is not part of the host token. Its colon is not a
+    # port separator, so counting it would bracket the credentials as if they
+    # were an IPv6 literal. Set it aside, bracket only what follows the last
+    # ``@``, and put it back untouched.
+    userinfo, at, hostpart = hostpart.rpartition("@")
+    if not hostpart.startswith("[") and hostpart.count(":") > 1:
+        hostpart = f"[{hostpart}]"
+    hostpart = f"{userinfo}{at}{hostpart}"
+    return f"{scheme}://{hostpart}{slash}{tail}" if slash else f"{scheme}://{hostpart}"
+
+
+def resolve_ollama_host(host: str | None = None) -> str:
+    """The Ollama base URL this deployment actually uses (GH-222).
+
+    Resolution order, most specific first: an explicit argument, then the
+    ``OLLAMA_HOST`` environment variable, then the localhost default. The env
+    var is the one the Ollama daemon and its official client already read, so
+    a deployment that has pointed those at a remote or non-default host has
+    already said where its backend lives — socr should not need to be told a
+    second time, and must not silently disagree.
+
+    Accepts the daemon's own bare ``host`` / ``host:port`` spelling as well as a
+    full URL; a value with no scheme is read as ``http://``, and a bare IPv6
+    literal is bracketed. A blank or whitespace-only env var is treated as unset
+    rather than as an empty host.
+
+    The port is filled in when the value omits it, because ``OLLAMA_HOST`` is
+    very commonly spelled bare (``127.0.0.1``, ``gpu-node``) and the daemon
+    itself supplies 11434 in that case.  Reading it literally would resolve to
+    ``http://127.0.0.1`` — port 80 — and turn honouring the variable into a NEW
+    way to probe the wrong place, which is the defect this function exists to
+    remove rather than relocate.
+
+    A value this cannot parse is returned unchanged rather than raising: the
+    caller is a liveness probe on a failure path, and a malformed host must
+    produce a failed probe, never an exception that loses the document.
+    """
+    candidate = (host or os.environ.get("OLLAMA_HOST") or "").strip()
+    if not candidate:
+        return DEFAULT_OLLAMA_HOST
+    candidate = _bracket_bare_ipv6(candidate)
+    try:
+        parts = urlsplit(candidate)
+        has_port = parts.port is not None
+    except ValueError:  # malformed host or port — leave the value exactly as given
+        # Never the raw value: it may carry URL userinfo (GH-976).
+        logger.warning(
+            "GH-222: cannot parse backend host %r; using it verbatim", safe_host_label(candidate)
+        )
+        return candidate
+    if not has_port and parts.hostname:
+        default_port = urlsplit(DEFAULT_OLLAMA_HOST).port
+        parts = parts._replace(netloc=f"{parts.netloc}:{default_port}")
+        candidate = urlunsplit(parts)
+    return candidate
+
 
 class TotalDeadlineExceeded(httpx.ReadTimeout, TimeoutError):
     """A call outlived its TOTAL wall-clock deadline (GH-968).
@@ -342,8 +419,6 @@ def check_ollama_model(model_name: str) -> str | None:
     so a ``:cloud`` tag must never be gated on this alone -- use
     :func:`probe_model_generation`.
     """
-    from socr.tables.extract import resolve_ollama_host
-
     host = resolve_ollama_host()
     if not host_reachable(host):
         return _UNREACHABLE_MSG

@@ -24,13 +24,11 @@ from __future__ import annotations
 
 import logging
 
+from socr.core.constants import DETECT_DPI
 from socr.tables.locate import TableBox, bands_from_rules
 
 logger = logging.getLogger(__name__)
 
-# Detection raster resolution. Enough to resolve thin rules without large images;
-# the crop pass later re-renders at its own (higher) DPI.
-DETECT_DPI = 150
 # Rule geometry. Width/fill are DPI-independent ratios; thickness scales with DPI
 # (a typeset rule is ~0.5-1pt; at 150 DPI that is ~1-2px, so allow a little slack
 # for scan blur). Derived from the rule's physical size, not tuned to a corpus.
