@@ -88,8 +88,8 @@ frozen record alone.
 
 No hand-read label file exists yet (TICKET-A1b writes
 `~/Data/socr/ladder-run2-2026-09-04/labels.json`, outside git). Label
-accuracy and crop coverage are reported as unavailable until that file is
-supplied via `--labels`. Crop rendering reuses
+accuracy and crop coverage are reported as unavailable unless a `labels`
+mapping is passed to `replay_page()` / `replay_corpus()`. Crop rendering reuses
 `orchestrator.UnifiedPipeline._render_adjudication_crop` UNMODIFIED, called
 unbound (the method never reads `self`) so this module never imports a
 whole pipeline config.
@@ -519,8 +519,8 @@ def replay_page(record: PageRecord, labels: dict | None) -> list[ReplayRow]:
 
         candidate_markdown, note = _select_candidate_for_table(record, table_id)
 
-        label_accuracy = "n/a (no --labels file supplied; TICKET-A1b writes it)"
-        crop_coverage = "n/a (no --labels file supplied; TICKET-A1b writes it)"
+        label_accuracy = "n/a (no labels mapping supplied; TICKET-A1b writes it)"
+        crop_coverage = "n/a (no labels mapping supplied; TICKET-A1b writes it)"
         if labels is not None:
             key = f"{record.doc_slug}:{table_id}"
             if key not in labels:
@@ -771,21 +771,11 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument("corpus_dir", type=Path, help="e.g. ~/Data/socr/ladder-run2-2026-09-04")
-    parser.add_argument(
-        "--labels",
-        type=Path,
-        default=None,
-        help="Hand-read label file written by TICKET-A1b (optional).",
-    )
     args = parser.parse_args(argv)
-
-    labels = None
-    if args.labels is not None:
-        labels = json.loads(args.labels.read_text())
 
     corpus_dir = args.corpus_dir.expanduser().resolve()
     prediction = _frozen_prediction(corpus_dir)
-    rows = replay_corpus(corpus_dir, labels)
+    rows = replay_corpus(corpus_dir)
     print(format_report(rows))
     if prediction is not None:
         assert_prediction(rows, prediction)

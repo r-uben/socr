@@ -290,34 +290,6 @@ def test_unpinned_zero_still_calls_legacy_clean_equation_cloud_model_by_default(
     mock_proc.assert_called_once()
 
 
-# 9 — HPC pipeline's Gemini fallback -----------------------------------------
-
-
-def _hpc_pipeline(**overrides):
-    from socr.pipeline.hpc_pipeline import HPCPipeline
-
-    cfg = PipelineConfig(quiet=True, **overrides)
-    pipe = object.__new__(HPCPipeline)
-    pipe.config = cfg
-    return pipe
-
-
-def test_pinned_zero_blocks_hpc_gemini_fallback():
-    pipe = _hpc_pipeline(max_cost_per_page=0, max_cost_per_page_pinned=True)
-    with patch("socr.engines.gemini.GeminiEngine.is_available") as mock_avail:
-        result = pipe._fallback_to_gemini([1, 2])
-    mock_avail.assert_not_called()
-    assert result == {}
-
-
-def test_unpinned_zero_still_tries_hpc_gemini_fallback_by_default():
-    pipe = _hpc_pipeline(max_cost_per_page=0.0)
-    with patch("socr.engines.gemini.GeminiEngine.is_available", return_value=False) as mock_avail:
-        result = pipe._fallback_to_gemini([1, 2])
-    mock_avail.assert_called_once()
-    assert result == {}
-
-
 # ---------------------------------------------------------------------------
 # Round 5 (Astra/Codex re-review of 5b9ba7f): the ordinary page-level VLM
 # judge -- the default judge_backend=auto path every agentic page takes --

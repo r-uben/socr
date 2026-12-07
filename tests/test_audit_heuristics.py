@@ -117,3 +117,23 @@ def test_native_table_structure_accepts_aligned_plain_rows() -> None:
     )
 
     assert HeuristicsChecker().check_native_table_structure(text).passed is True
+
+
+def test_dead_helpers_are_gone() -> None:
+    """W1-01: zero-caller helpers were deleted (G8 grep proof in the report)."""
+    import socr.audit.boilerplate as boilerplate
+
+    assert not hasattr(boilerplate, "leading_preamble_to_strip")
+    assert not hasattr(HeuristicsChecker, "_native_table_structure_failed")
+
+
+def test_unicode_issue_metrics_unchanged() -> None:
+    """Replacement, private-use and control-byte metrics survive the dead-loop removal."""
+    checker = HeuristicsChecker()
+
+    assert checker._check_unicode_issues("plain ascii text") == []
+    assert checker._check_unicode_issues("bad � char") == ["replacement chars (�)"]
+    assert checker._check_unicode_issues("pua  char") == ["private use chars"]
+    assert checker._check_unicode_issues("ctl \x01 char") == ["control chars"]
+    # Mixed scripts used to run a no-op loop; they must still produce no issue.
+    assert checker._check_unicode_issues("Latin 中文 and عربي") == []

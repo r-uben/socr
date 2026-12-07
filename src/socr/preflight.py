@@ -21,7 +21,7 @@ failure stops the run, loudly and fail-closed. Under ``socr batch`` / workers
 each process probes independently, so one failure stops only its own shard.
 
 Every CLI path that processes pages through the pipeline is gated (``process``,
-``batch``, ``library``, ``process --hpc-sequential``). Two are deliberately not:
+``batch``, ``library``). Two are deliberately not:
 the Python API (``UnifiedPipeline.process``; a caller who wants the check calls
 ``run_preflight`` itself) and ``socr benchmark run``, which runs bare engines
 through ``BenchmarkRunner`` (own ``is_available`` skip, no judge, Tesseract or
@@ -127,24 +127,11 @@ def check_model_server(config) -> Check:
     ``probe_model_generation`` and not ``/api/tags``: a listing answers 200 in
     0.03 s on a jammed GPU. A vLLM/API backend is checked with
     ``probe_openai_server_idle`` (listing, then a 1-token generation canary,
-    GH-221). Under the HPC lane the server is the one the pipeline starts itself
-    (``manage_server``), so only an operator-run server is checked.
+    GH-221).
     """
     from socr.core.config import EngineType
     from socr.engines.qwen import LOCAL_BACKENDS, resolve_qwen_intent
 
-    if config.hpc.enabled:
-        if config.hpc.manage_server:
-            return Check(CHECK_MODEL_SERVER, False, True, "HPC lane starts its own vLLM server")
-        url, model = config.hpc.vllm_url, config.hpc.ocr_model
-        forbidden = _cloud_forbidden(config, model)
-        if forbidden:
-            return Check(CHECK_MODEL_SERVER, True, False, forbidden)
-        ok = probe_openai_server_idle(url, model=model)
-        label = f"vllm {url} model {model}"
-        return Check(
-            CHECK_MODEL_SERVER, True, ok, label if ok else f"{label}: no generation answered"
-        )
     if EngineType.QWEN not in config.enabled_engines:
         return Check(CHECK_MODEL_SERVER, False, True, "qwen is not an enabled engine")
     backend, model = resolve_qwen_intent(config)
@@ -171,31 +158,24 @@ def check_engine_cli(config) -> Check:
     ``QwenEngine.is_available`` also lists Ollama models, which the generation
     probe above answers better and which wrongly rejects a pinned cloud tag). A
     concrete non-qwen primary engine is checked by its own ``is_available``,
-    which is what the pipeline calls. Under the HPC lane only Nougat is a CLI.
+    which is what the pipeline calls.
     """
     from socr.core.config import EngineType
     from socr.engines.base import BaseEngine
 
     missing: list[str] = []
     checked: list[str] = []
-    if config.hpc.enabled:
-        if config.hpc.use_nougat:
-            engine = get_engine(EngineType.NOUGAT)
-            checked.append(engine.cli_command)
-            if not engine.is_available():
-                missing.append(engine.cli_command)
-    else:
-        if EngineType.QWEN in config.enabled_engines:
-            engine = get_engine(EngineType.QWEN)
-            checked.append(engine.cli_command)
-            if not BaseEngine.is_available(engine):
-                missing.append(engine.cli_command)
-        primary = config.primary_engine
-        if primary not in (EngineType.AUTO, EngineType.QWEN) and has_cli_engine(primary):
-            engine = get_engine(primary)
-            checked.append(engine.name)
-            if not engine.is_available():
-                missing.append(engine.name)
+    if EngineType.QWEN in config.enabled_engines:
+        engine = get_engine(EngineType.QWEN)
+        checked.append(engine.cli_command)
+        if not BaseEngine.is_available(engine):
+            missing.append(engine.cli_command)
+    primary = config.primary_engine
+    if primary not in (EngineType.AUTO, EngineType.QWEN) and has_cli_engine(primary):
+        engine = get_engine(primary)
+        checked.append(engine.name)
+        if not engine.is_available():
+            missing.append(engine.name)
     if not checked:
         return Check(CHECK_ENGINE_CLI, False, True, "no CLI engine in this run")
     if missing:
@@ -211,8 +191,8 @@ def check_page_judge(config, pipeline) -> Check:
     ``_resolve_judge_model`` already skips a cloud candidate that strict-local /
     zero-cap policy forbids without probing it.
     """
-    if config.hpc.enabled or config.judge_backend == "heuristic":
-        return Check(CHECK_PAGE_JUDGE, False, True, "heuristic judge or HPC lane")
+    if config.judge_backend == "heuristic":
+        return Check(CHECK_PAGE_JUDGE, False, True, "heuristic judge")
     model = pipeline._resolve_judge_model()
     if model:
         return Check(CHECK_PAGE_JUDGE, True, True, model)
@@ -227,8 +207,6 @@ def check_tesseract(config) -> Check:
     model output can carry a table. State names are those of
     ``classical_ocr_with_state``.
     """
-    if config.hpc.enabled:  # not needed: do not probe a tool the lane never uses
-        return Check(CHECK_TESSERACT, False, True, "HPC lane does not use it")
     state, detail = classical_ocr_backend_state()
     ok = state == WITNESS_READING
     return Check(
@@ -256,13 +234,12 @@ def check_maths_readers(config, pipeline) -> Check:
     # "Enabled" is the pipeline's own run-level predicate, not a re-derivation:
     # --native-only switches the region lane and the corrupt-math recovery off.
     lane_models: dict[str, str] = {}
-    if not config.hpc.enabled:
-        if pipeline._equation_region_lane_enabled():
-            lane_models["equation_region_lane"] = config.clean_equation_model
-        if pipeline._corrupt_math_recovery_enabled():
-            lane_models["recover_corrupt_math"] = config.math_model
-        if pipeline._clean_equation_recovery_enabled():
-            lane_models["recover_clean_equations"] = config.clean_equation_model
+    if pipeline._equation_region_lane_enabled():
+        lane_models["equation_region_lane"] = config.clean_equation_model
+    if pipeline._corrupt_math_recovery_enabled():
+        lane_models["recover_corrupt_math"] = config.math_model
+    if pipeline._clean_equation_recovery_enabled():
+        lane_models["recover_clean_equations"] = config.clean_equation_model
     if not lane_models:
         return Check(CHECK_MATHS_READERS, False, True, "no maths lane enabled")
     lanes = ", ".join(lane_models)
@@ -349,8 +326,8 @@ def check_table_judge(config) -> Check:
     the ladder is refused by policy and the operator already chose it. The old
     notice text is the detail, so that choice stays visible.
     """
-    if config.hpc.enabled or not config.table_judge_ladder:
-        return Check(CHECK_TABLE_JUDGE, False, True, "table-judge ladder off or HPC lane")
+    if not config.table_judge_ladder:
+        return Check(CHECK_TABLE_JUDGE, False, True, "table-judge ladder off")
     # The same two policies ``_build_table_judge_rungs`` refuses the rungs under.
     if config.strict_local or zero_cap_pinned_forbids_cloud(config):
         policy = "--strict-local" if config.strict_local else "--max-cost-per-page 0"

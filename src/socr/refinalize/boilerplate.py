@@ -49,7 +49,6 @@ LOG_NAME = "refinalized_boilerplate.json"
 
 @dataclass(frozen=True)
 class PageChange:
-    doc: str
     page_num: int
     action: str  # "re_ocr" | "strip_preamble"
 
@@ -197,7 +196,7 @@ def refinalize_document(doc_dir: Path, *, apply: bool = False) -> list[PageChang
             continue
         action, new_text = done
         page_num = int(sidecar["page_num"])
-        changes.append(PageChange(doc=doc_dir.name, page_num=page_num, action=action))
+        changes.append(PageChange(page_num=page_num, action=action))
         if not apply:
             continue
         if action == "strip_preamble":

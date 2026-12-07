@@ -3407,3 +3407,13 @@ def test_gh862_multi_word_span_tear_across_adjacent_keys_still_heals() -> None:
     assert len(centers_stacked) == 2, (
         f"two rows a full gap apart were folded into one band: {centers_stacked!r}"
     )
+
+
+def test_binding_reexports_split_implementations():
+    from socr.tables import binding, binding_geometry, grid_parser, region_scope, row_column_align
+
+    assert binding.Grid is grid_parser.Grid
+    assert binding.parse_grid is grid_parser.parse_grid
+    assert binding.build_column_header_paths is binding_geometry.build_column_header_paths
+    assert binding._partition_words_by_region is region_scope._partition_words_by_region
+    assert binding._best_lane_column_map is row_column_align._best_lane_column_map

@@ -12,6 +12,8 @@ DAG encoded here:
   ``socr.refinalize``: offline re-finalization tools sit above the runtime
   pipeline and may consume shared core/pipeline helpers, never the reverse.
 * ``socr.preflight`` MUST NOT import ``socr.cli``.
+* ``socr.core`` MUST NOT import ``socr.judge`` or ``socr.tables.image_locate``.
+* ``socr.engines`` MUST NOT import ``socr.tables.extract``.
 * A private (``_``-prefixed) name MUST NOT be imported across first-level
   ``socr.*`` packages.
 
@@ -39,7 +41,7 @@ _ALLOWED_PRIVATE_IMPORTS = {
     # harness was built to rule out.
     ("benchmark/binding_coverage.py", "socr.core.born_digital", "_is_lane_stacked"),
     ("math/detect_equations.py", "socr.core.born_digital", "_MATH_FONT_RE"),
-    ("pipeline/agentic.py", "socr.tables.locate", "_horizontal_rules"),
+    ("pipeline/table_judges.py", "socr.tables.locate", "_horizontal_rules"),
     ("pipeline/orchestrator.py", "socr.core.manifest", "_whole_doc_page_texts"),
 }
 
@@ -177,6 +179,35 @@ def _refinalize_offenders(rel: str, imports: list[tuple[int, str, tuple[str, ...
         f"{rel}:{lineno} imports {mod}"
         for lineno, mod, names in imports
         if _targets_refinalize(mod, names)
+    ]
+
+
+def _targets_package(pkg: str, mod: str, names: tuple[str, ...]) -> bool:
+    prefix = f"socr.{pkg}"
+    if mod == prefix or mod.startswith(f"{prefix}."):
+        return True
+    return mod == "socr" and pkg in names
+
+
+def _core_judge_offenders(rel: str, imports: list[tuple[int, str, tuple[str, ...]]]) -> list[str]:
+    if _file_package(rel) != "core":
+        return []
+    return [
+        f"{rel}:{lineno} imports {mod}"
+        for lineno, mod, names in imports
+        if _targets_package("judge", mod, names)
+    ]
+
+
+def _engines_tables_offenders(
+    rel: str, imports: list[tuple[int, str, tuple[str, ...]]]
+) -> list[str]:
+    if _file_package(rel) != "engines":
+        return []
+    return [
+        f"{rel}:{lineno} imports {mod}"
+        for lineno, mod, names in imports
+        if _targets_package("tables", mod, names)
     ]
 
 
@@ -472,3 +503,132 @@ def test_public_page_files_source_digest_matches_orchestrator() -> None:
     from socr.pipeline.orchestrator import _socr_source_digest
 
     assert socr_source_digest() == _socr_source_digest()
+
+
+def test_core_does_not_import_judge() -> None:
+    """W2-01: ``socr.core`` must not import upward into ``socr.judge``."""
+    offenders: list[str] = []
+    for path in (SRC / "core").rglob("*.py"):
+        rel = path.relative_to(SRC).as_posix()
+        offenders.extend(_core_judge_offenders(rel, _collect_imports(path.read_text(), rel)))
+    assert not offenders, "socr.core must not import socr.judge:\n  " + "\n  ".join(offenders)
+
+
+def test_engines_do_not_import_tables() -> None:
+    """W2-01: ``socr.engines`` must not import upward into ``socr.tables``."""
+    offenders: list[str] = []
+    for path in (SRC / "engines").rglob("*.py"):
+        rel = path.relative_to(SRC).as_posix()
+        offenders.extend(_engines_tables_offenders(rel, _collect_imports(path.read_text(), rel)))
+    assert not offenders, "socr.engines must not import socr.tables:\n  " + "\n  ".join(offenders)
+
+
+def test_core_does_not_import_tables_extract_or_image_locate() -> None:
+    """W2-01: leaf Ollama host and DETECT_DPI live in ``socr.core``, not ``socr.tables``."""
+    forbidden = ("socr.tables.extract", "socr.tables.image_locate")
+    offenders: list[str] = []
+    for path in (SRC / "core").rglob("*.py"):
+        rel = path.relative_to(SRC).as_posix()
+        for lineno, mod, names in _collect_imports(path.read_text(), rel):
+            if mod in forbidden or (
+                mod == "socr.tables" and any(n in {"extract", "image_locate"} for n in names)
+            ):
+                offenders.append(f"{rel}:{lineno} imports {mod}")
+    assert not offenders, (
+        "socr.core must not import socr.tables.extract or socr.tables.image_locate:\n  "
+        + "\n  ".join(offenders)
+    )
+
+
+@pytest.mark.parametrize(
+    "rel, source",
+    [
+        ("core/tables_trust.py", "from socr.judge.table_verdict import CAUSE_UNKNOWN\n"),
+        ("core/audit_log.py", "from ..judge.table_verdict import TABLE_LADDER_ACCEPTED_KIND\n"),
+        ("core/foo.py", "from .. import judge\n"),
+        ("core/foo.py", "__import__('socr.judge.table_verdict')\n"),
+    ],
+)
+def test_import_of_judge_from_core_is_caught(rel: str, source: str) -> None:
+    hits = _core_judge_offenders(rel, _collect_imports(source, rel))
+    assert hits, f"core -> judge import slipped through:\n{source}"
+
+
+@pytest.mark.parametrize(
+    "rel, source",
+    [
+        ("engines/qwen.py", "from socr.tables.extract import resolve_ollama_host\n"),
+        ("engines/ocria.py", "from ..tables.extract import resolve_ollama_host\n"),
+        ("engines/gemma_cloud.py", "from .. import tables\n"),
+        ("engines/foo.py", "__import__('socr.tables.extract')\n"),
+    ],
+)
+def test_import_of_tables_from_engines_is_caught(rel: str, source: str) -> None:
+    hits = _engines_tables_offenders(rel, _collect_imports(source, rel))
+    assert hits, f"engines -> tables import slipped through:\n{source}"
+
+
+def test_w2_01_leaf_core_modules_and_reexports() -> None:
+    """W2-01 leaf modules export the canonical symbols and original modules re-export them."""
+    from socr import cli
+    from socr.core import (
+        audit_kinds,
+        cli_diagnostics,
+        constants,
+        ollama_utils,
+    )
+    from socr.judge import table_verdict
+    from socr.tables import extract, image_locate
+
+    assert cli.format_timings_summary_line is cli_diagnostics.format_timings_summary_line
+    assert extract.resolve_ollama_host is ollama_utils.resolve_ollama_host
+    assert extract.DEFAULT_OLLAMA_HOST == ollama_utils.DEFAULT_OLLAMA_HOST
+    assert image_locate.DETECT_DPI == constants.DETECT_DPI
+
+    for name in (
+        "TABLE_LADDER_ACCEPTED_KIND",
+        "TABLE_LADDER_REJECTED_KIND",
+        "TABLE_LADDER_UNVERIFIED_KIND",
+        "TABLE_LADDER_WITHHELD_KIND",
+        "TABLE_LADDER_EVENT_KINDS",
+        "TABLE_BINDING_BOUNDARY_UNRESOLVED_KIND",
+        "TABLE_BINDING_BOUNDARY_RESOLVED_KIND",
+        "TABLE_ROW_BINDING_CONTRADICTED_KIND",
+        "TABLE_ROW_BINDING_UNVERIFIABLE_KIND",
+        "CAUSE_UNKNOWN",
+        "CAUSE_DETAIL_PHRASES",
+        "TABLE_LADDER_UNVERIFIED_CAUSES",
+    ):
+        assert getattr(table_verdict, name) is getattr(audit_kinds, name), name
+
+
+def test_tables_trust_has_no_duplicate_ladder_kind_literals() -> None:
+    """W2-01: ``core/tables_trust.py`` imports ladder kinds from ``core.audit_kinds``
+    rather than duplicating literal strings."""
+    tree = ast.parse((SRC / "core" / "tables_trust.py").read_text(encoding="utf-8"))
+    forbidden = {
+        "table_ladder_accepted",
+        "table_ladder_rejected",
+        "table_ladder_unverified",
+        "table_ladder_withheld",
+    }
+    # Ignore docstrings (Expr(Constant(str))) and look at value literals only.
+    docstring_ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if (
+                node.body
+                and isinstance(node.body[0], ast.Expr)
+                and isinstance(node.body[0].value, ast.Constant)
+                and isinstance(node.body[0].value.value, str)
+            ):
+                docstring_ids.add(id(node.body[0].value))
+    found = [
+        (node.lineno, node.value)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and id(node) not in docstring_ids
+        and node.value in forbidden
+    ]
+    assert not found, f"Duplicate ladder-kind string literals in core/tables_trust.py: {found}"

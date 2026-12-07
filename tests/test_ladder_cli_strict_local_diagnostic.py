@@ -10,9 +10,9 @@ startup, not discovered after the run.
 Contract these tests hold the CLI to:
   * (#1080) the notice is now the ``table-judge`` row of the startup preflight
     report, which ``process`` and ``batch`` print instead of a line beside it.
-  * one shared CLI helper, called after config construction by both
-    ``process`` and ``batch``, for the ordinary ``UnifiedPipeline`` path
-    only (never the HPC lane, never a ``--dry-run`` that exits before the
+  * the preflight gate (``_preflight_gate``), run by both ``process`` and
+    ``batch`` after config construction, for the ordinary ``UnifiedPipeline``
+    path only (never the HPC lane, never a ``--dry-run`` that exits before the
     pipeline is constructed).
   * it prints a line when ``table_judge_ladder and strict_local and not
     quiet`` naming that both table-judge rungs are cloud, that table pages
@@ -195,18 +195,13 @@ class TestBatchDiagnostic:
         assert _DIAGNOSTIC_SUBSTRING not in out
 
 
-def test_diagnostic_does_not_claim_every_document_is_unclean() -> None:
+def test_diagnostic_does_not_claim_every_document_is_unclean(tmp_path: Path) -> None:
     """The design note's caution: table-free documents can still finish
-    cleanly under strict_local+ladder. This is a text-content check on
-    whatever line the implementation prints, on the shared helper both
-    commands call."""
-    pytest.importorskip("socr.cli")
-    from socr import cli as cli_module
-
-    helper = getattr(cli_module, "_report_strict_local_ladder_diagnostic", None)
-    if helper is None:
-        pytest.fail(
-            "socr.cli._report_strict_local_ladder_diagnostic is gone -- if the helper "
-            "was renamed, update this test's target; the diagnostic's wording is still "
-            "part of the contract"
-        )
+    cleanly under strict_local+ladder. Driven through the real ``process``
+    command: the printed notice must scope the problem to table pages and
+    must not claim every document is unclean."""
+    pdf = _pdf(tmp_path / "src8")
+    out = _invoke_process(pdf, tmp_path / "out8", ["--strict-local", "--table-judge-ladder"])
+    assert _DIAGNOSTIC_SUBSTRING in out
+    assert "every table page" in out
+    assert "every document" not in out

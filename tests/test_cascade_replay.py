@@ -241,3 +241,78 @@ def test_latex_control_words_not_labels() -> None:
     assert tokens is not None
     assert "ldots" not in tokens.content
     assert "frac" not in tokens.content
+
+
+def test_page_replay_row_drops_dead_would_gemini_old_field() -> None:
+    """W1-03: ``would_gemini_old`` was written but never read; the row keeps live fields."""
+    from dataclasses import fields
+
+    from socr.routing.cascade_replay import PageReplayRow
+
+    assert "would_gemini_old" not in {f.name for f in fields(PageReplayRow)}
+
+
+def test_resolve_manifest_pdf_without_root_or_index_is_unresolved(tmp_path: Path) -> None:
+    """Characterisation: with no pdf_root and no index, only manifest-relative candidates exist."""
+    from socr.routing.cascade_replay import resolve_manifest_pdf_path
+
+    manifest = tmp_path / "manifest.json"
+    res = resolve_manifest_pdf_path(manifest, {"pdf_filename": "missing.pdf", "pdf_file_hash": ""})
+    assert res.resolved is False
+    assert res.lookup == "unresolved"
+    assert res.path == tmp_path / "missing.pdf"
+
+
+def test_replay_paths_counts_recorded_gemini_pages_mixed_manifests(tmp_path: Path) -> None:
+    """Pins the recorded-Gemini totals across manifests with and without a Gemini page.
+
+    ``old_gemini_pages`` must equal ``recorded_gemini_pages`` on every report and in the
+    CLI output (``totals`` and ``replay_honesty.recorded_gemini_pages_old_rules``).
+    """
+    from socr.routing.cascade_replay import replay_paths
+
+    with_gemini = tmp_path / "a" / "manifest.json"
+    with_gemini.parent.mkdir()
+    with_gemini.write_text(
+        json.dumps(
+            {
+                "entries": {
+                    "1": {
+                        "page_num": 1,
+                        "fingerprint": {"engine": "gemini"},
+                        "journal": [
+                            {"engine": "qwen", "accepted": False, "reason": "table_structure"},
+                            {"engine": "gemini", "accepted": True, "reason": "ok"},
+                        ],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    without_gemini = tmp_path / "b" / "manifest.json"
+    without_gemini.parent.mkdir()
+    without_gemini.write_text(
+        json.dumps(
+            {
+                "entries": {
+                    "1": {
+                        "page_num": 1,
+                        "fingerprint": {"engine": "native"},
+                        "journal": [{"engine": "qwen", "accepted": True, "reason": "ok"}],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rep_a = replay_manifest(with_gemini, ReplayRules())
+    rep_b = replay_manifest(without_gemini, ReplayRules())
+    assert (rep_a.recorded_gemini_pages, rep_a.old_gemini_pages) == (1, 1)
+    assert (rep_b.recorded_gemini_pages, rep_b.old_gemini_pages) == (0, 0)
+
+    out = replay_paths([with_gemini, without_gemini], ReplayRules())
+    assert out["totals"]["recorded_gemini_pages"] == 1
+    assert out["totals"]["old_gemini_pages"] == 1
+    assert out["replay_honesty"]["recorded_gemini_pages_old_rules"] == 1

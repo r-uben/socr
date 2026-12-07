@@ -123,11 +123,3 @@ def substantive_ocr_text(text: str) -> str:
 def is_boilerplate_only_output(text: str) -> bool:
     """True when *text* has no document content after boilerplate normalization."""
     return not substantive_ocr_text(text)
-
-
-def leading_preamble_to_strip(text: str) -> bool:
-    """True when the raw text begins with removable VLM preamble (but may have body)."""
-    if not text:
-        return False
-    stripped = strip_leading_ocr_boilerplate(text)
-    return stripped != text.strip() and bool(stripped.strip())

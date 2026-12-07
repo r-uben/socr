@@ -30,7 +30,6 @@ class ReplayRules:
 class PageReplayRow:
     page_num: int
     recorded_gemini: bool
-    would_gemini_old: bool
     would_gemini_new: bool
     block_reason: str = ""
     last_qwen_reason: str = ""
@@ -42,11 +41,15 @@ class ManifestReplayReport:
     manifest_path: Path
     page_count: int
     recorded_gemini_pages: int = 0
-    old_gemini_pages: int = 0
     new_gemini_pages: int = 0
     engine_final: Counter = field(default_factory=Counter)
     block_reasons: Counter = field(default_factory=Counter)
     rows: list[PageReplayRow] = field(default_factory=list)
+
+    @property
+    def old_gemini_pages(self) -> int:
+        """Pages recorded with a Gemini attempt under the old rules (same count as recorded)."""
+        return self.recorded_gemini_pages
 
 
 def _last_reason_before_engine(journal: list[dict], engine: str) -> str:
@@ -133,8 +136,6 @@ def resolve_manifest_pdf_path(
             candidates.append(("pdf_root_stem", index.by_stem[stem]))
         if pdf_hash and pdf_hash in index.by_hash_name:
             candidates.append(("pdf_root_hash", index.by_hash_name[pdf_hash]))
-    elif pdf_root is not None:
-        candidates.append(("pdf_root_name", pdf_root / name))
 
     for lookup, candidate in candidates:
         if candidate.is_file():
@@ -212,7 +213,6 @@ def replay_manifest(path: Path, rules: ReplayRules | None = None) -> ManifestRep
         gemini_attempted = any(j.get("engine") == "gemini" for j in journal)
         if gemini_attempted:
             report.recorded_gemini_pages += 1
-            report.old_gemini_pages += 1
 
         qwen_reason = _last_reason_before_engine(journal, "gemini")
         would_new = gemini_attempted
@@ -246,7 +246,6 @@ def replay_manifest(path: Path, rules: ReplayRules | None = None) -> ManifestRep
             PageReplayRow(
                 page_num=page_num,
                 recorded_gemini=gemini_attempted,
-                would_gemini_old=gemini_attempted,
                 would_gemini_new=would_new,
                 block_reason=block_reason,
                 last_qwen_reason=qwen_reason,

@@ -4,8 +4,7 @@ Verifies:
 - The 13 legacy-only methods are absent from UnifiedPipeline (or verified as legacy-only).
 - process() control flow calls only analyze -> agentic -> assemble and common helpers.
 - No agentic-reachable processing method reads any of the 6 dead config fields.
-- consensus.py and repair.py are absent and have zero imports anywhere under src/socr.
-- reconciler.py survives and is imported by hpc_pipeline.py.
+- consensus.py, repair.py, hpc_pipeline.py, reconciler.py are absent and have zero imports anywhere under src/socr.
 """
 
 from __future__ import annotations
@@ -320,25 +319,46 @@ class TestModuleImportContracts:
         )
         assert not import_consumers["repair"], f"repair imported in: {import_consumers['repair']}"
 
-    def test_reconciler_survives_and_is_imported_by_hpc(self):
-        """reconciler.py is not part of the legacy stack and must be imported by hpc_pipeline.py."""
-        reconciler_file = REPO_ROOT / "src/socr/pipeline/reconciler.py"
-        assert reconciler_file.exists(), "src/socr/pipeline/reconciler.py must survive"
+    def test_retired_hpc_and_reconciler_modules_deleted_with_zero_consumers(self):
+        """hpc_pipeline.py, reconciler.py, and deepseek_vllm.py are deleted with zero imports in src/socr."""
+        retired_paths = {
+            "hpc_pipeline": REPO_ROOT / "src/socr/pipeline/hpc_pipeline.py",
+            "reconciler": REPO_ROOT / "src/socr/pipeline/reconciler.py",
+            "deepseek_vllm": REPO_ROOT / "src/socr/engines/deepseek_vllm.py",
+        }
+        for name, path in retired_paths.items():
+            assert not path.exists(), f"{path} must be deleted ({name})"
 
-        hpc_file = REPO_ROOT / "src/socr/pipeline/hpc_pipeline.py"
-        assert hpc_file.exists(), "src/socr/pipeline/hpc_pipeline.py must exist"
+        retired_spellings = {
+            "hpc_pipeline": {"hpc_pipeline", ".hpc_pipeline", "socr.pipeline.hpc_pipeline"},
+            "reconciler": {"reconciler", ".reconciler", "socr.pipeline.reconciler"},
+            "deepseek_vllm": {"deepseek_vllm", ".deepseek_vllm", "socr.engines.deepseek_vllm"},
+        }
+        consumers: dict[str, set[str]] = {k: set() for k in retired_paths}
 
-        with open(hpc_file, encoding="utf-8") as f:
-            tree = ast.parse(f.read(), filename=str(hpc_file))
+        def match_retired(value: str) -> str | None:
+            for k, spellings in retired_spellings.items():
+                if value in spellings:
+                    return k
+            return None
 
-        imports_reconciler = False
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom):
-                if node.module and "reconciler" in node.module:
-                    imports_reconciler = True
-            elif isinstance(node, ast.Import):
-                for alias in node.names:
-                    if "reconciler" in alias.name:
-                        imports_reconciler = True
+        for py_path in sorted(REPO_ROOT.glob("src/socr/**/*.py")):
+            rel_path = py_path.relative_to(REPO_ROOT)
+            with open(py_path, encoding="utf-8") as f:
+                mod_tree = ast.parse(f.read(), filename=str(py_path))
+            for node in ast.walk(mod_tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if (hit := match_retired(alias.name)) is not None:
+                            consumers[hit].add(str(rel_path))
+                elif isinstance(node, ast.ImportFrom):
+                    mod = node.module or ""
+                    if (hit := match_retired(mod)) is not None:
+                        consumers[hit].add(str(rel_path))
+                    elif mod in {"", "socr.pipeline", "socr.engines"}:
+                        for alias in node.names:
+                            if (hit := match_retired(alias.name)) is not None:
+                                consumers[hit].add(str(rel_path))
 
-        assert imports_reconciler, "hpc_pipeline.py must import reconciler"
+        for name, found in consumers.items():
+            assert not found, f"{name} still imported in: {found}"

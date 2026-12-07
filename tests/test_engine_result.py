@@ -25,10 +25,10 @@ def test_single_page_markdown() -> None:
 
 
 def test_multi_page_markdown_assembly() -> None:
-    """HPC engines produce per-page outputs; markdown joins with separators."""
+    """Per-page outputs join with separators."""
     result = EngineResult(
         document_path=Path("test.pdf"),
-        engine="hpc-sequential",
+        engine="qwen",
         status=DocumentStatus.SUCCESS,
         pages=[
             PageOutput(page_num=1, text="Page one content", status=PageStatus.SUCCESS),
@@ -91,7 +91,7 @@ def test_skips_empty_pages_in_markdown() -> None:
     """Pages with empty text are excluded from assembled markdown."""
     result = EngineResult(
         document_path=Path("test.pdf"),
-        engine="hpc",
+        engine="qwen",
         status=DocumentStatus.SUCCESS,
         pages=[
             PageOutput(page_num=1, text="Good page", status=PageStatus.SUCCESS),

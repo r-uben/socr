@@ -22,12 +22,18 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from socr.judge.table_verdict import (
+from socr.core.audit_kinds import (
     CAUSE_DETAIL_PHRASES,
     CAUSE_UNKNOWN,
+    NATIVE_CELL_CHECK_AMBIGUOUS_KIND,
+    NATIVE_CELL_CHECK_CONTRADICTED_KIND,
+    NATIVE_CELL_CHECK_SKIPPED_KIND,
     TABLE_BINDING_BOUNDARY_RESOLVED_KIND,
     TABLE_BINDING_BOUNDARY_UNRESOLVED_KIND,
+    TABLE_LADDER_ACCEPTED_KIND,
+    TABLE_LADDER_REJECTED_KIND,
     TABLE_LADDER_UNVERIFIED_KIND,
+    TABLE_LADDER_WITHHELD_KIND,
     TABLE_ROW_BINDING_CONTRADICTED_KIND,
     TABLE_ROW_BINDING_UNVERIFIABLE_KIND,
 )
@@ -66,10 +72,8 @@ TABLE_TWO_READER_VERIFIED_KIND: str = "table_two_reader_verified"
 RESOLVING_KINDS: frozenset[str] = frozenset(
     {
         "table_escalation_accepted",
-        # GH-353 TICKET-B2: literal string, see the comment on the ladder
-        # terminals in ``TABLE_DISTRUST_KINDS`` below for why this is not an
-        # import. Unlike ``table_escalation_accepted`` (always page-wide),
-        # a ``table_ladder_accepted`` event carries a per-table
+        # GH-353 TICKET-B2: unlike ``table_escalation_accepted`` (always
+        # page-wide), a ``table_ladder_accepted`` event carries a per-table
         # ``data["table_id"]`` and resolves ONLY that table -- see
         # ``build_tables_trust``'s table-scoped resolution. It has NO
         # whole-page fallback (unlike ``table_escalation_accepted``): a
@@ -81,7 +85,7 @@ RESOLVING_KINDS: frozenset[str] = frozenset(
         # to fix, just moved one level up. A genuine page-wide-accept
         # summary, if ever wanted, needs its own distinct kind and its own
         # test, not a piggyback on optional ``table_id``.
-        "table_ladder_accepted",
+        TABLE_LADDER_ACCEPTED_KIND,
         TABLE_TWO_READER_VERIFIED_KIND,
     }
 )
@@ -170,28 +174,22 @@ TABLE_DISTRUST_KINDS: frozenset[str] = frozenset(
         # GH-851: a page that lost its escalation to a wedged provider.
         "table_escalation_withheld",
         # GH-353 TICKET-B2: the two ladder terminals (content problem / infra
-        # problem, see the terminal-notes dict below). Values are literal
-        # strings, not an import, matching every other entry in this set --
-        # the source of truth is ``socr.judge.table_verdict.TABLE_LADDER_*``;
-        # duplicating the literal here avoids a core -> judge import (judge/
-        # already imports tables/, and core/ must not import benchmark or grow
-        # a new upward edge per the #175 layering precedent). A drift guard
-        # (``tests/test_gh95_tables_trust.py::test_ladder_kinds_match_judge_table_verdict``)
-        # keeps the two copies from diverging silently.
-        "table_ladder_rejected",
-        "table_ladder_unverified",
+        # problem, see the terminal-notes dict below), imported from the leaf
+        # ``socr.core.audit_kinds`` contract shared with ``socr.judge.table_verdict``.
+        TABLE_LADDER_REJECTED_KIND,
+        TABLE_LADDER_UNVERIFIED_KIND,
         # Default-on per-cell native binding check: active disagreement or
         # incomplete geometry on a born-digital table page.
-        "native_cell_check_contradicted",
-        "native_cell_check_ambiguous",
-        "native_cell_check_skipped",
+        NATIVE_CELL_CHECK_CONTRADICTED_KIND,
+        NATIVE_CELL_CHECK_AMBIGUOUS_KIND,
+        NATIVE_CELL_CHECK_SKIPPED_KIND,
         # P1 (owner ruling Q2): the table's bytes did NOT ship -- the region
         # is a fail-closed marker plus the page image. Registered here for the
         # same reason the other two terminals are: a consumer reading the
         # trust index must be able to see that this page held a table nobody
         # could vouch for, and must be able to tell "withheld" from "shipped
         # but distrusted".
-        "table_ladder_withheld",
+        TABLE_LADDER_WITHHELD_KIND,
         # #123 TICKET-C1: two more shapes of the same no-silent-content-loss rule.
         # "table_unexplained_lanes" — the native layer supports a column the
         # emitted table has no home for; a threshold-free fact once B2's lane
@@ -309,9 +307,9 @@ NON_RESOLVABLE_DISTRUST_KINDS: frozenset[str] = frozenset(
         TABLE_BINDING_BOUNDARY_UNRESOLVED_KIND,
         # Per-cell native binding: geometry/content doubt is independent of a
         # later page-wide table escalation replacing markdown.
-        "native_cell_check_contradicted",
-        "native_cell_check_ambiguous",
-        "native_cell_check_skipped",
+        NATIVE_CELL_CHECK_CONTRADICTED_KIND,
+        NATIVE_CELL_CHECK_AMBIGUOUS_KIND,
+        NATIVE_CELL_CHECK_SKIPPED_KIND,
         # #1267: a PROVEN row-binding contradiction.  The judge ladder reads values, not which
         # label they sit under (the canary shipped 'faithful'), so a later ladder acceptance
         # says nothing about it and must not clear it; same for the unverifiable kind (an
@@ -326,9 +324,9 @@ NON_RESOLVABLE_DISTRUST_KINDS: frozenset[str] = frozenset(
 #: distrust (metadata note, verified-table counts, review.html suspect labels).
 NATIVE_CELL_ADVISORY_DISTRUST_KINDS: frozenset[str] = frozenset(
     {
-        "native_cell_check_contradicted",
-        "native_cell_check_ambiguous",
-        "native_cell_check_skipped",
+        NATIVE_CELL_CHECK_CONTRADICTED_KIND,
+        NATIVE_CELL_CHECK_AMBIGUOUS_KIND,
+        NATIVE_CELL_CHECK_SKIPPED_KIND,
     }
 )
 
@@ -418,8 +416,10 @@ def _boundary_fully_resolved_tables(events: list) -> set[tuple[str, int, str]]:
 # ``cause``/``latched`` instead of a fixed string, and is deliberately absent
 # from this dict.
 LADDER_TERMINAL_NOTES: dict[str, str] = {
-    "table_ladder_rejected": ("judge ladder rejected this table: content problem, not retryable"),
-    "table_ladder_withheld": (
+    TABLE_LADDER_REJECTED_KIND: (
+        "judge ladder rejected this table: content problem, not retryable"
+    ),
+    TABLE_LADDER_WITHHELD_KIND: (
         "judge ladder rejected this table and a blind cell transcription read "
         "different tokens out of the same cells: the table's content was WITHHELD "
         "(marker plus page image), not shipped. A guard that merely could not "

@@ -1159,3 +1159,9 @@ def test_retry_repairs_stale_document_status_with_correct_root(tmp_path: Path) -
     assert ncfail.refinalize_document(doc, readings, apply=True) == []
     assert json.loads(meta_path.read_text())["status"] == "partial"
     assert json.loads(root_path.read_text()) == root
+
+
+def test_asset_target_normalization_is_shared() -> None:
+    from socr.refinalize import tables
+
+    assert ncfail._normalize_asset_target is tables._normalize_figure_target

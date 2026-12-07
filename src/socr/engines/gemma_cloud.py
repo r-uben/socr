@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 
 from socr.core.config import PipelineConfig
-from socr.core.ollama_utils import probe_model_generation
+from socr.core.ollama_utils import probe_model_generation, resolve_ollama_host
 
 # Bounded per-document probe — full DEFAULT_PROBE_TIMEOUT_SEC (120s) is for qwen/judge.
 GEMMA_CLOUD_PROBE_TIMEOUT_SEC = 5.0
@@ -32,7 +32,6 @@ from socr.engines.base import BaseEngine
 from socr.routing.cascade_policy import extract_cli_actionable_error, parse_token_usage
 from socr.routing.gemma_crops import render_gemma_crops
 from socr.routing.gemma_guards import apply_gemma_output_guards, merge_crop_texts
-from socr.tables.extract import resolve_ollama_host
 
 
 def gemma_cloud_model_available(model: str) -> tuple[bool, str]:
@@ -71,19 +70,6 @@ class GemmaCloudEngine(BaseEngine):
 
     def resolved_model_version(self, config: PipelineConfig) -> str:
         return (config.gemma_cloud_model or PROFILE_GEMMA_CLOUD.model).strip()
-
-    def is_available(self) -> bool:
-        """CLI presence only — cloud model probing is gated in agentic setup."""
-        try:
-            result = subprocess.run(
-                [self.cli_command, "--version"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            return result.returncode == 0
-        except (subprocess.SubprocessError, FileNotFoundError):
-            return False
 
     def is_available_for_config(self, config: PipelineConfig) -> tuple[bool, str]:
         """Probe ``config.gemma_cloud_model`` when policy allows cloud egress."""

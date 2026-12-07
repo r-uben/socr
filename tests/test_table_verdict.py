@@ -46,7 +46,8 @@ def test_exact_json_pass_parses():
     assert verdict.confidence == "high"
     assert verdict.findings == []
     assert verdict.passed is True
-    assert verdict.is_confident_pass is True
+    # W1-05 G8: is_confident_pass had no production caller; it is deleted.
+    assert not hasattr(verdict, "is_confident_pass")
     assert verdict.raw == PASS_JSON
 
 

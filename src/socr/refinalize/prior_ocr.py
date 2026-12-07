@@ -113,8 +113,6 @@ def _rebuild_state(sidecar: dict, page_count: int):
     state = DocumentState(handle=DocumentHandle(path=Path("refinalize.pdf"), page_count=page_count))
     p = PageState(page_num=page_num)
     p.is_born_digital = True
-    p.native_text = sidecar.get("prior_ocr_layer_text") or ""
-    p.prior_ocr_layer_suspect = True
     p.text_coverage_verdict = sidecar.get("text_coverage") or ""
     old_text = (sidecar.get("winning_output") or {}).get("text") or ""
     png = next((ln for ln in old_text.splitlines() if ln.lstrip().startswith("![")), "")

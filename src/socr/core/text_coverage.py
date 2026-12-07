@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from socr.tables.image_locate import DETECT_DPI
+from socr.core.constants import DETECT_DPI
 
 logger = logging.getLogger(__name__)
 
@@ -725,6 +725,32 @@ def _swallows_native_text(box, native_px) -> bool:
     return False
 
 
+def _merge_region_group(
+    page,
+    mat,
+    regions: list[CoverageRegion],
+    members: list[int],
+    *,
+    figure_pdf: tuple[float, float, float, float] | None = None,
+) -> CoverageRegion:
+    """Build one merged ``CoverageRegion`` from *members* indices in *regions*."""
+    px = (
+        min(regions[i].px[0] for i in members),
+        min(regions[i].px[1] for i in members),
+        max(regions[i].px[2] for i in members),
+        max(regions[i].px[3] for i in members),
+    )
+    return CoverageRegion(
+        pdf=_from_pix(*px, page, mat),
+        px=px,
+        glyphs=sum(regions[i].glyphs for i in members),
+        band=_locate_band(page, mat, px),
+        kind=_locate_kind(page, mat, px),
+        merged_from=sum(regions[i].merged_from for i in members),
+        figure_pdf=figure_pdf,
+    )
+
+
 def merge_regions_by_figure(page, mat, regions: list[CoverageRegion]) -> list[CoverageRegion]:
     """Owner ruling 2026-10-14: regions inside ONE figure are one region.
 
@@ -751,22 +777,8 @@ def merge_regions_by_figure(page, mat, regions: list[CoverageRegion]) -> list[Co
         if not members:
             continue
         claimed.update(members)
-        px = (
-            min(regions[i].px[0] for i in members),
-            min(regions[i].px[1] for i in members),
-            max(regions[i].px[2] for i in members),
-            max(regions[i].px[3] for i in members),
-        )
         merged.append(
-            CoverageRegion(
-                pdf=_from_pix(*px, page, mat),
-                px=px,
-                glyphs=sum(regions[i].glyphs for i in members),
-                band=_locate_band(page, mat, px),
-                kind=_locate_kind(page, mat, px),
-                merged_from=sum(regions[i].merged_from for i in members),
-                figure_pdf=_from_pix(*box, page, mat),
-            )
+            _merge_region_group(page, mat, regions, members, figure_pdf=_from_pix(*box, page, mat))
         )
     if not claimed:
         return regions
@@ -842,23 +854,7 @@ def merge_regions_by_container(
         if len(members) == 1:
             merged.append(regions[members[0]])
             continue
-        px = (
-            min(regions[i].px[0] for i in members),
-            min(regions[i].px[1] for i in members),
-            max(regions[i].px[2] for i in members),
-            max(regions[i].px[3] for i in members),
-        )
-        pdf = _from_pix(*px, page, mat)
-        merged.append(
-            CoverageRegion(
-                pdf=pdf,
-                px=px,
-                glyphs=sum(regions[i].glyphs for i in members),
-                band=_locate_band(page, mat, px),
-                kind=_locate_kind(page, mat, px),
-                merged_from=sum(regions[i].merged_from for i in members),
-            )
-        )
+        merged.append(_merge_region_group(page, mat, regions, members))
     merged.sort(key=lambda r: (r.px[1], r.px[0]))
     return merged
 

@@ -608,14 +608,9 @@ def refinalize_document(
                 if old_fragment not in (c.old_text, c.output.text):
                     raise RuntimeError(f"{fragment_path}: fragment is not its sidecar's text")
                 heading = f"## Page {page_num}\n\n"
-                if (heading + c.old_text) in doc_md:
-                    doc_md = _swap_once(
-                        doc_md, heading + c.old_text, heading + c.output.text, md_paths[0]
-                    )
-                elif doc_md.count(heading + c.output.text) != 1:
-                    doc_md = _swap_once(
-                        doc_md, heading + c.old_text, heading + c.output.text, md_paths[0]
-                    )
+                doc_md = _swap_once(
+                    doc_md, heading + c.old_text, heading + c.output.text, md_paths[0]
+                )
             compared.append(c)
     results = [c.result for c in compared]
     if not apply:

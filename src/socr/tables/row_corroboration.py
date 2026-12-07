@@ -164,11 +164,6 @@ class RowCorroboration:
     ``unbound_rows``: per table block, the 0-based indices (within that
     block's own numeric body rows) of candidate rows that failed to bind —
     exposed for A1b's per-row surfacing.
-    ``skipped_bands``: the native band y-centres of EVERY gap (not just the
-    excess counted in ``skipped_native_rows`` — this may be a superset,
-    since an ordinary mismatch still leaves its own band's index unclaimed
-    even though it costs nothing extra), across all blocks, sorted top to
-    bottom — exposed for A1b's per-row surfacing.
     """
 
     bound: int
@@ -178,7 +173,6 @@ class RowCorroboration:
     native_numeric_rows: int
     skipped_native_rows: int
     unbound_rows: tuple[tuple[int, ...], ...]
-    skipped_bands: tuple[float, ...]
 
     @property
     def share(self) -> float | None:
@@ -216,7 +210,6 @@ class RowCorroboration:
 @dataclass
 class _NativeBand:
     tokens: tuple[str, ...]  # left-to-right normalized numeric tokens, spec-numbers excluded
-    y_center: float  # the band's clustered word y-centre (mean), for skipped-band reporting
 
 
 def _word_centroid_in_region(word: tuple, region: tuple[float, float, float, float]) -> bool:
@@ -324,8 +317,7 @@ def baseline_bands(words: list) -> list[_NativeBand]:
             is_numeric, normalized = _is_genuine_numeric(word[4])
             if is_numeric:
                 tokens.append(normalized)
-        y_center = statistics.mean((w[1] + w[3]) / 2.0 for w in band_words)
-        bands.append(_NativeBand(tokens=tuple(tokens), y_center=y_center))
+        bands.append(_NativeBand(tokens=tuple(tokens)))
     return bands
 
 
@@ -934,7 +926,6 @@ def corroborate_rows(
     region_words = words_in_region(words, region)
     native_bands = baseline_bands(region_words)
     native_row_token_lists = [band.tokens for band in native_bands if band.tokens]
-    native_row_y_centers = [band.y_center for band in native_bands if band.tokens]
     native_numeric_rows = len(native_row_token_lists)
 
     native_counts: Counter = Counter()
@@ -944,7 +935,6 @@ def corroborate_rows(
     blocks = table_blocks(markdown)
     candidate_rows: list[tuple[str, ...]] = []
     unbound_rows: list[tuple[int, ...]] = []
-    all_gap_band_idxs: set[int] = set()
     skipped_native_rows = 0
     bound = 0
     for rows in blocks:
@@ -967,11 +957,9 @@ def corroborate_rows(
         for (pos_a, band_a), (pos_b, band_b) in zip(bound_pairs, bound_pairs[1:]):
             gap_bands = band_b - band_a - 1
             gap_positions = pos_b - pos_a - 1  # intervening (unbound) candidate rows
-            all_gap_band_idxs.update(range(band_a + 1, band_b))
             skipped_native_rows += max(0, gap_bands - gap_positions)
 
     total = len(candidate_rows)
-    skipped_bands = tuple(sorted(native_row_y_centers[idx] for idx in all_gap_band_idxs))
 
     remaining = Counter(native_counts)
     extra_numbers: list[str] = []
@@ -992,5 +980,4 @@ def corroborate_rows(
         native_numeric_rows=native_numeric_rows,
         skipped_native_rows=skipped_native_rows,
         unbound_rows=tuple(unbound_rows),
-        skipped_bands=skipped_bands,
     )

@@ -558,3 +558,80 @@ class TestStructuralEscalationGate:
         assert decision.accept is False
         assert decision.reason == "inner judge stub"
         assert [e for e in events if e.kind == "table_structure_failed"] == []
+
+
+# ---------------------------------------------------------------------------
+# W2-07: pipeline/agentic.py split into judges / table_judges / table_settlement
+# ---------------------------------------------------------------------------
+
+#: Every top-level name the split moved, by its new home. ``socr.pipeline.agentic`` must
+#: keep serving each one as the SAME object: 120+ test files and the orchestrator import
+#: them from there, and ``mock.patch("socr.pipeline.agentic.HeuristicPageJudge.assess")``
+#: only reaches the real class while the two addresses are one object.
+_W2_07_MOVED = {
+    "socr.pipeline.judges": (
+        "HeuristicPageJudge",
+        "CircuitBreakerPageJudge",
+        "_judge_circuit_is_open",
+        "VLMPageJudge",
+    ),
+    "socr.pipeline.table_judges": (
+        "_VERIFIER_FATAL",
+        "_UnverifiedTableRejection",
+        "_second_reading_of",
+        "SourceEvidenceTableJudge",
+        "NativeTableVerifierJudge",
+    ),
+    "socr.pipeline.table_settlement": (
+        "_evidence_readable_table_count",
+        "_collect_evidence_table_tokens",
+        "_HTML_TABLE_BLOCK_RE",
+        "_html_tables_have_headers",
+        "accepted_winner_has_passed_table",
+        "_witness_supported_numeric_tokens",
+        "winner_accounts_for_marked_tables",
+        "_header_label_credit",
+        "_disputed_table_obligations",
+        "paid_reading_keeps_disputed_table_tokens",
+        "_table_free_paid_lift",
+        "_PromotionLayerAbstainJudge",
+        "_promotion_inner_judge",
+        "settle_scanned_table_decision",
+        "_note_promotion_failure",
+        "promote_unchecked_table_attempt",
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("module_name", "name"),
+    [(mod, name) for mod, names in _W2_07_MOVED.items() for name in names],
+)
+def test_w2_07_moved_name_lives_in_its_module_and_agentic_serves_the_same_object(module_name, name):
+    import importlib
+
+    from socr.pipeline import agentic
+
+    try:
+        module = importlib.import_module(module_name)
+    except ModuleNotFoundError as exc:
+        pytest.fail(f"{module_name} does not exist: {exc}")
+    obj = getattr(module, name)
+    assert getattr(agentic, name) is obj
+    # Defined there, not merely imported there: a function or class knows its home.
+    if hasattr(obj, "__module__") and hasattr(obj, "__qualname__"):
+        assert obj.__module__ == module_name
+
+
+@pytest.mark.parametrize("module_name", sorted(_W2_07_MOVED))
+def test_w2_07_each_new_module_can_be_the_first_import(module_name):
+    """The new modules and ``agentic`` import each other; no entry order may break that."""
+    import subprocess
+    import sys
+
+    code = (
+        f"import {module_name} as m, socr.pipeline.agentic as a; "
+        f"assert a.route_page and m.__name__ == {module_name!r}"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr

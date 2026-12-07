@@ -274,8 +274,8 @@ def _derive_structure_floor_overrides(state) -> list[AuditEvent]:
     point, so recomputing them here cannot drift from either source of
     truth.
     """
+    from socr.core.audit_kinds import TABLE_LADDER_ACCEPTED_KIND
     from socr.core.manifest import structure_class_floor_applies
-    from socr.judge.table_verdict import TABLE_LADDER_ACCEPTED_KIND
 
     accepted_pages: set[int] = {
         e.page_num
