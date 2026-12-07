@@ -10,7 +10,7 @@ Safety invariants (fail closed):
   * DRY-RUN BY DEFAULT: without ``--apply``, verifies and reports counts without writing a byte.
   * Strict identity & independence: every reading must carry a non-empty ``input_checksum``
     matching the page/document, match ``doc`` and ``page``, come from two distinct model families,
-    not be truncated (``finish_reason == "length"``), and have closed markup.
+    finish cleanly (``finish_reason`` absent, null, blank, or case-insensitive "stop"), and have closed markup.
   * Strict two-reader consensus + native partial-witness anchoring:
     - Equal parsed table count (blocks multi-panel charts where one reader hallucinates tables).
     - Strict bidirectional table agreement when tables are present.
@@ -202,7 +202,10 @@ def _valid_page_reading(
     except (TypeError, ValueError):
         return False, "", "", ""
     model = str(rec.get("model") or "").strip()
-    if not model or rec.get("finish_reason") == "length":
+    finish_reason = rec.get("finish_reason")
+    if not model or (
+        finish_reason is not None and str(finish_reason).strip().lower() not in ("", "stop")
+    ):
         return False, "", "", ""
     raw = rec.get("text")
     if not isinstance(raw, str) or not raw.strip() or has_unclosed_markup(raw):
@@ -581,6 +584,7 @@ def _rebuild_sidecar(
     old_fm = _parse_failure_mode(raw_old_fm)
     old_status = _parse_page_status(sc.get("status") or old_win.get("status"))
     has_non_ncfail_fm = old_fm is None or old_fm not in _NCFAIL_FAILURE_MODES
+    cand_status: PageStatus
     if has_non_ncfail_fm:
         cand_status = old_status if old_status is not PageStatus.SUCCESS else PageStatus.WARNING
         cand_fm = old_fm if old_fm is not None else FailureMode.AUDIT_FAILED
@@ -728,6 +732,58 @@ def _rebuild_sidecar(
     return new_sc, final_output.text, ev
 
 
+def _root_record(root_path: Path, meta: dict) -> tuple[dict, dict | None]:
+    root = read_json(root_path) if root_path.is_file() else {}
+    entry = (root.get("files") or {}).get(meta.get("key"))
+    return root, entry if isinstance(entry, dict) else None
+
+
+def _page_summary(doc_dir: Path, meta: dict, sidecars: list[dict], entry: dict | None) -> dict:
+    statuses = Counter(sc.get("status") for sc in sidecars)
+    expected = int(meta.get("pages") or 0)
+    trust_path = doc_dir / "tables_trust.json"
+    try:
+        trust = read_json(trust_path)
+    except FileNotFoundError:
+        trust = {}
+    except (OSError, ValueError):
+        trust = None
+    if not isinstance(trust, dict):
+        trust = {"untrusted_pages": ["unreadable"]}
+    retry_pending = any(
+        meta.get(key) or (entry and entry.get(key))
+        for key in (
+            "halt_retry_pending",
+            "equation_lane_retry_pending",
+            "table_escalation_retry_pending",
+            "table_judge_retry_pending",
+        )
+    )
+    complete = (
+        expected > 0
+        and len(sidecars) == expected
+        and {sc.get("page_num") for sc in sidecars} == set(range(1, expected + 1))
+        and all(
+            sc.get("terminal") is True
+            and sc.get("status") == "success"
+            and sc.get("audit_passed") is True
+            for sc in sidecars
+        )
+        and not meta.get("error")
+        and not str(meta.get("fingerprint") or "").endswith(":pre-figures")
+        and not retry_pending
+        and not trust.get("untrusted_pages")
+        and not trust.get("untrusted_page_count")
+        and not trust.get("pages")
+    )
+    return {
+        "pages_succeeded": statuses["success"],
+        "pages_warned": statuses["warning"],
+        "pages_failed": statuses["error"],
+        "status": "completed" if complete else "partial",
+    }
+
+
 def _metadata_needs_sync(doc_dir: Path, meta: dict, loaded: list[tuple[Path, dict]]) -> bool:
     """True when at least one sidecar carries ``native_coverage_two_reader_verified`` AND
     ``metadata.json`` or the root index still holds stale pre-commit counts or status
@@ -738,27 +794,11 @@ def _metadata_needs_sync(doc_dir: Path, meta: dict, loaded: list[tuple[Path, dic
         for e in (sc.get("audit_events") or ())
     ):
         return False
-    all_scs = [sc for _p, sc in loaded]
-    n_ok = sum(1 for s in all_scs if s.get("status") == "success")
-    n_warn = sum(1 for s in all_scs if s.get("status") == "warning")
-    n_err = sum(1 for s in all_scs if s.get("status") == "error")
-    expected_status = "completed" if (n_warn == 0 and n_err == 0) else "partial"
-    if (
-        meta.get("pages_succeeded") != n_ok
-        or meta.get("pages_warned") != n_warn
-        or meta.get("pages_failed") != n_err
-        or meta.get("status") != expected_status
-    ):
+    _, entry = _root_record(doc_dir.parent / "metadata.json", meta)
+    summary = _page_summary(doc_dir, meta, [sc for _p, sc in loaded], entry)
+    if any(meta.get(k) != v for k, v in summary.items()):
         return True
-    root_path = doc_dir.parent / "metadata.json"
-    root = read_json(root_path) if root_path.is_file() else None
-    entry = (root.get("files") or {}).get(meta.get("key")) if isinstance(root, dict) else None
-    if isinstance(entry, dict) and (
-        entry.get("pages_succeeded") != n_ok
-        or entry.get("pages_warned") != n_warn
-        or entry.get("pages_failed") != n_err
-        or entry.get("status") != expected_status
-    ):
+    if isinstance(entry, dict) and any(entry.get(k) != v for k, v in summary.items()):
         return True
     if "tables" in meta:
         from socr.core.table_counts import count_from_sidecars
@@ -781,24 +821,14 @@ def _sync_metadata(
     overrides: dict[int, dict],
 ) -> None:
     all_scs = [overrides.get(int(sc.get("page_num") or int(p.stem)), sc) for p, sc in loaded]
-    n_ok = sum(1 for s in all_scs if s.get("status") == "success")
-    n_warn = sum(1 for s in all_scs if s.get("status") == "warning")
-    n_err = sum(1 for s in all_scs if s.get("status") == "error")
-    meta["pages_succeeded"] = n_ok
-    meta["pages_warned"] = n_warn
-    meta["pages_failed"] = n_err
-    meta["status"] = "completed" if (n_warn == 0 and n_err == 0) else "partial"
-    write_json(meta_path, meta)
     root_path = doc_dir.parent / "metadata.json"
-    if root_path.is_file():
-        root = read_json(root_path)
-        entry = (root.get("files") or {}).get(meta.get("key"))
-        if isinstance(entry, dict):
-            entry["pages_succeeded"] = n_ok
-            entry["pages_warned"] = n_warn
-            entry["pages_failed"] = n_err
-            entry["status"] = meta["status"]
-            write_json(root_path, root)
+    root, entry = _root_record(root_path, meta)
+    summary = _page_summary(doc_dir, meta, all_scs, entry)
+    meta.update(summary)
+    write_json(meta_path, meta)
+    if entry is not None:
+        entry.update(summary)
+        write_json(root_path, root)
     recount_tables(doc_dir, meta_path, meta, sidecar_overrides=overrides)
 
 

@@ -179,7 +179,7 @@ def _write_readings(
     ocria_model: str = "llamaindex/OCRia-1",
     lighton_model: str = "lightonai/LightOnOCR-2-1B",
     checksum: str = _CHECKSUM,
-    ocria_finish: str = "stop",
+    ocria_finish: str | None = "stop",
     lighton_finish: str = "stop",
 ) -> Path:
     rdir = tmp_path / "readings"
@@ -1048,3 +1048,114 @@ def test_real_process_resume_preserves_verified_status_verdict_and_text_coverage
     assert "native_coverage=FAIL" not in frag1_after
     assert _PROSE_ONLY_TEXT in frag1_after
     assert resumed_result.status.value == "success"
+
+
+def test_content_filtered_reader_cannot_verify_page(tmp_path: Path) -> None:
+    readings = _write_readings(tmp_path, ocria_finish="content_filter")
+    assert ncfail.verify_ncfail_page(_DOC, 1, _CHECKSUM, readings) is None
+
+
+@pytest.mark.parametrize("reason", ["STOP", None, ""])
+def test_reader_accepts_clean_finish_reason(tmp_path: Path, reason: str | None) -> None:
+    readings = _write_readings(tmp_path, ocria_finish=reason)
+    assert ncfail.verify_ncfail_page(_DOC, 1, _CHECKSUM, readings) is not None
+
+
+@pytest.mark.parametrize("retry", [False, True], ids=["apply", "retry"])
+@pytest.mark.parametrize(
+    "blocker",
+    [
+        "missing",
+        "audit",
+        "trust",
+        "error",
+        "missing-with-error",
+        "pre-figures",
+        "non-terminal",
+        "malformed-trust",
+        "non-object-trust",
+        "unreadable-trust",
+        *(
+            f"{record}-{latch}"
+            for record in ("doc", "root")
+            for latch in (
+                "halt_retry_pending",
+                "equation_lane_retry_pending",
+                "table_escalation_retry_pending",
+                "table_judge_retry_pending",
+            )
+        ),
+    ],
+)
+def test_incomplete_document_stays_partial(tmp_path: Path, retry: bool, blocker: str) -> None:
+    out, doc = _make_run(tmp_path)
+    readings = _write_readings(tmp_path)
+    if retry:
+        # The verified sidecar is already committed. Both metadata files now need checking.
+        ncfail.refinalize_document(doc, readings, apply=True)
+    meta_path = doc / "metadata.json"
+    meta = json.loads(meta_path.read_text())
+    if blocker in ("missing", "missing-with-error", "audit", "non-terminal"):
+        meta["pages"] = 2
+    if blocker in ("error", "missing-with-error"):
+        meta["error"] = "missing page"
+    if blocker in ("audit", "non-terminal"):
+        sibling = {
+            "page_num": 2,
+            "terminal": blocker != "non-terminal",
+            "status": "success",
+            "audit_passed": blocker != "audit",
+        }
+        (doc / "pages" / "00002.json").write_text(json.dumps(sibling))
+    if blocker == "pre-figures":
+        meta["fingerprint"] = "run:pre-figures"
+    if blocker.startswith("doc-"):
+        meta[blocker.removeprefix("doc-")] = True
+    if blocker.startswith("root-"):
+        root_path = out / "metadata.json"
+        root = json.loads(root_path.read_text())
+        root["files"][meta["key"]][blocker.removeprefix("root-")] = True
+        root_path.write_text(json.dumps(root))
+    if blocker == "malformed-trust":
+        (doc / "tables_trust.json").write_text("{")
+    if blocker == "non-object-trust":
+        (doc / "tables_trust.json").write_text("[]")
+    if blocker == "unreadable-trust":
+        (doc / "tables_trust.json").mkdir()
+    if blocker == "trust":
+        (doc / "tables_trust.json").write_text(
+            json.dumps({"untrusted_pages": [1], "pages": {"1": {"reasons": ["disputed table"]}}})
+        )
+    meta_path.write_text(json.dumps(meta))
+
+    results = ncfail.refinalize_document(doc, readings, apply=True)
+    assert [r.outcome for r in results] == ([] if retry else ["verified"])
+    doc_status = json.loads(meta_path.read_text())["status"]
+    root_status = json.loads((out / "metadata.json").read_text())["files"][meta["key"]]["status"]
+    assert (doc_status, root_status) == ("partial", "partial")
+
+
+def test_retry_repairs_stale_document_status_with_correct_root(tmp_path: Path) -> None:
+    out, doc = _make_run(tmp_path)
+    readings = _write_readings(tmp_path)
+    meta_path = doc / "metadata.json"
+    meta = json.loads(meta_path.read_text())
+    meta["error"] = "interrupted"
+    meta_path.write_text(json.dumps(meta))
+    ncfail.refinalize_document(doc, readings, apply=True)
+    root_path = out / "metadata.json"
+    root = json.loads(root_path.read_text())
+    entry = root["files"][meta["key"]]
+    assert (
+        entry["status"],
+        entry["pages_succeeded"],
+        entry["pages_warned"],
+        entry["pages_failed"],
+    ) == ("partial", 1, 0, 0)
+    meta = json.loads(meta_path.read_text())
+    meta["status"] = "completed"
+    meta_path.write_text(json.dumps(meta))
+
+    assert ncfail.refinalize_document(doc, readings, apply=True) == []
+    assert json.loads(meta_path.read_text())["status"] == "partial"
+    assert json.loads(root_path.read_text()) == root
