@@ -11,6 +11,7 @@ from dataclasses import dataclass
 
 from socr.core.config import EngineType
 from socr.core.providers import ProviderProfile
+from socr.routing.gemini_quota import GEMINI_SAFETY_RE
 
 # Default agentic ladder when ``enabled_engines`` is the full enum set.
 # Qwen (local) → marker (free layout OCR) → Gemma (Ollama Cloud) → Gemini (paid).
@@ -237,10 +238,6 @@ _GEMINI_QUOTA_STDOUT_ANCHORED_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
-_GEMINI_SAFETY_RE = re.compile(
-    r"\bSAFETY\b|finish_reason\s*[=:]\s*SAFETY|harm_category|candidate was blocked",
-    re.IGNORECASE,
-)
 _GEMINI_TIMEOUT_RE = re.compile(r"timed?\s*out|deadline exceeded|DEADLINE_EXCEEDED", re.IGNORECASE)
 
 
@@ -260,7 +257,7 @@ def extract_cli_actionable_error(
     prefix = ""
     if _GEMINI_QUOTA_RE.search(err_text):
         prefix = "quota/rate-limit"
-    elif _GEMINI_SAFETY_RE.search(err_text):
+    elif GEMINI_SAFETY_RE.search(err_text):
         prefix = "safety-block"
     elif _GEMINI_TIMEOUT_RE.search(err_text):
         prefix = "timeout"

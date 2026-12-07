@@ -30,7 +30,7 @@ _GEMINI_EMPTY_RESPONSE_RE = re.compile(
     r"finish_reason=(?:FinishReason\.)?STOP,\s*len\(parts\)=0",
     re.IGNORECASE,
 )
-_GEMINI_SAFETY_RE = re.compile(
+GEMINI_SAFETY_RE = re.compile(
     r"\bSAFETY\b|finish_reason\s*[=:]\s*SAFETY|harm_category|candidate was blocked",
     re.IGNORECASE,
 )
@@ -58,8 +58,6 @@ def gemini_quota_failure_class(text: str) -> str:
         return "exhausted"
     if _GEMINI_TRANSIENT_QUOTA_RE.search(blob):
         return "transient"
-    if gemini_empty_response_message(blob):
-        return ""
     return ""
 
 
@@ -91,7 +89,7 @@ def gemini_attempt_failure_kind(attempt) -> str:
     fm = str(fm or "")
     if fm in ("empty_response", "empty_output") or gemini_empty_response_message(blob):
         return "empty_response"
-    if _GEMINI_SAFETY_RE.search(blob) or fm in ("recitation", "safety"):
+    if GEMINI_SAFETY_RE.search(blob) or fm in ("recitation", "safety"):
         return "safety"
     if fm == "cli_error" and gemini_quota_failure_class(blob):
         return "quota"

@@ -30,7 +30,6 @@ class ReplayRules:
 class PageReplayRow:
     page_num: int
     recorded_gemini: bool
-    would_gemini_old: bool
     would_gemini_new: bool
     block_reason: str = ""
     last_qwen_reason: str = ""
@@ -133,8 +132,6 @@ def resolve_manifest_pdf_path(
             candidates.append(("pdf_root_stem", index.by_stem[stem]))
         if pdf_hash and pdf_hash in index.by_hash_name:
             candidates.append(("pdf_root_hash", index.by_hash_name[pdf_hash]))
-    elif pdf_root is not None:
-        candidates.append(("pdf_root_name", pdf_root / name))
 
     for lookup, candidate in candidates:
         if candidate.is_file():
@@ -246,7 +243,6 @@ def replay_manifest(path: Path, rules: ReplayRules | None = None) -> ManifestRep
             PageReplayRow(
                 page_num=page_num,
                 recorded_gemini=gemini_attempted,
-                would_gemini_old=gemini_attempted,
                 would_gemini_new=would_new,
                 block_reason=block_reason,
                 last_qwen_reason=qwen_reason,

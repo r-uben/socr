@@ -241,3 +241,23 @@ def test_latex_control_words_not_labels() -> None:
     assert tokens is not None
     assert "ldots" not in tokens.content
     assert "frac" not in tokens.content
+
+
+def test_page_replay_row_drops_dead_would_gemini_old_field() -> None:
+    """W1-03: ``would_gemini_old`` was written but never read; the row keeps live fields."""
+    from dataclasses import fields
+
+    from socr.routing.cascade_replay import PageReplayRow
+
+    assert "would_gemini_old" not in {f.name for f in fields(PageReplayRow)}
+
+
+def test_resolve_manifest_pdf_without_root_or_index_is_unresolved(tmp_path: Path) -> None:
+    """Characterisation: with no pdf_root and no index, only manifest-relative candidates exist."""
+    from socr.routing.cascade_replay import resolve_manifest_pdf_path
+
+    manifest = tmp_path / "manifest.json"
+    res = resolve_manifest_pdf_path(manifest, {"pdf_filename": "missing.pdf", "pdf_file_hash": ""})
+    assert res.resolved is False
+    assert res.lookup == "unresolved"
+    assert res.path == tmp_path / "missing.pdf"
