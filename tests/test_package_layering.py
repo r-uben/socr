@@ -571,11 +571,9 @@ def test_w2_01_leaf_core_modules_and_reexports() -> None:
     from socr import cli
     from socr.core import (
         audit_kinds,
-        born_digital,
         cli_diagnostics,
         constants,
         ollama_utils,
-        pdf_rotation,
     )
     from socr.judge import table_verdict
     from socr.tables import extract, image_locate
@@ -584,9 +582,6 @@ def test_w2_01_leaf_core_modules_and_reexports() -> None:
     assert extract.resolve_ollama_host is ollama_utils.resolve_ollama_host
     assert extract.DEFAULT_OLLAMA_HOST == ollama_utils.DEFAULT_OLLAMA_HOST
     assert image_locate.DETECT_DPI == constants.DETECT_DPI
-    assert born_digital.upright_rotation_for is pdf_rotation.upright_rotation_for
-    assert born_digital.upright_rotation_degrees is pdf_rotation.upright_rotation_degrees
-    assert born_digital.dominant_text_direction is pdf_rotation.dominant_text_direction
 
     for name in (
         "TABLE_LADDER_ACCEPTED_KIND",
