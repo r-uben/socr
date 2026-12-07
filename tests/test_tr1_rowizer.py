@@ -768,13 +768,9 @@ class TestIsLaneStackedRealPDFIntegration:
 
 
 def test_a2_binder_repair_does_not_change_rowizer_output(monkeypatch):
-    """VI-A2 owns ``binding.py``. The TR-1 rowizer must not consult it.
-
-    Difference: ``rowize_from_word_list`` on the same words with
-    ``binding._native_rows`` replaced by a bomb vs left intact — output
-    identical. If A2 leaked into reconstruct, the bomb would fire.
-    """
+    """TR-1 produces the same rows when the A2 binder helpers raise."""
     from socr.tables import binding as binding_module
+    from socr.tables import binding_geometry, region_scope
     from socr.tables.reconstruct import rowize_from_word_list
 
     words = [
@@ -791,10 +787,16 @@ def test_a2_binder_repair_does_not_change_rowizer_output(monkeypatch):
     intact = rowize_from_word_list(words)
 
     def _bomb(*_a, **_k):
-        raise AssertionError("rowizer called binding._native_rows")
+        raise AssertionError("A2 binder helper called")
 
     monkeypatch.setattr(binding_module, "_native_rows", _bomb)
     monkeypatch.setattr(binding_module, "_assign_bands", _bomb)
     monkeypatch.setattr(binding_module, "_words_in_region", _bomb)
+    monkeypatch.setattr(binding_geometry, "_native_rows", _bomb)
+    monkeypatch.setattr(binding_geometry, "_assign_bands", _bomb)
+    monkeypatch.setattr(region_scope, "_words_in_region", _bomb)
+    with pytest.raises(AssertionError, match="^A2 binder helper called$"):
+        binding_module._native_lane_geometry(words)
+
     patched = rowize_from_word_list(words)
     assert patched == intact
