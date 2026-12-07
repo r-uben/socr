@@ -165,7 +165,6 @@ def _render_page_image(pdf: Any, index: int, scale: float, quality: int) -> tupl
     """Return (base64 jpeg, error). Never raises -- a failed render must be visible."""
     try:
         import fitz
-        from socr.core.pdf import open_pdf
 
         # GH-307: the review HTML is the JUDGEMENT instrument -- showing a
         # sideways PDF beside an upright extract makes a human reviewer compare

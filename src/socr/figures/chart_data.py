@@ -75,7 +75,6 @@ _SEP_CELL_RE = re.compile(r"^:?-+:?$")
 #: never be matched to the withheld one (#735 review).
 _ATOM_SPLIT_RE = re.compile(r"(?<=[0-9A-Za-z.])[-\u2013\u2014\u2212]")
 _WHOLE_TOKEN_RE = re.compile(r"^-?[0-9A-Za-z][0-9A-Za-z.]*$")
-_TOKEN_RE = re.compile(r"[0-9A-Za-z][0-9A-Za-z.]*")
 #: Leading markdown a line may carry while still BEING that label: an ATX
 #: heading marker, a bullet, or an ordered-list marker.
 _LEAD_RE = re.compile(r"^\s*(?:#{1,6}\s*|[-*+]\s+|\d+[.)]\s+)?")
@@ -204,10 +203,6 @@ def _fold(text: str) -> str:
     out = unicodedata.normalize("NFKC", text)
     out = "".join(_FOLD.get(ch, ch) for ch in out)
     return " ".join(out.split()).casefold()
-
-
-def _tokens(text: str) -> set[str]:
-    return {t.casefold().rstrip(".") for t in _TOKEN_RE.findall(_fold(text))}
 
 
 def _bare_label(line: str) -> str:

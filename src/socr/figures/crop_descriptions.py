@@ -78,7 +78,6 @@ _MULTIPLIERS = "once|twice|thrice|double|triple|quadruple|half|halves|quarter|qu
 _NUMBER_WORD_RE = re.compile(
     rf"\b(?:{_CARDINALS}|{_ORDINALS}|{_MULTIPLIERS})(?:s|ths?)?\b", re.IGNORECASE
 )
-_SPELLED_RE = _NUMBER_WORD_RE  # name kept for readers of the earlier version
 
 # Standalone uppercase Roman numerals. "I" is the pronoun and is allowed. Single letters
 # L, C, D, M are common panel and variable labels ("Panel C"), so only V and X count among
