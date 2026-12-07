@@ -120,7 +120,6 @@ class _Span:
     y1: float
     block_idx: int = 0
     line_idx: int = 0
-    line_x0: float = 0.0
     dx: float = 1.0
     dy: float = 0.0
     along0: float = 0.0
@@ -150,22 +149,6 @@ class _Span:
         self.along_c = (self.along0 + self.along1) / 2.0
         self.perp_c = (self.perp0 + self.perp1) / 2.0
 
-    @property
-    def w(self) -> float:
-        return self.x1 - self.x0
-
-    @property
-    def h(self) -> float:
-        return self.y1 - self.y0
-
-    @property
-    def cx(self) -> float:
-        return (self.x0 + self.x1) / 2.0
-
-    @property
-    def cy(self) -> float:
-        return (self.y0 + self.y1) / 2.0
-
 
 def _collect_spans(page: fitz.Page) -> list[_Span]:
     spans: list[_Span] = []
@@ -175,10 +158,6 @@ def _collect_spans(page: fitz.Page) -> list[_Span]:
             continue
         for line_idx, line in enumerate(block.get("lines", [])):
             line_spans = line.get("spans", [])
-            line_x0 = min(
-                (float(s.get("bbox", (0.0, 0.0, 0.0, 0.0))[0]) for s in line_spans),
-                default=0.0,
-            )
             direction = line.get("dir", (1.0, 0.0))
             try:
                 dx = float(direction[0])
@@ -200,7 +179,6 @@ def _collect_spans(page: fitz.Page) -> list[_Span]:
                         y1=float(bbox[3]),
                         block_idx=block_idx,
                         line_idx=line_idx,
-                        line_x0=line_x0,
                         dx=dx,
                         dy=dy,
                     )
@@ -255,7 +233,6 @@ def _runs_from_rawdict(data: dict) -> list[_Span]:
                             y1=ys1,
                             block_idx=block_idx,
                             line_idx=line_idx,
-                            line_x0=xs0,
                             dx=dx,
                             dy=dy,
                         )
@@ -742,8 +719,6 @@ def _greedy_pairs(
         by_dir.setdefault((r.dx, r.dy), []).append(r)
     for group in by_dir.values():
         group.sort(key=lambda r: r.perp_c)
-        if not group:
-            continue
         max_group_size = max(r.size for r in group)
         window = _MAX_CENTER_SEP_FACTOR * max_group_size
         for i in range(len(group)):
