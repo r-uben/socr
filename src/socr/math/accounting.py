@@ -51,7 +51,7 @@ because its callers run inside repeated page finalization.
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 #: The audit-event kind naming detected math-glyph damage that survived into the
 #: shipped page. One per affected page.
@@ -180,22 +180,6 @@ def unresolved_math_detail(
     text: str,
     bullets_only: bool = False,
 ) -> UnresolvedMathDetail | None:
-    """:func:`_unresolved_math_detail` with #1270's wording for a page whose private-use
-    codepoints are all bullets (the finding, the status and the clearing rules are unchanged)."""
-    detail = _unresolved_math_detail(
-        has_unmapped_math_glyphs=has_unmapped_math_glyphs, evidence=evidence, text=text
-    )
-    if detail is not None and bullets_only:
-        return replace(detail, bullets_only=True)
-    return detail
-
-
-def _unresolved_math_detail(
-    *,
-    has_unmapped_math_glyphs: bool,
-    evidence: dict | None,
-    text: str,
-) -> UnresolvedMathDetail | None:
     """Whether this page's damaged math glyphs remain unresolved in ``text``.
 
     ``text`` must be the SELECTED body -- the bytes that ship. A recovery that
@@ -203,13 +187,15 @@ def _unresolved_math_detail(
 
     Returns ``None`` when the page carries no math-glyph damage signal, or when
     a retained recovery demonstrably covers all of it. Otherwise returns the
-    detail naming what is still missing.
+    detail naming what is still missing (using #1270's bullet wording when
+    ``bullets_only`` is true).
     """
     from socr.core.born_digital import count_pua_chars
 
     if not has_unmapped_math_glyphs:
         return None
 
+    bullets = bool(bullets_only)
     body = text or ""
     residual = count_pua_chars(body)
 
@@ -220,6 +206,7 @@ def _unresolved_math_detail(
             regions_total=0,
             regions_covered=0,
             residual_pua=residual,
+            bullets_only=bullets,
         )
 
     lane = str(evidence.get("lane") or "")
@@ -239,6 +226,7 @@ def _unresolved_math_detail(
             regions_total=regions_total,
             regions_covered=regions_covered,
             residual_pua=residual,
+            bullets_only=bullets,
         )
 
     if regions_total == 0:
@@ -248,6 +236,7 @@ def _unresolved_math_detail(
             regions_total=0,
             regions_covered=0,
             residual_pua=residual,
+            bullets_only=bullets,
         )
 
     if regions_covered != regions_total:
@@ -260,6 +249,7 @@ def _unresolved_math_detail(
             regions_total=regions_total,
             regions_covered=regions_covered,
             residual_pua=residual,
+            bullets_only=bullets,
         )
 
     # The denominator the region list cannot supply. "Every enumerated region
@@ -279,6 +269,7 @@ def _unresolved_math_detail(
             regions_total=regions_total,
             regions_covered=regions_covered,
             residual_pua=residual,
+            bullets_only=bullets,
         )
 
     missing = missing_coverage_witnesses(evidence, body)
@@ -294,6 +285,7 @@ def _unresolved_math_detail(
             regions_total=regions_total,
             regions_covered=regions_covered,
             residual_pua=residual,
+            bullets_only=bullets,
         )
 
     if residual:
@@ -306,6 +298,7 @@ def _unresolved_math_detail(
             regions_total=regions_total,
             regions_covered=regions_covered,
             residual_pua=residual,
+            bullets_only=bullets,
         )
 
     return None

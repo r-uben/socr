@@ -18,33 +18,23 @@ non-authoritative and the crop remains the ground truth.
 from __future__ import annotations
 
 import base64
-import json
 import logging
 import re
-import urllib.error
-import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
 from socr.core.born_digital import clean_native_text, line_has_corrupt_math
 from socr.core.ollama_utils import (
     call_with_total_deadline,
-    ollama_endpoint,
     safe_host_label,
-    urllib_auth_headers,
 )
+from socr.math.detect_equations import DISPLAY_MERGE_GAP_PT, DISPLAY_PAD_PT
 from socr.math.validate_latex import validate_latex_structure
+from socr.math.vlm_client import DEFAULT_HOST, DEFAULT_MODEL, ollama_generate
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_MODEL = "qwen3-vl:30b-a3b-instruct"
-DEFAULT_HOST = "http://localhost:11434"
 DEFAULT_DPI = 300
-
-# Geometry constants are named because they define which damaged lines share one
-# visual crop.  They are layout units, not empirical quality thresholds.
-_REGION_MERGE_GAP_PT = 6.0
-_REGION_PAD_PT = 4.0
 
 CORRUPT_MATH_PROMPT = (
     "Transcribe the mathematics in this image as LaTeX. "
@@ -158,7 +148,7 @@ def _corrupt_math_line_groups(
     for group in bad[1:]:
         last = merged[-1]
         combined_source = f"{last.source_text}\n{group.source_text}"
-        if group.rect.y0 - last.rect.y1 <= _REGION_MERGE_GAP_PT and combined_source in native_text:
+        if group.rect.y0 - last.rect.y1 <= DISPLAY_MERGE_GAP_PT and combined_source in native_text:
             last.rect.include_rect(group.rect)
             last.lines.extend(group.lines)
         else:
@@ -238,38 +228,19 @@ def latex_for_image(
     Returns cleaned LaTeX or an empty string on transport/response failure.  Empty
     output is not success; callers retain the crop and record the failed disposition.
     """
-    payload = json.dumps(
-        {
-            "model": model,
-            "prompt": CORRUPT_MATH_PROMPT,
-            "images": [base64.b64encode(png_bytes).decode()],
-            "stream": False,
-            "keep_alive": keep_alive,
-            "options": {"temperature": 0, "num_ctx": 8192},
-        }
-    ).encode()
-    req = urllib.request.Request(
-        ollama_endpoint(host, "/api/generate")[0],
-        data=payload,
-        headers={"Content-Type": "application/json"},
+    raw = ollama_generate(
+        png_bytes,
+        CORRUPT_MATH_PROMPT,
+        model=model,
+        host=host,
+        timeout=timeout,
+        keep_alive=keep_alive,
+        deadline_label_prefix="math OCR",
+        error_log_prefix="math OCR call failed",
+        log=logger,
+        deadline_runner=call_with_total_deadline,
     )
-    # GH-976: unredirected, so a cross-origin 30x does not forward the credentials.
-    for _name, _value in urllib_auth_headers(host).items():
-        req.add_unredirected_header(_name, _value)
-    try:
-
-        def _call() -> object:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read().decode())
-
-        # GH-968: urlopen's timeout is per socket op, not total.
-        body = call_with_total_deadline(
-            _call, timeout, label=f"math OCR {safe_host_label(host)}/api/generate ({model})"
-        )
-    except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
-        logger.warning("math OCR call failed: %s", exc)
-        return ""
-    return clean_latex(body.get("response", ""))
+    return clean_latex(raw)
 
 
 _THINK_BLOCK = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
@@ -492,7 +463,7 @@ def recover_math_regions(
             fitz.Rect(group.crop_rect)
             if group.crop_rect is not None
             else fitz.Rect(group.rect)
-            + (-_REGION_PAD_PT, -_REGION_PAD_PT, _REGION_PAD_PT, _REGION_PAD_PT)
+            + (-DISPLAY_PAD_PT, -DISPLAY_PAD_PT, DISPLAY_PAD_PT, DISPLAY_PAD_PT)
         )
         try:
             pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=crop)

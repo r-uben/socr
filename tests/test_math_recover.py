@@ -755,3 +755,106 @@ def test_shipping_two_pages_guard_holds_and_valid_control_ships(tmp_path: Path):
     assert final_md.index(_PAGE_ONE_PROSE) < markers[1].start() < final_md.index(_PAGE_TWO_PROSE)
     assert "P(A) = 1" in final_md[markers[1].start() :]
     assert result.markdown == final_md
+
+
+def test_shared_ollama_vlm_client_preserves_prompts_payload_and_error_labels(
+    tmp_path: Path, monkeypatch, caplog
+):
+    """W1-04: both math VLM callers share vlm_client transport while keeping distinct
+    prompts, deadline labels, error log labels, and clean_latex normalization."""
+    import logging
+    import urllib.error
+    import urllib.request
+
+    from socr.math import equation_latex, vlm_client
+
+    seen_payloads: list[dict] = []
+
+    class _Resp:
+        def __init__(self, text: str) -> None:
+            self._text = text
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self) -> bytes:
+            return json.dumps({"response": self._text}).encode()
+
+    def _fake_urlopen(req, timeout=None):
+        seen_payloads.append(json.loads(req.data.decode()))
+        return _Resp("```latex\n$$x = 1$$\n```")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+
+    crop = tmp_path / "eq.png"
+    crop.write_bytes(b"png-crop")
+
+    assert recover_module.latex_for_image(b"png-img", host="http://127.0.0.1:11434") == "x = 1"
+    assert equation_latex.latex_for_crop(crop, host="http://127.0.0.1:11434") == "x = 1"
+
+    assert len(seen_payloads) == 2
+    assert seen_payloads[0]["prompt"] == recover_module.CORRUPT_MATH_PROMPT
+    assert seen_payloads[1]["prompt"] == equation_latex.EQUATION_LATEX_PROMPT
+    for payload in seen_payloads:
+        assert payload["model"] == vlm_client.DEFAULT_MODEL
+        assert payload["stream"] is False
+        assert payload["keep_alive"] == "30m"
+        assert payload["options"] == {"temperature": 0, "num_ctx": 8192}
+
+    def _fail_urlopen(req, timeout=None):
+        raise urllib.error.URLError("down")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fail_urlopen)
+    with caplog.at_level(logging.WARNING):
+        assert recover_module.latex_for_image(b"png-img", host="http://127.0.0.1:11434") == ""
+        assert equation_latex.latex_for_crop(crop, host="http://127.0.0.1:11434") == ""
+
+    assert "math OCR call failed:" in caplog.text
+    assert "equation LaTeX engine call failed:" in caplog.text
+
+
+def test_dead_sidecar_header_deleted_and_unresolved_math_folded():
+    from socr.math import accounting, equation_latex
+
+    assert not hasattr(equation_latex, "EQUATION_SIDECAR_FAILED_HEADER")
+    assert not hasattr(accounting, "_unresolved_math_detail")
+
+    assert (
+        accounting.unresolved_math_detail(
+            has_unmapped_math_glyphs=False, evidence=None, text="", bullets_only=True
+        )
+        is None
+    )
+    bullet_detail = accounting.unresolved_math_detail(
+        has_unmapped_math_glyphs=True, evidence=None, text="•", bullets_only=True
+    )
+    assert bullet_detail is not None
+    assert bullet_detail.bullets_only is True
+    assert "bullet or dingbat" in bullet_detail.detail
+
+
+def test_latex_for_crop_and_latex_for_image_monkeypatch_seams_stay_live(tmp_path: Path):
+    from socr.math import equation_latex
+
+    crop = tmp_path / "c.png"
+    crop.write_bytes(b"png")
+
+    with patch("socr.math.equation_latex.latex_for_crop", return_value="a = b") as mock_crop:
+        res = equation_latex.process_equation_region(0, 1, str(crop), "a = b")
+    mock_crop.assert_called_once()
+    assert res.validation_ok is True
+    assert res.raw_latex == "a = b"
+
+    # Injected ocr callback on latex_for_crop bypasses vlm_client transport
+    called_ocr: list[bytes] = []
+    assert (
+        equation_latex.latex_for_crop(
+            crop,
+            ocr=lambda png, **kw: called_ocr.append(png) or "c = d",
+        )
+        == "c = d"
+    )
+    assert called_ocr == [b"png"]
