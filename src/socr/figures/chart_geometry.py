@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import logging
 import math
-import types
 from dataclasses import dataclass
 
 from socr.figures.chart_data import _key_atoms
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("socr.figures.chart_reader")
 
 #: A key's atoms are split on the range dash, exactly as Stage 0 splits a
 #: column key, so a derived bin label and a withheld one are the same string.
@@ -819,13 +818,3 @@ def read_bins(frame: Frame, rows: list[WordRow], marks: list[Mark], residual: fl
     for i, c in enumerate(centres):
         out.append(Bin(label=_join_atoms(atoms[i]), centre=c, lo=edges[i], hi=edges[i + 1]))
     return out
-
-
-class _ReexportFacadeModule(types.ModuleType):
-    """Module subclass that mirrors attribute monkeypatches onto owning submodules."""
-
-    def __setattr__(self, name: str, value: object) -> None:
-        super().__setattr__(name, value)
-        for mod in self.__dict__.get("_reexport_sources", ()):
-            if name in vars(mod):
-                setattr(mod, name, value)

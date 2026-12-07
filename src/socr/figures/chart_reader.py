@@ -57,15 +57,8 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
-
-from socr.figures import (
-    chart_axes_legend as _chart_axes_legend,
-    chart_geometry as _chart_geometry,
-    chart_series as _chart_series,
-)
 
 from socr.figures.chart_axes_legend import (
     _NUM_RE as _NUM_RE,
@@ -710,7 +703,3 @@ def crop_digest(page, bbox, dpi: int) -> tuple[str, int, tuple[float, float, flo
     except Exception as exc:  # pragma: no cover - defensive
         logger.debug("chart_reader: crop digest failed: %s", exc)
         return "", dpi, clip
-
-
-_reexport_sources = (_chart_geometry, _chart_axes_legend, _chart_series)
-sys.modules[__name__].__class__ = _chart_geometry._ReexportFacadeModule

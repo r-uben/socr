@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 from socr.figures.chart_geometry import Bin, Frame, Mark, WordRow
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("socr.figures.chart_reader")
 
 #: Drawing styles a series can be drawn in.
 SOLID_FILL = "solid_fill"

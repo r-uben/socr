@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from dataclasses import dataclass
 
 from socr.figures.chart_axes_legend import DASHED_STROKE, SOLID_FILL, YCalibration
 from socr.figures.chart_geometry import Bin, Frame, Mark, _resting_bars
+
+logger = logging.getLogger("socr.figures.chart_reader")
 
 #: Cell statuses.
 INTEGER = "integer"

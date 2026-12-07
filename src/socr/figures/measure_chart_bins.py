@@ -150,9 +150,11 @@ def _run(targets: list[Path]) -> dict:
 
 def _instrument(page, boxes, measurements: list[Measurement], absorbed: Counter) -> None:
     """Run one page, observing every bin-row selection and every absorbed line."""
+    from socr.figures import chart_geometry as cg
     from socr.figures import chart_reader as cr
 
-    read_bins, aligned = cr.read_bins, cr._aligned
+    read_bins, aligned = cg.read_bins, cg._aligned
+    cr_read_bins, cr_aligned = cr.read_bins, cr._aligned
 
     def watched_bins(frame, rows, marks, residual):
         for m in measurements:
@@ -170,11 +172,13 @@ def _instrument(page, boxes, measurements: list[Measurement], absorbed: Counter)
             absorbed["multi_token_column"] += any(" " in fragment for fragment in out)
         return out
 
+    cg.read_bins, cg._aligned = watched_bins, watched_aligned
     cr.read_bins, cr._aligned = watched_bins, watched_aligned
     try:
         read_chart_page(page, boxes, page_num=1, source_checksum="measurement")
     finally:
-        cr.read_bins, cr._aligned = read_bins, aligned
+        cg.read_bins, cg._aligned = read_bins, aligned
+        cr.read_bins, cr._aligned = cr_read_bins, cr_aligned
 
 
 def main() -> int:
