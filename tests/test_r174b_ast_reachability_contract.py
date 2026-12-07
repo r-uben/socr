@@ -13,7 +13,8 @@ import ast
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-ORCHESTRATOR_PATH = REPO_ROOT / "src/socr/pipeline/orchestrator.py"
+PIPELINE_DIR = REPO_ROOT / "src/socr/pipeline"
+ORCHESTRATOR_PATH = PIPELINE_DIR / "orchestrator.py"
 
 LEGACY_13_METHODS = frozenset(
     {
@@ -122,6 +123,36 @@ def _get_unified_pipeline_ast():
     raise AssertionError("UnifiedPipeline class not found in orchestrator.py")
 
 
+def _get_unified_pipeline_methods() -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
+    """Collect real method ASTs on ``UnifiedPipeline`` and all its pipeline mixin bases.
+
+    Iterates each class's direct body (excluding ``if TYPE_CHECKING:`` stub blocks) across
+    every ``src/socr/pipeline/*.py`` module so extracted lane/artifact mixins remain fully
+    covered by reachability and dead-config guards.
+    """
+    cls_node, _ = _get_unified_pipeline_ast()
+    base_names = {base.id for base in cls_node.bases if isinstance(base, ast.Name)}
+
+    classes_by_name: dict[str, ast.ClassDef] = {"UnifiedPipeline": cls_node}
+    for py_path in sorted(PIPELINE_DIR.rglob("*.py")):
+        if py_path == ORCHESTRATOR_PATH:
+            continue
+        mod_tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+        for node in mod_tree.body:
+            if isinstance(node, ast.ClassDef) and node.name in base_names:
+                classes_by_name[node.name] = node
+
+    missing_bases = base_names - set(classes_by_name)
+    assert not missing_bases, f"UnifiedPipeline mixin bases not found: {sorted(missing_bases)}"
+
+    methods: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    for owner in classes_by_name.values():
+        for item in owner.body:
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                methods[item.name] = item
+    return methods
+
+
 def _legacy_module_name(value: str) -> str | None:
     """Return the deleted module name represented by an import target."""
     targets = {
@@ -146,12 +177,7 @@ class TestUnifiedPipelineASTReachability:
         - No routing conditional reads config.agentic or multi_engine.
         - _sparse_page_ok is reachable through the bound-method-aware graph from process().
         """
-        cls_node, _ = _get_unified_pipeline_ast()
-        methods = {
-            item.name: item
-            for item in cls_node.body
-            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
-        }
+        methods = _get_unified_pipeline_methods()
 
         # 1. Assert all 13 legacy methods are absent
         present_legacy_methods = LEGACY_13_METHODS & set(methods.keys())
@@ -221,12 +247,7 @@ class TestUnifiedPipelineASTReachability:
 
     def test_agentic_processing_methods_read_no_dead_config_fields(self):
         """Prove that no agentic processing method reads any of the 6 dead config fields."""
-        cls_node, _ = _get_unified_pipeline_ast()
-        methods = {
-            item.name: item
-            for item in cls_node.body
-            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
-        }
+        methods = _get_unified_pipeline_methods()
 
         call_graph = {name: set() for name in methods}
         field_reads = {name: set() for name in methods}

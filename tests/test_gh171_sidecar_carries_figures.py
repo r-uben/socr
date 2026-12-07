@@ -140,12 +140,11 @@ def test_the_reflush_happens_after_the_figure_phase() -> None:
     """
     import ast
 
-    src = Path(__file__).resolve().parents[1] / "src" / "socr" / "pipeline" / "orchestrator.py"
-    tree = ast.parse(src.read_text())
-
+    pipeline_dir = Path(__file__).resolve().parents[1] / "src" / "socr" / "pipeline"
     calls = [
         node
-        for node in ast.walk(tree)
+        for path in sorted(pipeline_dir.rglob("*.py"))
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
         and node.func.attr == "_flush_page_sidecar"
@@ -171,12 +170,11 @@ def test_every_terminal_flush_carries_the_figures() -> None:
     """
     import ast
 
-    src = Path(__file__).resolve().parents[1] / "src" / "socr" / "pipeline" / "orchestrator.py"
-    tree = ast.parse(src.read_text())
-
+    pipeline_dir = Path(__file__).resolve().parents[1] / "src" / "socr" / "pipeline"
     calls = [
         node
-        for node in ast.walk(tree)
+        for path in sorted(pipeline_dir.rglob("*.py"))
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
         and node.func.attr == "_flush_page_sidecar"

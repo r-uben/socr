@@ -280,6 +280,16 @@ def test_no_socr_module_imports_refinalize() -> None:
     )
 
 
+def test_pipeline_does_not_import_cli() -> None:
+    offenders = []
+    for path in (SRC / "pipeline").rglob("*.py"):
+        rel = path.relative_to(SRC).as_posix()
+        for lineno, mod, names in _collect_imports(path.read_text(), rel):
+            if _targets_package("cli", mod, names):
+                offenders.append(f"{rel}:{lineno} imports {mod}")
+    assert not offenders, "\n".join(offenders)
+
+
 def test_preflight_does_not_import_cli() -> None:
     """``socr.preflight`` is invoked by ``socr.cli``, never the reverse."""
     path = SRC / "preflight.py"
@@ -632,3 +642,312 @@ def test_tables_trust_has_no_duplicate_ladder_kind_literals() -> None:
         and node.value in forbidden
     ]
     assert not found, f"Duplicate ladder-kind string literals in core/tables_trust.py: {found}"
+
+
+@pytest.mark.parametrize("rel", ["core/verdict.py", "core/marks.py"])
+def test_page_consumers_do_not_import_manifest(rel: str) -> None:
+    offenders = [
+        (lineno, mod, names)
+        for lineno, mod, names in _collect_imports((SRC / rel).read_text(), rel)
+        if mod == "socr.core.manifest" or (mod == "socr.core" and "manifest" in names)
+    ]
+    assert not offenders, f"{rel} imports manifest: {offenders}"
+
+
+# --- W3-02: core/manifest.py split ----------------------------------------------------
+
+_MANIFEST_SPLIT_MODULES = (
+    "disposition",
+    "manifest_ledger",
+    "structure_selection",
+    "credential_admission",
+    "prose_floor",
+    "finalization",
+)
+_TESTS = pathlib.Path(__file__).resolve().parent
+
+
+def _own_top_level_names(tree: ast.Module) -> set[str]:
+    """Names a module defines itself at top level (defs, classes, assignments)."""
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            names.add(node.name)
+        elif isinstance(node, ast.Assign):
+            names.update(t.id for t in node.targets if isinstance(t, ast.Name))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names.add(node.target.id)
+    return names
+
+
+def _module_scope_imports(tree: ast.Module) -> set[str]:
+    """Modules imported outside any function: these run when the module is imported."""
+    found: set[str] = set()
+
+    def visit(owner: ast.AST) -> None:
+        for node in ast.iter_child_nodes(owner):
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                continue
+            if isinstance(node, ast.Import):
+                found.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                found.add(node.module)
+                found.update(f"{node.module}.{alias.name}" for alias in node.names)
+            visit(node)
+
+    visit(tree)
+    return found
+
+
+def _names_rebound_on_manifest(source: str) -> set[str]:
+    """Attributes of ``socr.core.manifest`` a test file rebinds (patch, setattr, assignment)."""
+    tree = ast.parse(source)
+    aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            aliases.update(
+                a.asname for a in node.names if a.name == "socr.core.manifest" and a.asname
+            )
+        elif isinstance(node, ast.ImportFrom) and node.module == "socr.core":
+            aliases.update(a.asname or a.name for a in node.names if a.name == "manifest")
+
+    def is_manifest(expr: ast.expr) -> bool:
+        if isinstance(expr, ast.Name):
+            return expr.id in aliases
+        return isinstance(expr, ast.Attribute) and ast.unparse(expr) == "socr.core.manifest"
+
+    prefix = "socr.core.manifest."
+    rebinders = {"setattr", "delattr", "patch", "_patch", "object"}
+    rebound: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            if ast.unparse(node.func).rsplit(".", 1)[-1] not in rebinders:
+                continue
+            args = node.args
+            if args and isinstance(args[0], ast.Constant) and isinstance(args[0].value, str):
+                if args[0].value.startswith(prefix):
+                    rebound.add(args[0].value[len(prefix) :].split(".")[0])
+            elif len(args) >= 2 and is_manifest(args[0]) and isinstance(args[1], ast.Constant):
+                rebound.add(str(args[1].value))
+        elif isinstance(node, ast.Assign | ast.AugAssign):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            rebound.update(
+                t.attr for t in targets if isinstance(t, ast.Attribute) and is_manifest(t.value)
+            )
+    return rebound
+
+
+@pytest.mark.parametrize("name", _MANIFEST_SPLIT_MODULES)
+def test_w3_02_manifest_reexports_every_name_of_a_split_module(name: str) -> None:
+    """``socr.core.manifest.X`` stays the same object as the definition that moved."""
+    import importlib
+
+    manifest = importlib.import_module("socr.core.manifest")
+    module = importlib.import_module(f"socr.core.{name}")
+    own = _own_top_level_names(ast.parse((SRC / "core" / f"{name}.py").read_text()))
+    assert own, f"core/{name}.py defines nothing"
+    own.discard("logger")  # each module has its own binding of the one shared logger
+    drifted = sorted(n for n in own if getattr(manifest, n, None) is not getattr(module, n))
+    assert not drifted, f"socr.core.manifest does not re-export from core/{name}.py: {drifted}"
+    assert module.logger.name == "socr.core.manifest" if hasattr(module, "logger") else True
+
+
+@pytest.mark.parametrize("name", _MANIFEST_SPLIT_MODULES)
+def test_w3_02_split_module_does_not_import_the_facade(name: str) -> None:
+    """The facade sits on top. A split module importing it at import time is a cycle."""
+    imports = _module_scope_imports(ast.parse((SRC / "core" / f"{name}.py").read_text()))
+    assert "socr.core.manifest" not in imports, f"core/{name}.py imports socr.core.manifest"
+
+
+@pytest.mark.parametrize("name", (*_MANIFEST_SPLIT_MODULES, "manifest"))
+def test_w3_02_split_module_imports_first_in_a_fresh_interpreter(name: str) -> None:
+    """No entry order may hit a half-initialised sibling."""
+    import os
+    import subprocess
+    import sys
+
+    env = {**os.environ, "PYTHONPATH": str(SRC.parent)}
+    done = subprocess.run(
+        [sys.executable, "-c", f"import socr.core.{name}"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr[-2000:]
+
+
+def test_w3_02_names_tests_rebind_on_manifest_have_no_reader_in_a_split_module() -> None:
+    """A test that patches ``socr.core.manifest.X`` changes the facade's global only.
+
+    A function that reads ``X`` and lives in a split module would keep calling the real
+    ``X``: the patch goes inert and the test passes without testing anything. Until those
+    tests are repointed, every reader of such a name stays in ``manifest.py``.
+    """
+    rebound: set[str] = set()
+    for path in sorted(_TESTS.rglob("*.py")):
+        source = path.read_text()
+        if "manifest" in source:
+            rebound |= _names_rebound_on_manifest(source)
+    assert "finalized_page_records" in rebound, "the scan found none of the known patches"
+
+    readers: dict[str, list[str]] = {}
+    for name in _MANIFEST_SPLIT_MODULES:
+        tree = ast.parse((SRC / "core" / f"{name}.py").read_text())
+        for fn in tree.body:
+            if not isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef):
+                continue
+            read = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name)} & rebound
+            if read:
+                readers[f"core/{name}.py::{fn.name}"] = sorted(read)
+    assert not readers, f"readers of names that tests patch on socr.core.manifest: {readers}"
+
+
+# --- W3-04: core/born_digital.py split -----------------------------------------------
+
+_BORN_DIGITAL_SPLIT_MODULES = (
+    "pdf_rotation",
+    "native_aligned_runs",
+    "native_links",
+    "native_math_signals",
+    "prior_ocr_layer",
+    "native_extraction",
+)
+
+
+def _names_rebound_on_born_digital(source: str) -> set[str]:
+    """Attributes of ``socr.core.born_digital`` a test file rebinds (patch, setattr, assign)."""
+    tree = ast.parse(source)
+    aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            aliases.update(
+                a.asname for a in node.names if a.name == "socr.core.born_digital" and a.asname
+            )
+        elif isinstance(node, ast.ImportFrom) and node.module == "socr.core":
+            aliases.update(a.asname or a.name for a in node.names if a.name == "born_digital")
+
+    def is_born_digital(expr: ast.expr) -> bool:
+        if isinstance(expr, ast.Name):
+            return expr.id in aliases
+        return isinstance(expr, ast.Attribute) and ast.unparse(expr) == "socr.core.born_digital"
+
+    prefix = "socr.core.born_digital."
+    rebinders = {"setattr", "delattr", "patch", "_patch", "object"}
+    rebound: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            if ast.unparse(node.func).rsplit(".", 1)[-1] not in rebinders:
+                continue
+            args = node.args
+            if args and isinstance(args[0], ast.Constant) and isinstance(args[0].value, str):
+                if args[0].value.startswith(prefix):
+                    rebound.add(args[0].value[len(prefix) :].split(".")[0])
+            elif len(args) >= 2 and is_born_digital(args[0]) and isinstance(args[1], ast.Constant):
+                rebound.add(str(args[1].value))
+        elif isinstance(node, ast.Assign | ast.AugAssign):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            rebound.update(
+                t.attr for t in targets if isinstance(t, ast.Attribute) and is_born_digital(t.value)
+            )
+    return rebound
+
+
+@pytest.mark.parametrize("name", _BORN_DIGITAL_SPLIT_MODULES)
+def test_w3_04_born_digital_reexports_every_name_of_a_split_module(name: str) -> None:
+    """``socr.core.born_digital.X`` stays the same object as the definition that moved."""
+    import importlib
+
+    born_digital = importlib.import_module("socr.core.born_digital")
+    module = importlib.import_module(f"socr.core.{name}")
+    own = _own_top_level_names(ast.parse((SRC / "core" / f"{name}.py").read_text()))
+    assert own, f"core/{name}.py defines nothing"
+    own.discard("logger")  # each module binds the one shared logger name
+    drifted = sorted(n for n in own if getattr(born_digital, n, None) is not getattr(module, n))
+    assert not drifted, f"socr.core.born_digital does not re-export from core/{name}.py: {drifted}"
+    assert module.logger.name == "socr.core.born_digital" if hasattr(module, "logger") else True
+
+
+def test_w3_04_born_digital_preserves_stdlib_facade_namespace() -> None:
+    """Historical regression tests exec ``origin/main`` helpers against ``vars(born_digital)``.
+
+    ``tests/test_gh592_scoped_positional_emission.py`` and
+    ``tests/test_gh706_section_heading_boundary.py`` compile older functions against
+    ``dict(vars(socr.core.born_digital))``; keep the stdlib bindings that used to live
+    in ``born_digital.py`` explicitly re-exported on the facade.
+    """
+    import collections
+    import importlib
+    import math
+    import statistics
+    import unicodedata
+
+    born_digital = importlib.import_module("socr.core.born_digital")
+    expected = {
+        "math": math,
+        "statistics": statistics,
+        "unicodedata": unicodedata,
+        "Counter": collections.Counter,
+    }
+    missing = [
+        name for name, obj in expected.items() if getattr(born_digital, name, None) is not obj
+    ]
+    assert not missing, f"socr.core.born_digital missing stdlib facade re-exports: {missing}"
+
+
+@pytest.mark.parametrize("name", _BORN_DIGITAL_SPLIT_MODULES)
+def test_w3_04_split_module_does_not_import_the_facade(name: str) -> None:
+    """The facade sits on top. A split module importing it at import time is a cycle."""
+    imports = _module_scope_imports(ast.parse((SRC / "core" / f"{name}.py").read_text()))
+    assert "socr.core.born_digital" not in imports, f"core/{name}.py imports socr.core.born_digital"
+
+
+@pytest.mark.parametrize("name", (*_BORN_DIGITAL_SPLIT_MODULES, "born_digital"))
+def test_w3_04_split_module_imports_first_in_a_fresh_interpreter(name: str) -> None:
+    """No entry order may hit a half-initialised sibling."""
+    import os
+    import subprocess
+    import sys
+
+    env = {**os.environ, "PYTHONPATH": str(SRC.parent)}
+    done = subprocess.run(
+        [sys.executable, "-c", f"import socr.core.{name}"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr[-2000:]
+
+
+def test_w3_04_names_tests_rebind_on_born_digital_have_no_reader_in_a_split_module() -> None:
+    """A test that patches ``socr.core.born_digital.X`` changes the facade's global only.
+
+    A function or method that reads ``X`` and lives in a split module would keep calling
+    the real ``X``: the patch goes inert and the test can pass without testing anything.
+    Until those tests are repointed, every reader of such a name stays in
+    ``born_digital.py`` (and ``test_gh310_rotation_fail_open.py`` patches
+    ``socr.core.pdf_rotation.dominant_text_direction`` directly).
+    """
+    rebound: set[str] = set()
+    for path in sorted(_TESTS.rglob("*.py")):
+        source = path.read_text()
+        if "born_digital" in source:
+            rebound |= _names_rebound_on_born_digital(source)
+    assert "_word_char_spans" in rebound, "the scan found none of the known patches"
+
+    readers: dict[str, list[str]] = {}
+    for name in _BORN_DIGITAL_SPLIT_MODULES:
+        tree = ast.parse((SRC / "core" / f"{name}.py").read_text())
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                read = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)} & rebound
+                if read:
+                    readers[f"core/{name}.py::{node.name}"] = sorted(read)
+            elif isinstance(node, ast.ClassDef):
+                for item in node.body:
+                    if isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef):
+                        read = {n.id for n in ast.walk(item) if isinstance(n, ast.Name)} & rebound
+                        if read:
+                            readers[f"core/{name}.py::{node.name}.{item.name}"] = sorted(read)
+    assert not readers, f"readers of names that tests patch on socr.core.born_digital: {readers}"

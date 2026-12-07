@@ -153,12 +153,14 @@ def test_a_write_failure_leaves_output_path_empty_rather_than_lying(tmp_path: Pa
 
     import socr.pipeline.orchestrator as orch
 
-    original = orch.UnifiedPipeline._write_document_failed_mark
+    # The method is inherited from ``PageArtifactsMixin``: assigning the original back
+    # would leave a second definition on ``UnifiedPipeline`` for every later test, so
+    # the override is deleted instead.
     try:
         orch.UnifiedPipeline._write_document_failed_mark = lambda self, *a, **k: False
         result = pipeline.process(pdf, output_dir=out_dir)
     finally:
-        orch.UnifiedPipeline._write_document_failed_mark = original
+        del orch.UnifiedPipeline._write_document_failed_mark
 
     assert result.status is DocumentStatus.ERROR, "the refusal itself stopped working"
     meta = _doc_metadata(out_dir)
@@ -572,8 +574,9 @@ def test_the_failure_record_is_written_before_the_stub(tmp_path: Path) -> None:
         orch.UnifiedPipeline._write_document_failed_mark = spy_mark
         pipeline.process(pdf, output_dir=out_dir)
     finally:
-        orch.UnifiedPipeline._write_metadata = real_meta
-        orch.UnifiedPipeline._write_document_failed_mark = real_mark
+        # Inherited from ``PageArtifactsMixin``: delete the overrides, do not re-assign.
+        del orch.UnifiedPipeline._write_metadata
+        del orch.UnifiedPipeline._write_document_failed_mark
 
     assert order[:2] == ["metadata", "mark"], (
         f"the stub is written before its failure record: {order}"

@@ -391,24 +391,20 @@ def _run_fingerprint_for(config: PipelineConfig) -> str:
 
 class TestReaderAdjudicatorRoleSeparation:
     def test_kimi_only_reachable_still_reports_no_reader_available(self):
-        from socr.pipeline.orchestrator import UnifiedPipeline
+        from socr.preflight import check_table_judge
 
-        pipeline = UnifiedPipeline(_config_ladder_on())
+        config = _config_ladder_on()
+        available = {config.table_judge_adjudicator_model}
         with (
             patch(
-                "socr.pipeline.orchestrator.table_judge_ollama_rung_reachable", return_value=False
+                "socr.preflight.table_judge_ollama_rung_reachable",
+                side_effect=lambda model, host: model in available,
             ),
-            # The orchestrator imports the gemini probe under this alias; the
-            # tests-1 draft patched a name that does not exist there, which
-            # would have silently probed the real binary.
-            patch(
-                "socr.pipeline.orchestrator.table_judge_gemini_rung_reachable", return_value=False
-            ),
-            patch(
-                "socr.pipeline.orchestrator.table_judge_adjudicator_reachable", return_value=True
-            ),
+            patch("socr.preflight.gemini_rung_reachable", return_value=False),
         ):
-            assert pipeline._any_table_judge_reader_reachable() is False
+            assert check_table_judge(config).missing
+            available.add(config.table_judge_rung1_model)
+            assert not check_table_judge(config).missing
 
     def test_the_adjudicator_is_never_counted_as_a_reader_rung_kind(self):
         from socr.judge.table_verdict import (

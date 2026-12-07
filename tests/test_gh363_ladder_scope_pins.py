@@ -24,20 +24,34 @@ PLAN = (
 )
 
 
-def _enclosing_functions(tree: ast.AST, predicate) -> set[str]:
+def _enclosing_call_sites(
+    module: str, tree: ast.AST, predicate
+) -> set[tuple[str, tuple[str, ...], tuple[str, ...]]]:
+    """Return ``(module, class_chain, func_chain)`` for every matching AST node.
+
+    Chains are ordered outermost-to-innermost so a call inside a nested closure
+    carries its full enclosing method, class, and module rather than only a bare
+    function name.
+    """
     parents: dict[ast.AST, ast.AST] = {}
     for node in ast.walk(tree):
         for child in ast.iter_child_nodes(node):
             parents[child] = node
 
-    found: set[str] = set()
+    found: set[tuple[str, tuple[str, ...], tuple[str, ...]]] = set()
     for node in ast.walk(tree):
         if not predicate(node):
             continue
-        fn: ast.AST = node
-        while fn in parents and not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            fn = parents[fn]
-        found.add(getattr(fn, "name", "<module>"))
+        classes: list[str] = []
+        funcs: list[str] = []
+        cur: ast.AST = node
+        while cur in parents:
+            cur = parents[cur]
+            if isinstance(cur, ast.ClassDef):
+                classes.append(cur.name)
+            elif isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                funcs.append(cur.name)
+        found.add((module, tuple(reversed(classes)), tuple(reversed(funcs))))
     return found
 
 
@@ -48,21 +62,34 @@ def test_the_table_judge_gate_is_agentic_only() -> None:
     becomes false and #317's native-unwitnessed hole changes shape -- either way
     the record must not keep asserting the old scope.
     """
-    tree = ast.parse((SRC / "pipeline" / "orchestrator.py").read_text())
-
-    callers = _enclosing_functions(
-        tree,
-        lambda n: (
-            isinstance(n, ast.Call)
-            and isinstance(n.func, ast.Attribute)
-            and n.func.attr == "_run_table_judge_gate"
-        ),
-    )
+    pipeline_dir = SRC / "pipeline"
+    callers: set[tuple[str, tuple[str, ...], tuple[str, ...]]] = set()
+    for path in sorted(pipeline_dir.rglob("*.py")):
+        module = path.relative_to(pipeline_dir).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        callers |= _enclosing_call_sites(
+            module,
+            tree,
+            lambda n: (
+                isinstance(n, ast.Call)
+                and isinstance(n.func, ast.Attribute)
+                and n.func.attr == "_run_table_judge_gate"
+            ),
+        )
     # #1361: the paid-reading-after-withhold lane re-runs the gate on its candidate reading through
-    # ``_judge_paid_reading_tables``, a closure DEFINED INSIDE ``_phase_agentic`` and handed to the
-    # lane by it. Still one agentic path and no non-agentic caller, which is the claim; the
-    # closure is the second enclosing function only because this AST walk names the nearest def.
-    assert callers == {"_phase_agentic", "_judge_paid_reading_tables"}, (
+    # ``_judge_paid_reading_tables``, a closure DEFINED INSIDE ``UnifiedPipeline._phase_agentic``
+    # and handed to the lane by it. Identifying callers by ``(module, class_chain, func_chain)``
+    # across the whole ``pipeline`` package ensures neither site can be satisfied by an unrelated
+    # function sharing the same bare name in another module or outside ``UnifiedPipeline``.
+    expected = {
+        ("orchestrator.py", ("UnifiedPipeline",), ("_phase_agentic",)),
+        (
+            "orchestrator.py",
+            ("UnifiedPipeline",),
+            ("_phase_agentic", "_judge_paid_reading_tables"),
+        ),
+    }
+    assert callers == expected, (
         f"the table judge gate is no longer agentic-only; called from {sorted(callers)}"
     )
 

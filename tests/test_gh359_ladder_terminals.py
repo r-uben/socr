@@ -189,8 +189,8 @@ def _process(
 
     ``reading`` is the stub model's whole-page reading (default: the table alone).
 
-    ``isolate_mechanical=True`` (default) stubs the GH-273 detector to
-    False so rulings 1-4/6-7 cannot be confounded by bind() on the
+    ``isolate_mechanical=True`` (default) makes binding evidence abstain
+    so rulings 1-4/6-7 cannot be confounded by bind() on the
     fixture. Ruling 5 turns this off and patches ``bind()`` itself.
     """
     patches = [
@@ -204,14 +204,8 @@ def _process(
     if rungs is not None:
         patches.append(patch.object(pipeline, "_build_table_judge_rungs", return_value=rungs))
     if isolate_mechanical:
-        patches.append(
-            patch.object(pipeline, "_binding_contradiction_for_witness", return_value=None)
-        )
-        # GH-575 made the binding EVIDENCE load-bearing in its own right (a
-        # CONTRADICT is now a terminal, not just a clamp), so isolating the
-        # clamp alone no longer isolates bind() from these rulings: the ruled
-        # PDF's native geometry contradicts the emitted grid, which would end
-        # every rejection UNVERIFIED before the readers' verdict mattered.
+        # The fixture's native geometry contradicts the emitted grid. Let the
+        # readers determine the terminal unless this test exercises binding.
         patches.append(
             patch.object(
                 pipeline,
@@ -423,6 +417,7 @@ class TestRuling5MechanicalUnverified:
         assert _unverified(result_neutral.error) is False
         assert _unverified(result_shift.error) is True
         assert _rejected(result_shift.error) is False
+        assert result_shift.status != DocumentStatus.SUCCESS
 
 
 # ---------------------------------------------------------------------------
@@ -459,7 +454,6 @@ class TestRuling6ChokePoint:
                 patch.object(
                     pipeline, "_build_table_judge_rungs", return_value=[_QueueRung([_fail()])]
                 ),
-                patch.object(pipeline, "_binding_contradiction_for_witness", return_value=None),
                 patch.object(pipeline, "_run_table_judge_gate", return_value=None),
             ]
             if not assemble_backfill:
@@ -515,7 +509,6 @@ class TestRuling6ChokePoint:
             patch.object(
                 pipeline_skip, "_build_table_judge_rungs", return_value=[_QueueRung([_fail()])]
             ),
-            patch.object(pipeline_skip, "_binding_contradiction_for_witness", return_value=None),
             patch.object(pipeline_skip, "_run_table_judge_gate", return_value=None),
         ):
             result_skip = pipeline_skip.process(pdf_skip, tmp_path / "skip_out")
@@ -644,7 +637,6 @@ class TestAssembleWriterOfIncomplete:
                 "_build_table_judge_rungs",
                 return_value=[_QueueRung([_fail(), _fail()])],
             ),
-            patch.object(pipeline, "_binding_contradiction_for_witness", return_value=None),
             # GH-575: isolate bind() from the READERS' verdict here too, and
             # give the chain a blind adjudicator that disagrees -- that is the
             # only route from a reader rejection to a withhold.

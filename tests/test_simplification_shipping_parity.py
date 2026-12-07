@@ -207,3 +207,233 @@ def test_resume_replays_audit_spend_and_retry_latch(tmp_path, monkeypatch):
     replay = _run(pipeline(reprocess=True), pdf, out, calls, texts={1: text})
     assert calls == []
     assert_shipped(replay)
+
+
+# --- W4-02: orchestrator.py T0 split (_shared / assemble_buckets / run_identity / resume_policy) ---
+
+_SRC = Path(__file__).resolve().parents[1] / "src" / "socr"
+_T0_MODULES = ("_shared", "assemble_buckets", "run_identity", "resume_policy")
+_FACADE = "socr.pipeline.orchestrator"
+
+
+def _t0_tree(name: str):
+    import ast
+
+    return ast.parse((_SRC / "pipeline" / f"{name}.py").read_text())
+
+
+def _names_rebound_on_orchestrator(source: str) -> set[str]:
+    """Attributes of ``socr.pipeline.orchestrator`` a test file rebinds."""
+    import ast
+
+    tree = ast.parse(source)
+    aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            aliases.update(a.asname for a in node.names if a.name == _FACADE and a.asname)
+        elif isinstance(node, ast.ImportFrom) and node.module == "socr.pipeline":
+            aliases.update(a.asname or a.name for a in node.names if a.name == "orchestrator")
+
+    def is_facade(expr) -> bool:
+        if isinstance(expr, ast.Name):
+            return expr.id in aliases
+        return isinstance(expr, ast.Attribute) and ast.unparse(expr) == _FACADE
+
+    rebinders = {"setattr", "delattr", "patch", "_patch", "object"}
+    rebound: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            if ast.unparse(node.func).rsplit(".", 1)[-1] not in rebinders:
+                continue
+            args = node.args
+            if args and isinstance(args[0], ast.Constant) and isinstance(args[0].value, str):
+                # ``orchestrator.X`` rebinds the facade's global. ``orchestrator.X.attr``
+                # changes the object ``X`` itself, which every module that holds it sees.
+                rest = args[0].value[len(_FACADE) + 1 :]
+                if args[0].value.startswith(_FACADE + ".") and "." not in rest:
+                    rebound.add(rest)
+            elif len(args) >= 2 and is_facade(args[0]) and isinstance(args[1], ast.Constant):
+                rebound.add(str(args[1].value))
+        elif isinstance(node, ast.Assign | ast.AugAssign):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            rebound.update(
+                t.attr for t in targets if isinstance(t, ast.Attribute) and is_facade(t.value)
+            )
+    return rebound
+
+
+@pytest.mark.parametrize("name", _T0_MODULES)
+def test_w4_02_orchestrator_reexports_every_name_of_a_t0_module(name: str) -> None:
+    """``socr.pipeline.orchestrator.X`` stays the same object as the definition that moved."""
+    import importlib
+
+    from test_package_layering import _own_top_level_names
+
+    facade = importlib.import_module(_FACADE)
+    module = importlib.import_module(f"socr.pipeline.{name}")
+    own = _own_top_level_names(_t0_tree(name))
+    assert own, f"pipeline/{name}.py defines nothing"
+    missing = object()
+
+    def unwrapped(obj):
+        # conftest's autouse P6 guard wraps the two bucket helpers on the facade.
+        return getattr(obj, "__wrapped__", obj)
+
+    drifted = sorted(
+        n for n in own if unwrapped(getattr(facade, n, missing)) is not getattr(module, n)
+    )
+    assert not drifted, f"{_FACADE} does not re-export from pipeline/{name}.py: {drifted}"
+    if hasattr(module, "logger"):
+        assert module.logger.name == _FACADE
+
+
+@pytest.mark.parametrize("name", _T0_MODULES)
+def test_w4_02_t0_module_does_not_import_the_facade(name: str) -> None:
+    """The facade sits on top. A T0 module importing it at import time is a cycle."""
+    from test_package_layering import _module_scope_imports
+
+    imports = _module_scope_imports(_t0_tree(name))
+    assert _FACADE not in imports and "socr.pipeline.orchestrator" not in {
+        i.rsplit(".", 1)[0] for i in imports
+    }, f"pipeline/{name}.py imports the facade"
+    assert "socr.pipeline" not in imports, f"pipeline/{name}.py imports the package (the facade)"
+
+
+@pytest.mark.parametrize("name", (*_T0_MODULES, "orchestrator"))
+def test_w4_02_t0_module_imports_first_in_a_fresh_interpreter(name: str) -> None:
+    """No entry order may hit a half-initialised sibling."""
+    import os
+    import subprocess
+    import sys
+
+    env = {**os.environ, "PYTHONPATH": str(_SRC.parent)}
+    done = subprocess.run(
+        [sys.executable, "-c", f"import socr.pipeline.{name}"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr[-2000:]
+
+
+def test_w4_02_names_tests_rebind_on_orchestrator_have_no_reader_in_a_t0_module() -> None:
+    """A test that patches ``socr.pipeline.orchestrator.X`` changes the facade's global only.
+
+    A function that reads ``X`` and lives in a T0 module would keep reading the real ``X``:
+    the patch goes inert and the test passes without testing anything. So every reader of
+    such a name stays in ``orchestrator.py``: ``_socr_source_digest`` (reads and writes
+    ``_SOURCE_DIGEST_CACHE``), ``_pages_not_success`` (reads ``published_audit_passed``) and
+    ``_under_page_ladder_budget`` (reads ``console``).
+
+    (``_derive_disposition_buckets`` also stays, for a different reason: two tests parse
+    ``orchestrator.py`` for its definition.)
+    """
+    import ast
+
+    rebound: set[str] = set()
+    for path in sorted(Path(__file__).resolve().parent.rglob("*.py")):
+        source = path.read_text()
+        if "orchestrator" in source:
+            rebound |= _names_rebound_on_orchestrator(source)
+    known = {"_SOURCE_DIGEST_CACHE", "_resume_skippable", "_RESUME_REPLAYED", "route_page"}
+    assert known <= rebound, f"the scan missed known patches: {sorted(known - rebound)}"
+
+    readers: dict[str, list[str]] = {}
+    for name in _T0_MODULES:
+        for node in _t0_tree(name).body:
+            if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+                continue
+            read = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)} & rebound
+            read.discard(node.name)
+            if read:
+                readers[f"pipeline/{name}.py::{node.name}"] = sorted(read)
+    assert not readers, f"readers of names that tests patch on {_FACADE}: {readers}"
+
+
+class _FacadeCanary(Exception):
+    """Raised by a sentinel patched onto the facade; reaching it proves the patch is live."""
+
+
+def _raise_canary(*args, **kwargs):
+    raise _FacadeCanary
+
+
+@pytest.mark.parametrize(
+    "name", ["_manifest_versions", "_socr_source_digest", "_page_judge_prompt_digest"]
+)
+def test_w4_02_fingerprint_reads_the_facade_binding(monkeypatch, name: str) -> None:
+    """A raising sentinel on ``orchestrator.<name>`` reaches the real ``_run_fingerprint``."""
+    from socr.core.config import PipelineConfig
+    from socr.pipeline import orchestrator as orch
+
+    # A VLM page judge, so the fingerprint includes the page-judge prompt digest.
+    pipe = UnifiedPipeline(
+        PipelineConfig(
+            primary_engine=EngineType.QWEN,
+            local_engine=EngineType.QWEN,
+            enabled_engines=[EngineType.QWEN],
+        )
+    )
+    monkeypatch.setattr(pipe, "_resolve_judge_model", lambda *a, **k: "some-vlm-judge:1b")
+    pipe._run_fingerprint()  # the unpatched call works
+    monkeypatch.setattr(orch, name, _raise_canary)
+    with pytest.raises(_FacadeCanary):
+        pipe._run_fingerprint()
+
+
+def test_w4_02_resume_allowlist_reads_the_facade_binding(monkeypatch) -> None:
+    """Rebinding ``orchestrator._RESUME_REPLAYED`` changes what a resumed page replays."""
+    from socr.pipeline import orchestrator as orch
+
+    before = UnifiedPipeline.resume_restore_kinds()
+    assert PROVIDER_EMPTY_RESPONSE_KIND in before
+    monkeypatch.setattr(orch, "_RESUME_REPLAYED", {})
+    assert PROVIDER_EMPTY_RESPONSE_KIND not in UnifiedPipeline.resume_restore_kinds()
+
+
+def test_w4_02_source_digest_cache_reset_on_the_facade_is_live(monkeypatch) -> None:
+    """``orchestrator._SOURCE_DIGEST_CACHE = None`` still forces a recomputation."""
+    from socr.core import page_files
+    from socr.pipeline import orchestrator as orch
+
+    orch._socr_source_digest()  # the cache is filled
+    resets = []
+    real_reset = page_files.reset_source_digest_cache
+    monkeypatch.setattr(
+        page_files, "reset_source_digest_cache", lambda: (resets.append(1), real_reset())[1]
+    )
+    orch._socr_source_digest()
+    assert resets == [], "a filled cache must not recompute"
+    monkeypatch.setattr(orch, "_SOURCE_DIGEST_CACHE", None)
+    assert len(orch._socr_source_digest()) == 64
+    assert resets == [1], "the reset assigned on the facade was not seen by the reader"
+
+
+def test_w4_02_a_real_run_reads_the_facade_bindings(tmp_path: Path, monkeypatch) -> None:
+    """One real ``process()``: every patched module-level helper is called through the facade."""
+    from socr.pipeline import orchestrator as orch
+
+    called: set[str] = set()
+
+    def spy(name: str):
+        real = getattr(orch, name)
+
+        def wrapper(*args, **kwargs):
+            called.add(name)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(orch, name, wrapper)
+
+    names = (
+        "_resume_skippable",
+        "_derive_disposition_buckets",
+        "_derive_orthogonal_assemble_buckets",
+        "_pages_not_success",
+        "_PageStageClock",
+    )
+    for name in names:
+        spy(name)
+    pdf = _real_pdf(tmp_path, 1)
+    _run(_native_first_pipeline(1), pdf, tmp_path, [])
+    assert called == set(names), f"not read through the facade: {sorted(set(names) - called)}"
