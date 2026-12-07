@@ -334,9 +334,6 @@ class HeuristicsChecker:
                 count += 1
         return count
 
-    def _native_table_structure_failed(self, text: str) -> bool:
-        return self._native_table_structure_failure_reason(text) is not None
-
     def _native_table_structure_failure_reason(self, text: str) -> str | None:
         """Why a table page's native extraction lost the grid, if it did.
 
@@ -608,17 +605,6 @@ class HeuristicsChecker:
         # Control characters (except newlines/tabs)
         if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", text):
             issues.append("control chars")
-
-        # Mixed scripts that shouldn't appear together
-        # (simplified check)
-        has_latin = bool(re.search(r"[a-zA-Z]", text))
-        has_cjk = bool(re.search(r"[\u4e00-\u9fff]", text))
-        has_arabic = bool(re.search(r"[\u0600-\u06ff]", text))
-
-        script_count = sum([has_latin, has_cjk, has_arabic])
-        if script_count > 1:
-            # Could be legitimate, just flag it
-            pass
 
         return issues
 
