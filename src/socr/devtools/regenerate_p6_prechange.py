@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib.util
 import json
 import os
 import subprocess
@@ -26,7 +25,6 @@ import sys
 import tarfile
 import tempfile
 from pathlib import Path
-from types import ModuleType
 
 # Keep in step with ``tests/p6_stage_c_oracle.py``: only fields that vary by
 # environmental source build or PDF generation timestamp are excised.
@@ -91,19 +89,6 @@ def _clean_environment() -> dict[str, str]:
     }
 
 
-def _hermetic() -> ModuleType:
-    name = "socr.devtools._hermetic"
-    cached = sys.modules.get(name)
-    if cached is not None:
-        return cached
-    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name("_hermetic.py"))
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
 def _source_checkout() -> tuple[Path, Path]:
     """Find the launching checkout and its corpus fixture.
 
@@ -112,15 +97,15 @@ def _source_checkout() -> tuple[Path, Path]:
     path also gives a direct, actionable error when the command is run from a
     wheel, another repository, or an arbitrary directory.
     """
-    root = _hermetic().find_checkout_root(
-        files=("tests/p6_corpus_fixture.py",),
-        error_type=RuntimeError,
-        error_message=(
-            "socr-regenerate-p6-prechange is source-checkout-only: "
-            "tests/p6_corpus_fixture.py was not found from the current directory"
-        ),
+    cwd = Path.cwd().resolve()
+    for candidate in (cwd, *cwd.parents):
+        fixture = candidate / "tests" / "p6_corpus_fixture.py"
+        if fixture.is_file():
+            return candidate, fixture
+    raise RuntimeError(
+        "socr-regenerate-p6-prechange is source-checkout-only: "
+        "tests/p6_corpus_fixture.py was not found from the current directory"
     )
-    return root, root / "tests" / "p6_corpus_fixture.py"
 
 
 def normalize(obj):
@@ -156,15 +141,23 @@ def capture_at(rev: str) -> dict:
                 raise RuntimeError("git archive did not contain only the requested src/ tree")
             tar.extractall(export)  # noqa: S202 -- archive was produced by our git checkout
 
-        return _hermetic().run_isolated_json(
-            _RUNNER,
-            str(export / "src"),
-            str(fixture.parent),
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", _RUNNER, str(export / "src"), str(fixture.parent)],
+            capture_output=True,
+            text=True,
+            check=False,
             env=_clean_environment(),
-            error_type=RuntimeError,
-            label=f"capture at {rev}",
-            last_line_only=True,
         )
+        if proc.returncode != 0:
+            detail = proc.stderr.strip() or proc.stdout.strip() or "no diagnostic output"
+            raise RuntimeError(f"capture at {rev} failed with exit {proc.returncode}: {detail}")
+        output = proc.stdout.strip()
+        if not output:
+            raise RuntimeError(f"capture at {rev} produced no JSON output")
+        try:
+            return json.loads(output.splitlines()[-1])
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"capture at {rev} produced invalid JSON: {output!r}") from exc
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -596,3 +596,67 @@ class TestRepairCalibrator:
         assert len(chain) == 2
         # With identical WER, sorting by (wer, name) should give deterministic order
         assert chain == sorted(chain) or chain == list(reversed(sorted(chain)))
+
+    def test_calibrate_preserves_categories_recovery_and_serialization(
+        self, tmp_path: Path
+    ) -> None:
+        """Mixed inputs preserve _all vs _unknown, recovery rates, and JSON round-trip."""
+        runs = [
+            EngineRun(
+                "p1",
+                "gemini",
+                _make_engine_result(
+                    "gemini", failure_mode=FailureMode.TIMEOUT, processing_time=2.0
+                ),
+                score=_make_score("p1", "gemini", wer=0.25, cer=0.125),
+            ),
+            EngineRun(
+                "p2",
+                "gemini",
+                _make_engine_result(
+                    "gemini", failure_mode=FailureMode.TIMEOUT, processing_time=4.0
+                ),
+                score=_make_score("p2", "gemini", wer=0.75, cer=0.375),
+            ),
+            EngineRun(
+                "p_unmapped",
+                "gemini",
+                _make_engine_result("gemini", processing_time=6.0),
+                score=_make_score("p_unmapped", "gemini", wer=0.10, cer=0.05),
+            ),
+            EngineRun(
+                "p1",
+                "qwen",
+                _make_engine_result(
+                    "qwen", success=False, failure_mode=FailureMode.CLI_ERROR, processing_time=3.0
+                ),
+                score=None,
+            ),
+        ]
+        results = BenchmarkResults(runs=runs)
+        calibrator = RepairCalibrator()
+
+        plain = calibrator.calibrate(results)
+        by_cat = calibrator.calibrate_with_categories(results, {"p1": "tables", "p2": "prose"})
+
+        gem_plain = next(p for p in plain.profiles if p.engine == "gemini")
+        gem_cat = next(p for p in by_cat.profiles if p.engine == "gemini")
+        assert gem_plain.avg_processing_time == pytest.approx(4.0)
+        assert gem_cat.avg_processing_time == pytest.approx(4.0)
+        assert gem_plain.failure_mode_recovery == {"timeout": pytest.approx(0.5)}
+        assert gem_cat.failure_mode_recovery == {"timeout": pytest.approx(0.5)}
+        assert gem_plain.category_wer == {"_all": pytest.approx((0.25 + 0.75 + 0.10) / 3)}
+        assert gem_cat.category_wer == {
+            "tables": pytest.approx(0.25),
+            "prose": pytest.approx(0.75),
+            "_unknown": pytest.approx(0.10),
+        }
+
+        qwen_cat = next(p for p in by_cat.profiles if p.engine == "qwen")
+        assert qwen_cat.category_wer == {}
+        assert qwen_cat.failure_mode_recovery == {"cli_error": 0.0}
+        assert qwen_cat.avg_processing_time == pytest.approx(3.0)
+
+        out = tmp_path / "cal.json"
+        by_cat.save(out)
+        assert CalibrationReport.load(out) == by_cat
