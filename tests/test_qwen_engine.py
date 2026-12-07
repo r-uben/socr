@@ -7,7 +7,7 @@ import pytest
 from socr.core.config import ENGINE_PRIORITY, EngineType, PipelineConfig
 from socr.core.providers import DEFAULT_PROVIDERS, provider_ladder
 from socr.engines.qwen import OLLAMA_MODEL, QwenEngine, resolve_qwen_intent
-from socr.engines.registry import _LOCAL_ENGINE_ORDER, get_engine
+from socr.engines.registry import get_engine
 
 
 @pytest.fixture(autouse=True)
@@ -34,7 +34,6 @@ def test_qwen_registered():
 
 
 def test_qwen_leads_local_tier():
-    assert _LOCAL_ENGINE_ORDER[0] == EngineType.QWEN
     assert ENGINE_PRIORITY[EngineType.QWEN] == 0
 
 

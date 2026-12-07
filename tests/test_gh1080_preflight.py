@@ -466,7 +466,7 @@ def test_hpc_sequential_refuses_before_preflight_or_pipeline_construction(
     """0a-07: ``--hpc-sequential`` fails closed before preflight or pipeline construction."""
     built: list = []
 
-    class _Hpc:
+    class _Unified:
         def __init__(self, config) -> None:
             built.append(self)
 
@@ -478,7 +478,7 @@ def test_hpc_sequential_refuses_before_preflight_or_pipeline_construction(
         raise AssertionError("preflight/probes must not run for retired --hpc-sequential")
 
     with (
-        patch("socr.pipeline.hpc_pipeline.HPCPipeline", _Hpc),
+        patch("socr.pipeline.orchestrator.UnifiedPipeline", _Unified),
         patch.object(preflight, "run_preflight", side_effect=probe_or_preflight_forbidden),
         patch.object(
             preflight, "classical_ocr_backend_state", side_effect=probe_or_preflight_forbidden
@@ -628,25 +628,6 @@ def test_ran_without_is_named_in_the_batch_summary(
     assert "Ran without: tesseract" in without
 
 
-def _hpc_cfg(**kw) -> PipelineConfig:
-    config = _cfg(**kw)
-    config.hpc.enabled = True
-    config.hpc.manage_server = False
-    return config
-
-
-def test_hpc_server_with_a_forbidden_cloud_model_is_not_probed() -> None:
-    config = _hpc_cfg(strict_local=True)
-    config.hpc.ocr_model = "m:cloud"
-    with patch.object(preflight, "probe_openai_server_idle", return_value=True) as probe:
-        check = preflight.check_model_server(config)
-        config.strict_local = False
-        local = preflight.check_model_server(config)
-    assert check.missing and "forbidden by --strict-local" in check.detail
-    assert local.ok  # control: the same model is probed when policy allows it
-    assert probe.call_count == 1
-
-
 def test_native_only_does_not_require_the_models_of_lanes_it_switches_off() -> None:
     """Needed uses the pipeline's own lane predicate: native-only turns both off."""
     native = _cfg(native_only=True)
@@ -662,12 +643,6 @@ def test_zero_cap_policy_exempts_the_table_judge_like_strict_local() -> None:
     config = _cfg(max_cost_per_page=0.0, max_cost_per_page_pinned=True, table_judge_ladder=True)
     check = preflight.check_table_judge(config)
     assert not check.needed and "--max-cost-per-page 0" in check.detail
-
-
-def test_tesseract_is_not_probed_when_the_hpc_lane_does_not_need_it() -> None:
-    with patch.object(preflight, "classical_ocr_backend_state", side_effect=AssertionError):
-        check = preflight.check_tesseract(_hpc_cfg())
-    assert not check.needed
 
 
 def test_preflight_does_not_change_the_resume_fingerprint(monkeypatch) -> None:

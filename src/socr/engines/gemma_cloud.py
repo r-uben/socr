@@ -72,19 +72,6 @@ class GemmaCloudEngine(BaseEngine):
     def resolved_model_version(self, config: PipelineConfig) -> str:
         return (config.gemma_cloud_model or PROFILE_GEMMA_CLOUD.model).strip()
 
-    def is_available(self) -> bool:
-        """CLI presence only — cloud model probing is gated in agentic setup."""
-        try:
-            result = subprocess.run(
-                [self.cli_command, "--version"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            return result.returncode == 0
-        except (subprocess.SubprocessError, FileNotFoundError):
-            return False
-
     def is_available_for_config(self, config: PipelineConfig) -> tuple[bool, str]:
         """Probe ``config.gemma_cloud_model`` when policy allows cloud egress."""
         if not config.enable_gemma_cloud:

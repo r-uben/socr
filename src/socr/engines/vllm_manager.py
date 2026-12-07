@@ -284,38 +284,3 @@ class VLLMServerManager:
 
     def __del__(self) -> None:
         self._cleanup()
-
-
-def detect_gpu_setup() -> str:
-    """Detect GPU configuration.
-
-    Returns:
-        "cpu" - No GPU available
-        "single-gpu" - Single GPU
-        "multi-gpu" - Multiple GPUs
-    """
-    try:
-        import torch
-
-        if not torch.cuda.is_available():
-            return "cpu"
-
-        gpu_count = torch.cuda.device_count()
-        if gpu_count == 1:
-            return "single-gpu"
-        return "multi-gpu"
-    except ImportError:
-        return "cpu"
-
-
-def get_gpu_memory_gb() -> float:
-    """Get total GPU memory in GB."""
-    try:
-        import torch
-
-        if torch.cuda.is_available():
-            props = torch.cuda.get_device_properties(0)
-            return props.total_memory / (1024**3)
-    except ImportError:
-        pass
-    return 0.0
