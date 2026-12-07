@@ -66,13 +66,13 @@ Named constants and their basis
 
 ``DISPLAY_MERGE_GAP_PT``
     Vertical gap between consecutive equation lines below which they are merged
-    into one region.  Mirrors ``_REGION_MERGE_GAP_PT`` from ``recover.py``
-    (6.0 pt) exactly, so multi-line display blocks stay as one crop.
+    into one region.  Shared with ``recover.py`` (6.0 pt) so multi-line
+    display blocks stay as one crop.
 
 ``DISPLAY_PAD_PT``
-    Padding added around a merged region before rendering the crop.  Mirrors
-    ``_REGION_PAD_PT`` from ``recover.py`` (4.0 pt) so sub/superscripts at
-    the edge are not clipped.
+    Padding added around a merged region before rendering the crop.  Shared
+    with ``recover.py`` (4.0 pt) so sub/superscripts at the edge are not
+    clipped.
 
 ``DISPLAY_EQ_NUM_RE``
     Regex matching an equation number in the parenthesised-number convention
@@ -109,11 +109,11 @@ DISPLAY_CENTER_TOLERANCE_PT: float = 20.0
 DISPLAY_MIN_HEIGHT_PT: float = 8.0
 
 # Vertical gap (points) between consecutive equation lines that triggers a
-# merge (same semantics as ``_REGION_MERGE_GAP_PT`` in ``recover.py``).
+# merge (shared with ``recover.py``).
 DISPLAY_MERGE_GAP_PT: float = 6.0
 
 # Horizontal padding added to every merged region before crop rendering
-# (same semantics as ``_REGION_PAD_PT`` in ``recover.py``).
+# (shared with ``recover.py``).
 DISPLAY_PAD_PT: float = 4.0
 
 # Equation number pattern: (3), (3.4), (A.1), (3.4.1) — typical in papers.

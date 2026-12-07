@@ -4,8 +4,8 @@ This module implements the three-step GH-36b pipeline for each detected
 display-equation crop (produced by GH-36a ``detect_equations.py``):
 
   1. **Engine call** — read the crop PNG with the local VLM
-     (``qwen3-vl:30b-a3b-instruct``) to obtain a LaTeX string.  Reuses
-     ``recover.latex_for_image`` (same Ollama endpoint, same keep_alive
+     (``qwen3-vl:30b-a3b-instruct``) to obtain a LaTeX string.  Shares
+     ``vlm_client.ollama_generate`` (same Ollama endpoint, same keep_alive
      semantics, same empty-string-on-failure contract).  Mock-testable via
      the injectable ``ocr`` parameter.
 
@@ -35,11 +35,6 @@ Named constants
     Comment line prepended to every 1A-validated LaTeX block to mark it as a
     structurally-validated, non-authoritative candidate.  Plain HTML comment so
     it survives most Markdown renderers without display artefacts.
-
-``EQUATION_SIDECAR_FAILED_HEADER``
-    Inline note prepended to the native-text block when 1A fails, explaining
-    why LaTeX is absent.  Keeps the failure visible in the document without
-    being disruptive.
 """
 
 from __future__ import annotations
@@ -48,8 +43,8 @@ import logging
 from dataclasses import dataclass
 from pathlib import Path
 
-from socr.math.recover import DEFAULT_HOST, DEFAULT_MODEL
 from socr.math.validate_latex import EQUATION_LATEX_PROMPT, validate_latex_structure
+from socr.math.vlm_client import DEFAULT_HOST, DEFAULT_MODEL, ollama_generate
 
 logger = logging.getLogger(__name__)
 
@@ -62,14 +57,6 @@ logger = logging.getLogger(__name__)
 EQUATION_SIDECAR_HEADER = (
     "<!-- socr-equation: structurally-validated LaTeX candidate "
     "(1A syntax gate, non-authoritative — see crop for ground truth) -->"
-)
-
-# Note emitted in place of a LaTeX block when 1A validation fails.  It
-# preserves the failure reason inline and signals that the native text is the
-# authoritative content below.
-EQUATION_SIDECAR_FAILED_HEADER = (
-    "<!-- socr-equation: LaTeX validation failed — "
-    "native linearised text retained (crop is the visual ground truth) -->"
 )
 
 # ── Data structures ──────────────────────────────────────────────────────────
@@ -148,9 +135,9 @@ def latex_for_crop(
 ) -> str:
     """Read a saved equation-crop PNG and return cleaned LaTeX from the local VLM.
 
-    Reads the PNG from ``crop_path``, base64-encodes it, and sends it to the
-    local Ollama API using ``recover.latex_for_image``.  The ``ocr`` parameter
-    is injectable for tests (avoids a real network call).
+    Reads the PNG from ``crop_path`` and sends it to the local Ollama API via
+    ``vlm_client.ollama_generate`` with ``EQUATION_LATEX_PROMPT``.  The ``ocr``
+    parameter is injectable for tests (avoids a real network call).
 
     The prompt used is ``validate_latex.EQUATION_LATEX_PROMPT`` — a named
     constant, not an anonymous magic string.
@@ -161,7 +148,7 @@ def latex_for_crop(
         Path to the saved crop PNG (saved by GH-36a ``save_equation_crops``).
     ocr:
         Injectable engine callable ``(png_bytes, *, model, host, ...) -> str``.
-        Defaults to ``recover.latex_for_image`` when None.
+        Defaults to the shared Ollama transport when None.
     model:
         Local Ollama model to use.  Must be ``qwen3-vl:30b-a3b-instruct``
         (the only sanctioned local vision model); NEVER ``:8b`` or ``:30b``.
@@ -184,56 +171,21 @@ def latex_for_crop(
     if ocr is not None:
         return ocr(png_bytes, model=model, host=host)
 
-    # Real path: call the Ollama endpoint directly with EQUATION_LATEX_PROMPT.
-    # We do NOT delegate to ``recover.latex_for_image`` because that function
-    # uses the corrupt-math prompt (``_PROMPT``); the clean-equation path needs
-    # EQUATION_LATEX_PROMPT.  The transport layer is identical.
-    import base64
-    import json
-    import urllib.error
-    import urllib.request
-
-    from socr.core.ollama_utils import (
-        call_with_total_deadline,
-        ollama_endpoint,
-        safe_host_label,
-        urllib_auth_headers,
-    )
+    # Real path: call the shared Ollama transport with EQUATION_LATEX_PROMPT.
     from socr.math.recover import clean_latex
 
-    payload = json.dumps(
-        {
-            "model": model,
-            "prompt": EQUATION_LATEX_PROMPT,
-            "images": [base64.b64encode(png_bytes).decode()],
-            "stream": False,
-            "keep_alive": keep_alive,
-            "options": {"temperature": 0, "num_ctx": 8192},
-        }
-    ).encode()
-    req = urllib.request.Request(
-        ollama_endpoint(host, "/api/generate")[0],
-        data=payload,
-        headers={"Content-Type": "application/json"},
+    raw = ollama_generate(
+        png_bytes,
+        EQUATION_LATEX_PROMPT,
+        model=model,
+        host=host,
+        timeout=timeout,
+        keep_alive=keep_alive,
+        deadline_label_prefix="equation LaTeX",
+        error_log_prefix="equation LaTeX engine call failed",
+        log=logger,
     )
-    # GH-976: unredirected, so a cross-origin 30x does not forward the credentials.
-    for _name, _value in urllib_auth_headers(host).items():
-        req.add_unredirected_header(_name, _value)
-    try:
-
-        def _call() -> object:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read().decode())
-
-        # GH-968: urlopen's timeout is per socket op, not total.
-        body = call_with_total_deadline(
-            _call, timeout, label=f"equation LaTeX {safe_host_label(host)}/api/generate ({model})"
-        )
-    except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
-        logger.warning("equation LaTeX engine call failed: %s", exc)
-        return ""
-
-    return clean_latex(body.get("response", ""))
+    return clean_latex(raw)
 
 
 # ── 1C sidecar builder ───────────────────────────────────────────────────────
@@ -258,8 +210,8 @@ def build_equation_sidecar(
         truth).
       * If ``validation_ok``: attach the LaTeX in a fenced ```latex block
         beneath the image reference, preceded by ``EQUATION_SIDECAR_HEADER``.
-      * If not ``validation_ok``: emit ``EQUATION_SIDECAR_FAILED_HEADER`` +
-        the native linearised text (so the failure is transparent).
+      * If not ``validation_ok``: emit an inline HTML comment explaining the
+        failure + the native linearised text (so the failure is transparent).
       * The native text is retained when LaTeX is not attached.
 
     Parameters
