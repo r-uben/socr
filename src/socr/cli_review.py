@@ -7,11 +7,11 @@ from pathlib import Path
 
 import click
 
-from socr.cli import cli, console
+from socr.cli_config import cli, console
 from socr.review import html as review_html
 
 
-@cli.command()  # type: ignore[has-type]  # mypy cannot type decorators across the cli import cycle
+@cli.command()
 @click.argument("doc_dir", type=click.Path(exists=True, file_okay=False, path_type=Path))
 @click.option(
     "--pdf",

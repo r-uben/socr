@@ -8,10 +8,10 @@ from pathlib import Path
 
 import click
 
-from socr.cli import cli, console
+from socr.cli_config import cli, console
 
 
-@cli.command()  # type: ignore[has-type]  # mypy cannot type decorators across the cli import cycle
+@cli.command()
 @click.argument("manifest_path", type=click.Path(exists=True, path_type=Path))
 @click.option(
     "--cache-dir",
@@ -86,7 +86,7 @@ def replay(manifest_path: Path, cache_dir: Path | None, output: Path | None) -> 
         click.echo(markdown)
 
 
-@cli.command("cascade-replay")  # type: ignore[has-type]  # mypy cannot type decorators across the cli import cycle
+@cli.command("cascade-replay")
 @click.argument("paths", nargs=-1, type=click.Path(path_type=Path, exists=True))
 @click.option(
     "--audit-min-words",
@@ -179,7 +179,7 @@ def cascade_replay(
     click.echo(json.dumps(summary, indent=2))
 
 
-@cli.command("judge-benchmark")  # type: ignore[has-type]  # mypy cannot type decorators across the cli import cycle
+@cli.command("judge-benchmark")
 @click.argument("dataset_dir", type=click.Path(exists=True, path_type=Path))
 @click.option("--model", default="qwen3.8:27b", help="Ollama vision model for the judge")
 @click.option("--host", default="http://localhost:11434", help="Ollama host")

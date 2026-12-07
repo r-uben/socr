@@ -3,25 +3,26 @@
 from pathlib import Path
 
 import click
-from rich.console import Console
 
-from socr import __version__
 from socr import preflight as preflight_checks
-from socr.cli_config import ENGINE_CHOICES, common_options
+from socr.cli_benchmark import (  # noqa: F401
+    benchmark_binding_coverage,
+    benchmark_calibrate,
+    benchmark_init,
+)
+from socr.cli_config import (  # noqa: F401 (re-exports)
+    ENGINE_CHOICES,
+    PDFShortcutGroup,
+    benchmark,
+    cli,
+    common_options,
+    console,
+)
+from socr.cli_replay import cascade_replay, judge_benchmark, replay  # noqa: F401
+from socr.cli_review import review  # noqa: F401
 from socr.core.cli_diagnostics import format_timings_summary_line as format_timings_summary_line
 from socr.core.config import EngineType, PipelineConfig
 from socr.preflight import CHECK_NAMES
-
-console = Console()
-
-
-class PDFShortcutGroup(click.Group):
-    """Allows PDF paths as shorthand for the process command."""
-
-    def resolve_command(self, ctx: click.Context, args: list[str]) -> tuple:
-        if args and args[0].lower().endswith(".pdf"):
-            return "process", self.get_command(ctx, "process"), args
-        return super().resolve_command(ctx, args)
 
 
 def _explicitly_given(name: str) -> bool:
@@ -430,22 +431,6 @@ def _preflight_gate(config: PipelineConfig, pipeline, allow_missing: tuple[str, 
 
 
 # --- Commands ---
-
-
-@click.group(cls=PDFShortcutGroup, invoke_without_command=True)
-@click.version_option(version=__version__, prog_name="socr")
-@click.pass_context
-def cli(ctx: click.Context) -> None:
-    """socr — Multi-Engine Document Processing.
-
-    Usage:
-        socr paper.pdf                    # Process PDF (shorthand)
-        socr process paper.pdf [OPTIONS]  # Full options
-        socr batch ./papers/ [OPTIONS]    # Process directory
-        socr engines                      # Check engine status
-    """
-    if ctx.invoked_subcommand is None:
-        click.echo(ctx.get_help())
 
 
 @cli.command()
@@ -925,18 +910,6 @@ def engines() -> None:
     console.print(f"\n  [bold]auto[/bold] would select: [cyan]{auto_choice.value}[/cyan]")
 
 
-@cli.group()
-def benchmark() -> None:
-    """Benchmark suite for OCR quality evaluation.
-
-    Commands:
-        socr benchmark init        Create benchmark set and extract ground truth
-        socr benchmark run         Run engines on benchmark papers
-        socr benchmark score       Print results summary table
-        socr benchmark calibrate   Calibrate repair routing from data
-    """
-
-
 @benchmark.command("run")
 @click.option(
     "--benchmark-dir",
@@ -1094,17 +1067,6 @@ def _print_results_summary(results) -> None:
                     )
 
         console.print(paper_table)
-
-
-# Subcommand modules register on ``cli`` and ``benchmark`` when imported, so they load
-# only after both are bound above. Re-exported here so ``socr.cli.<name>`` still resolves.
-from socr.cli_benchmark import (  # noqa: E402, F401
-    benchmark_binding_coverage,
-    benchmark_calibrate,
-    benchmark_init,
-)
-from socr.cli_replay import cascade_replay, judge_benchmark, replay  # noqa: E402, F401
-from socr.cli_review import review  # noqa: E402, F401
 
 
 def main() -> None:

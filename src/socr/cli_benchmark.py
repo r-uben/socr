@@ -9,11 +9,11 @@ from pathlib import Path
 
 import click
 
-from socr.cli import benchmark, console
+from socr.cli_config import benchmark, console
 from socr.core.config import PipelineConfig
 
 
-@benchmark.command("init")  # type: ignore[has-type]  # mypy cannot type decorators across the cli import cycle
+@benchmark.command("init")
 @click.option(
     "--papers-dir",
     type=click.Path(exists=True, path_type=Path),
@@ -98,7 +98,7 @@ def benchmark_init(papers_dir: Path | None, output_dir: Path) -> None:
     console.print(f"  {len(bench.papers)} papers ({len(RASTERIZE_SPECS)} scanned)")
 
 
-@benchmark.command("binding-coverage")  # type: ignore[has-type]  # mypy cannot type decorators across the cli import cycle
+@benchmark.command("binding-coverage")
 @click.option(
     "--manifest",
     "manifest_path",
@@ -140,7 +140,7 @@ def benchmark_binding_coverage(manifest_path: Path, pdf_root: Path, output_forma
         click.echo(summary_text(report), nl=False)
 
 
-@benchmark.command("calibrate")  # type: ignore[has-type]  # mypy cannot type decorators across the cli import cycle
+@benchmark.command("calibrate")
 @click.option(
     "--results-file",
     type=click.Path(exists=True, path_type=Path),

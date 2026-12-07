@@ -1,12 +1,16 @@
-"""Options shared by ``process`` and ``batch``, and the OCR engine choice list.
+"""Shared CLI foundations: the ``cli`` and ``benchmark`` Click groups, the console,
+the PDF-shortcut group class, the ``process``/``batch`` option set and the engine list.
 
-Moved verbatim out of ``socr.cli``, which re-exports both names.
+Leaf module: it imports nothing from ``socr.cli*``. ``socr.cli`` and the ``cli_*``
+subcommand modules import from here, so no import cycle exists.
 """
 
 from pathlib import Path
 
 import click
+from rich.console import Console
 
+from socr import __version__
 from socr.core.config import DEFAULT_GEMINI_MODEL, EngineType
 from socr.preflight import CHECK_NAMES
 
@@ -419,3 +423,43 @@ def common_options(f):
         ),
     )(f)
     return f
+
+
+console = Console()
+
+
+class PDFShortcutGroup(click.Group):
+    """Allows PDF paths as shorthand for the process command."""
+
+    def resolve_command(self, ctx: click.Context, args: list[str]) -> tuple:
+        if args and args[0].lower().endswith(".pdf"):
+            return "process", self.get_command(ctx, "process"), args
+        return super().resolve_command(ctx, args)
+
+
+@click.group(cls=PDFShortcutGroup, invoke_without_command=True)
+@click.version_option(version=__version__, prog_name="socr")
+@click.pass_context
+def cli(ctx: click.Context) -> None:
+    """socr — Multi-Engine Document Processing.
+
+    Usage:
+        socr paper.pdf                    # Process PDF (shorthand)
+        socr process paper.pdf [OPTIONS]  # Full options
+        socr batch ./papers/ [OPTIONS]    # Process directory
+        socr engines                      # Check engine status
+    """
+    if ctx.invoked_subcommand is None:
+        click.echo(ctx.get_help())
+
+
+@cli.group()
+def benchmark() -> None:
+    """Benchmark suite for OCR quality evaluation.
+
+    Commands:
+        socr benchmark init        Create benchmark set and extract ground truth
+        socr benchmark run         Run engines on benchmark papers
+        socr benchmark score       Print results summary table
+        socr benchmark calibrate   Calibrate repair routing from data
+    """
