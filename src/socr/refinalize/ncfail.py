@@ -47,7 +47,7 @@ from typing import Any
 from socr.core.cache import BlobStore
 from socr.core.html_tables import strip_html_tags
 from socr.core.manifest import apply_verdict_marks
-from socr.core.marks import Check, CheckResult, SOCR_MARKER_RE, parse_canonical_mark
+from socr.core.marks import SOCR_MARKER_RE, Check, CheckResult, parse_canonical_mark
 from socr.core.page_files import (
     page_blob_key,
     page_sidecar_paths,
@@ -58,9 +58,10 @@ from socr.core.result import FailureMode, PageOutput, PageStatus
 from socr.core.state import PageState
 from socr.core.verdict import PageVerdict, VerdictClause, published_audit_passed
 from socr.refinalize import read_json, recount_tables, write_json, write_text
+from socr.refinalize.assets import _FAILED_TABLE_IMG_RE, _IMAGE_REF_RE, _normalize_body_image_links
+from socr.refinalize.assets import _normalize_figure_target as _normalize_asset_target
 from socr.refinalize.tables import (
     _FURNITURE_EDGE_LINE_COUNT,
-    _IMAGE_REF_RE,
     _MATH_BLOCK_RE,
     _WORD_RE,
     _bi_agree,
@@ -110,9 +111,6 @@ _NCFAIL_FAILURE_MODES: frozenset[FailureMode] = frozenset(
     }
 )
 
-_ASSET_SUBDIRS = ("figures", "equations")
-_URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
-_FAILED_TABLE_IMG_RE = re.compile(r"figures/failed_table_p\d+\.png$", re.IGNORECASE)
 _ORDERED_TOKEN_RE = re.compile(r"[A-Za-z]+|(?:(?<![A-Za-z0-9])[-−])?\d+(?:,\d{3})*(?:\.\d+)?")
 
 
@@ -314,51 +312,6 @@ def _native_content_survives(
     return True
 
 
-def _normalize_asset_target(raw_path: str, doc_dir: Path | None = None) -> str:
-    """Normalize an image/asset target to a doc-relative POSIX path without fabricating links."""
-    raw = raw_path.strip()
-    if not raw:
-        return ""
-    if raw.startswith("//"):
-        return raw
-    if raw.lower().startswith("file://"):
-        from urllib.parse import unquote, urlparse
-
-        parsed = urlparse(raw)
-        if parsed.netloc not in ("", "localhost") or not parsed.path:
-            return raw
-        candidate_raw = unquote(parsed.path)
-    elif _URI_SCHEME_RE.match(raw):
-        return raw
-    else:
-        candidate_raw = raw
-
-    p = Path(candidate_raw)
-    if not p.is_absolute():
-        return raw
-
-    if doc_dir is not None:
-        for candidate, base in ((p, doc_dir), (p.resolve(), doc_dir.resolve())):
-            try:
-                return candidate.relative_to(base).as_posix()
-            except ValueError:
-                continue
-
-    parts = p.parts
-    for idx in range(len(parts) - 2, -1, -1):
-        if parts[idx] in _ASSET_SUBDIRS:
-            rel = Path(*parts[idx:]).as_posix()
-            if doc_dir is not None:
-                parent_name = parts[idx - 1] if idx > 0 else ""
-                if parent_name != doc_dir.name or not (doc_dir / rel).is_file():
-                    return raw
-            return rel
-
-    if doc_dir is not None and (doc_dir / "figures" / p.name).is_file():
-        return f"figures/{p.name}"
-    return raw
-
-
 def _preserve_non_uncovered_figure_links(
     new_body: str,
     old_text: str,
@@ -378,14 +331,7 @@ def _preserve_non_uncovered_figure_links(
         pn_int = None
     uncovered_re = _uncovered_text_img_re(pn_int) if pn_int is not None else None
 
-    def _rewrite_body_image(match: re.Match[str]) -> str:
-        raw_target = match.group(2).strip()
-        target = _normalize_asset_target(raw_target, doc_dir=doc_dir)
-        if not target or target == raw_target:
-            return match.group(0)
-        return f"![{match.group(1)}]({target})"
-
-    new_body = _IMAGE_REF_RE.sub(_rewrite_body_image, new_body)
+    new_body = _normalize_body_image_links(new_body, doc_dir=doc_dir)
     existing_targets = {
         _normalize_asset_target(m.group(2), doc_dir=doc_dir)
         for m in _IMAGE_REF_RE.finditer(new_body)
