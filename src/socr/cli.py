@@ -8,7 +8,7 @@ from rich.console import Console
 from socr import __version__
 from socr import preflight as preflight_checks
 from socr.core.config import DEFAULT_GEMINI_MODEL, EngineType, PipelineConfig
-from socr.preflight import CHECK_NAMES, any_table_judge_reader_reachable
+from socr.preflight import CHECK_NAMES
 from socr.review import html as review_html
 
 console = Console()
@@ -824,66 +824,6 @@ def build_config(
         config.output_dir = output_dir
 
     return config
-
-
-def _report_strict_local_ladder_diagnostic(config: PipelineConfig) -> None:
-    """Report startup diagnostic when strict_local and table_judge_ladder are both active.
-
-    When table_judge_ladder and strict_local are both true, both table-judge
-    rungs are cloud services (ollama-cloud, gemini CLI). Under strict_local,
-    neither rung can be reached, so every table page will be demoted to
-    TABLE_UNVERIFIED and documents containing table pages cannot finish cleanly
-    (table-free documents can still finish cleanly). Dropping either flag is the
-    opt-out.
-
-    Cold review round 1, finding 3: ``--dry-run`` is checked HERE rather than
-    at each call site. ``process`` returns at its own dry-run gate before
-    reaching this helper, but ``batch`` defers dry-run to ``process_batch``, so
-    a call-site-only rule made the two commands disagree -- ``socr batch
-    --dry-run --strict-local --table-judge-ladder`` printed a startup warning
-    about a run it was never going to start.
-    """
-    if config.dry_run:
-        return
-    if config.table_judge_ladder and config.strict_local and not config.quiet:
-        console.print(
-            "[yellow]Notice:[/yellow] --table-judge-ladder and --strict-local are both enabled. "
-            "Both table-judge rungs are cloud services, so every table page will be "
-            "TABLE_UNVERIFIED and documents containing table pages cannot finish cleanly "
-            "(table-free documents can still finish cleanly). "
-            "To resolve, drop either flag (--strict-local or --no-table-judge-ladder)."
-        )
-
-
-def _report_no_reader_ladder_diagnostic(config: PipelineConfig) -> None:
-    """P1 (owner ruling Q3): say so when the ladder is on and nobody can judge.
-
-    The flip makes "verified or labelled" the out-of-box contract. On a machine
-    with no reachable reader rung -- air-gapped, no subscription, daemon down --
-    that contract means every table page ships UNVERIFIED and no document with
-    a table finishes clean. The ruling is that this is correct behaviour, and
-    that the user must be TOLD, at startup, with the cause and the exact
-    opt-out; experiencing it as an unexplained regression is the failure mode
-    the line exists to prevent.
-
-    Suppressed by ``--quiet`` and ``--dry-run`` (one rule, in one place, as the
-    strict-local helper does), and by ``strict_local``, which already gets the
-    more specific line above.
-    """
-    if config.dry_run or config.quiet or not config.table_judge_ladder:
-        return
-    if config.strict_local:
-        return
-    if any_table_judge_reader_reachable(config):
-        return
-    console.print(
-        "[yellow]Notice:[/yellow] the table-judge ladder is on (default) but no judge rung is "
-        "reachable, so every table page will ship UNVERIFIED and no document containing a "
-        "table can finish cleanly. Cause: neither the ollama-cloud rung "
-        f"({config.table_judge_rung1_model}) nor the CLI rung "
-        f"({config.table_judge_rung2_binary}) answered a reachability check. "
-        "To opt out and ship tables unjudged, pass --no-table-judge-ladder."
-    )
 
 
 def _print_preflight_report(checks, allowed) -> None:

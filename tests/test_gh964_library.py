@@ -453,8 +453,6 @@ def hermetic(monkeypatch):
             for p in nums
         ],
     )
-    monkeypatch.setattr(socr_cli, "_report_strict_local_ladder_diagnostic", lambda c: None)
-    monkeypatch.setattr(socr_cli, "_report_no_reader_ladder_diagnostic", lambda c: None)
 
 
 def _run(*args):
