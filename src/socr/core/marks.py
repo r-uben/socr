@@ -4,12 +4,7 @@ A page socr did not CHECK must say so where the reader is looking: as the FIRST 
 block of its page ``.md``, which ``assemble_pages`` then places directly under that page's
 ``## Page N`` heading.
 
-This module is deliberately leaf-level. The mark-shape regexes are defined here and
-``core/manifest.py`` imports them back under the names it used to define, so no caller's
-import changes. The two note families compare against prose that ``manifest`` BUILDS, so
-those two predicates import it lazily -- the same edge-thinning trick
-``manifest._credential_sha256_text`` already uses, and the only way to keep equality
-semantics without a cycle.
+The mark recognizers share their disclosure text and canonical grammar with the page predicates.
 
 Provenance of the code below
 ----------------------------
@@ -38,8 +33,16 @@ from enum import Enum
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
 
+from socr.core.page_predicates import (
+    PROSE_RECOVERY_FLAGS,
+    _canonical_mark,
+    d3_superseded_note,
+    is_canonical_mark,
+    judge_timeout_note,
+)
+
 # --- mark shapes ------------------------------------------------------------------------
-# Moved here from ``core/manifest.py``, which imports them back. Regex literals with no
+# Moved here from ``manifest.py``, which imports them back. Regex literals with no
 # dependencies, so they keep this module leaf-level.
 
 #: Every span socr itself authors INSIDE a page body: the fail-closed page markers and the
@@ -76,10 +79,6 @@ DOCUMENT_FAILED_MARK_RE = re.compile(r"\[document failed: [^\]\r\n]+\]")
 
 
 # --- mark recognition (pure move from benchmark/acceptance.py) ---------------------------
-def _canonical_mark(n: int, line: str) -> bool:
-    """The #1130 grammar: ``> [page N unchecked: <check>=FAIL|UNKNOWN; scope=S; reason=R]``."""
-    pattern = rf"> \[page {n} unchecked: [^\];=]+=(?:FAIL|UNKNOWN); scope=[^\];]+; reason=.+\]"
-    return re.fullmatch(pattern, line) is not None
 
 
 def _failed_mark(n: int, line: str) -> bool:
@@ -113,23 +112,19 @@ def _flagged_table_mark(n: int, line: str) -> bool:
 def _fixed_note_mark(n: int, line: str) -> bool:
     """Notes whose whole line is a function of the page number.
 
-    Lazy import: these compare against prose ``manifest`` builds, and ``manifest`` imports
-    this module. Compared by EQUALITY, exactly as the meter did -- a prefix match would be
-    strictly more permissive and so would not be a pure move.
+    Compare the complete rendered note so a prefix alone cannot match.
     """
-    from socr.core.manifest import d3_superseded_note, judge_timeout_note
 
     return line in {judge_timeout_note(n), d3_superseded_note(n)}
 
 
 def _scanned_flag_mark(n: int, line: str) -> bool:
-    """This lane's recovery banners, EVERY form of them. Lazy import, as above.
+    """This lane's recovery banners, EVERY form of them.
 
     Iterates ``PROSE_RECOVERY_FLAGS`` rather than naming the two scan forms: #1144 adds a
     born-digital pair, and a form this family does not recognise makes a page that IS marked
     count as unmarked in the meter.
     """
-    from socr.core.manifest import PROSE_RECOVERY_FLAGS
 
     return line in {flag.format(page_num=n) for flag in PROSE_RECOVERY_FLAGS}
 
@@ -147,11 +142,11 @@ def _uncovered_text_mark(n: int, line: str) -> bool:
 #: receipts of what socr did, not statements that a check did not run: not marks.
 MARK_FAMILIES: dict[str, Callable[[int, str], bool]] = {
     "canonical_unchecked": _canonical_mark,  # #1130 grammar, emitted from #1145
-    "page_failed": _failed_mark,  # core/manifest.py page_failed_marker + floors
-    "table_disputed_or_unverified": _table_mark,  # core/manifest.py #1048
-    "page_unchecked": _page_unchecked_mark,  # core/manifest.py page_unchecked_mark
-    "unaccepted_output": _unaccepted_output_mark,  # core/manifest.py #1129
-    "flagged_table_kept": _flagged_table_mark,  # core/manifest.py kept_table_flag_note
+    "page_failed": _failed_mark,  # manifest.py page_failed_marker + floors
+    "table_disputed_or_unverified": _table_mark,  # manifest.py #1048
+    "page_unchecked": _page_unchecked_mark,  # manifest.py page_unchecked_mark
+    "unaccepted_output": _unaccepted_output_mark,  # manifest.py #1129
+    "flagged_table_kept": _flagged_table_mark,  # manifest.py kept_table_flag_note
     "fixed_note": _fixed_note_mark,  # judge_timeout_note (#713), d3_superseded_note
     "scanned_flag": _scanned_flag_mark,  # SCANNED_*_FLAG banners
     "uncovered_text": _uncovered_text_mark,  # #1050 step 2
@@ -331,16 +326,6 @@ def region_scope(kind: str, ordinal: int) -> str:
 
 #: Position-anchored canonical line, for finding one without knowing the page number.
 CANONICAL_MARK_RE = re.compile(r"^> \[page \d+ unchecked: ")
-
-
-def is_canonical_mark(line: str, page_num: int) -> bool:
-    """Public accessor for the canonical grammar, argument order as a caller reads it.
-
-    ``_canonical_mark`` keeps the ``(n, line)`` signature every ``MARK_FAMILIES`` predicate
-    shares. Callers outside this module use this name instead of the private one, so a
-    cross-package private import never has to exist.
-    """
-    return _canonical_mark(page_num, line)
 
 
 _REASON_CLEAN_RE = re.compile(r"\s+")

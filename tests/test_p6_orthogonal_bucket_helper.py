@@ -182,3 +182,18 @@ def test_orthogonal_helper_does_not_mutate_state(tmp_path) -> None:
 
     assert state.pages == pages
     assert state.events == events
+
+
+def test_w4_02_the_helper_lives_in_assemble_buckets_and_the_facade_reexports_it() -> None:
+    """W4-02: the bucket helpers moved to ``pipeline/assemble_buckets.py`` as one object each."""
+    from socr.pipeline import assemble_buckets, orchestrator
+
+    for name in (
+        "_ORTHOGONAL_ASSEMBLE_BUCKET_NAMES",
+        "_derive_orthogonal_assemble_buckets",
+        "_recorded_table_ladder_verdicts",
+        "_table_ladder_terminal",
+    ):
+        # conftest's autouse P6 guard wraps the two bucket helpers on the facade.
+        on_facade = getattr(orchestrator, name)
+        assert getattr(on_facade, "__wrapped__", on_facade) is getattr(assemble_buckets, name), name

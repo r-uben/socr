@@ -231,11 +231,8 @@ def _process(
         patch.object(pipeline, "_available_engines_for_agentic", return_value=[PROFILE_QWEN_LOCAL]),
         patch.object(pipeline, "_resolve_judge_model", return_value=""),
         patch.object(pipeline, "_build_table_judge_rungs", return_value=rungs),
-        patch.object(pipeline, "_binding_contradiction_for_witness", return_value=None),
-        # GH-575: the binding EVIDENCE is a terminal in its own right now, so
-        # isolating the clamp alone no longer isolates bind() from the readers'
-        # verdict; and a reader rejection is withheld only when a blind third
-        # reader looked and disagreed.
+        # Let the readers decide the terminal. A reader rejection withholds
+        # the table when the blind adjudicator also disagrees.
         patch.object(
             pipeline,
             "_binding_evidence_for_witness",
@@ -298,6 +295,9 @@ class TestCountMismatchIsJudged:
         assert _unverified(result_off.error) is False
         assert _rejected(result_on.error) is True
         assert _unverified(result_on.error) is False
+        table_row = "| 10 | 11 | 12 | 13 |"
+        assert table_row in result_off.markdown
+        assert table_row not in result_on.markdown
 
     def test_accepting_count_mismatch_differs_from_missing(self, tmp_path: Path) -> None:
         """Count mismatch (1 box, 2 blocks) is judged; MISSING (0 boxes)

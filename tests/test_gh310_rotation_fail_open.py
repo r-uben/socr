@@ -82,20 +82,29 @@ class TestTheHelperIsFailOpenThroughout:
         """The other half of the ticket: not just malformed data, but any raise
         from the two functions that used to sit outside the guard."""
         import socr.core.born_digital as bd
+        import socr.core.pdf_rotation as pdf_rotation
+
+        assert bd.dominant_text_direction is pdf_rotation.dominant_text_direction
+        assert bd.upright_rotation_for is pdf_rotation.upright_rotation_for
 
         doc, page = _page()
+        called = False
 
         def _boom(_blocks):
+            nonlocal called
+            called = True
             raise RuntimeError("simulated direction failure")
 
         try:
             with (
                 patch.object(fitz.Page, "get_text", lambda self, *a, **k: _WELL_FORMED),
-                patch.object(bd, "dominant_text_direction", _boom),
+                patch.object(pdf_rotation, "dominant_text_direction", _boom),
             ):
                 assert upright_rotation_for(page) == 0
         finally:
             doc.close()
+
+        assert called, "patch on socr.core.pdf_rotation.dominant_text_direction was inert"
 
 
 # NOTE (GH-310): no caller-level test here, deliberately.

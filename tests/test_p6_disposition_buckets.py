@@ -624,11 +624,10 @@ def test_native_fallback_pages_is_not_derived_from_the_demoted_native_ending() -
     import pathlib
 
     src = pathlib.Path(__file__).resolve().parents[1] / "src" / "socr"
-    tree = ast.parse((src / "pipeline" / "orchestrator.py").read_text())
-
     assigns = [
         node
-        for node in ast.walk(tree)
+        for path in sorted((src / "pipeline").rglob("*.py"))
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
         if isinstance(node, ast.Assign)
         and any(isinstance(t, ast.Name) and t.id == "native_fallback_pages" for t in node.targets)
     ]

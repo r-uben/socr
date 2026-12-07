@@ -810,8 +810,16 @@ def test_the_after_lists_cover_what_the_orchestrator_appends_later() -> None:
     assert source.count("for n in numbers_dropped_pages:") == 1
     end = source.index("    def _document_handle_for(", start)
     appended = _kinds_in(source[start:end])
+    # W4-06: a helper may live in a lane mixin beside ``orchestrator.py``. It is still
+    # required to be defined exactly once across the package, so a second definition
+    # cannot be scanned in place of the one ``process()`` calls.
+    pipeline_sources = [
+        p.read_text() for p in sorted(Path(socr.__file__).with_name("pipeline").glob("*.py"))
+    ]
     for helper in _FIGURE_PHASE_HELPERS:
-        appended |= _kinds_in(_method_source(source, helper))
+        owners = [s for s in pipeline_sources if f"    def {helper}(" in s]
+        assert len(owners) == 1, helper
+        appended |= _kinds_in(_method_source(owners[0], helper))
     appended.discard(NUMBERS_DROPPED_KIND)
     assert appended, "the scan found nothing"
     # table_structure_failed is recorded earlier too; only its final_body site follows,

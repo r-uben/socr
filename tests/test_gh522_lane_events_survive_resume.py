@@ -26,9 +26,7 @@ from pathlib import Path
 
 from socr.pipeline.orchestrator import UnifiedPipeline
 
-_ORCHESTRATOR = (
-    Path(__file__).resolve().parents[1] / "src" / "socr" / "pipeline" / "orchestrator.py"
-)
+_PIPELINE_DIR = Path(__file__).resolve().parents[1] / "src" / "socr" / "pipeline"
 
 #: Emitted, deliberately NOT replayed, with the reason. An entry here is a
 #: decision; the absence of one is an oversight, which is the difference this
@@ -41,10 +39,10 @@ _NOT_REPLAYED: dict[str, str] = {
 
 
 def _emitted_equation_kinds() -> set[str]:
-    """Every `equation_*` event kind the orchestrator constructs, however it gets there.
+    """Every `equation_*` event kind the pipeline constructs, however it gets there.
 
-    Read from the parse tree rather than by grep, so a mention in a comment,
-    docstring or test name cannot be mistaken for an emit.
+    Read from the parse tree across ``src/socr/pipeline/`` rather than by grep, so a
+    mention in a comment, docstring or test name cannot be mistaken for an emit.
 
     TWO shapes, and the second was a blind spot this guard had until #1145 slice 3. A
     keyword argument (`kind="equation_region_reading_attached"`) is the region lane's. The
@@ -56,25 +54,28 @@ def _emitted_equation_kinds() -> set[str]:
     passed anyway. That is how `equation_latex_accepted` came to be dropped on every resume
     (the #252 shape) with a guard in place that exists to catch exactly that.
     """
-    tree = ast.parse(_ORCHESTRATOR.read_text())
     kinds: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            for keyword in node.keywords:
-                if (
-                    keyword.arg == "kind"
-                    and isinstance(keyword.value, ast.Constant)
-                    and isinstance(keyword.value.value, str)
-                    and keyword.value.value.startswith("equation_")
+    for path in sorted(_PIPELINE_DIR.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                for keyword in node.keywords:
+                    if (
+                        keyword.arg == "kind"
+                        and isinstance(keyword.value, ast.Constant)
+                        and isinstance(keyword.value.value, str)
+                        and keyword.value.value.startswith("equation_")
+                    ):
+                        kinds.add(keyword.value.value)
+            # ``kind = "equation_..."`` -- a kind chosen in a branch and passed on as a variable.
+            elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant):
+                value = node.value.value
+                if not (isinstance(value, str) and value.startswith("equation_")):
+                    continue
+                if any(
+                    isinstance(target, ast.Name) and target.id == "kind" for target in node.targets
                 ):
-                    kinds.add(keyword.value.value)
-        # ``kind = "equation_..."`` -- a kind chosen in a branch and passed on as a variable.
-        elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant):
-            value = node.value.value
-            if not (isinstance(value, str) and value.startswith("equation_")):
-                continue
-            if any(isinstance(target, ast.Name) and target.id == "kind" for target in node.targets):
-                kinds.add(value)
+                    kinds.add(value)
     return kinds
 
 
@@ -93,6 +94,7 @@ def test_the_scanner_sees_a_kind_assigned_to_a_variable() -> None:
         "cannot see that shape -- so this file's guards do not cover that seam"
     )
     assert "equation_region_reading_attached" in emitted, emitted
+    assert "equation_region_detected" in emitted, emitted
 
 
 def test_every_emitted_lane_event_is_replayed_or_explicitly_not() -> None:

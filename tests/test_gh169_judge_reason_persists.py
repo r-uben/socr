@@ -121,25 +121,27 @@ def test_the_production_sites_are_the_ones_being_described() -> None:
 
     src = pathlib.Path(__file__).resolve().parents[1] / "src" / "socr"
 
-    # 1. the orchestrator sets judge_reason for EVERY attempt -- no condition.
-    orch = (src / "pipeline" / "orchestrator.py").read_text()
-    tree = ast.parse(orch)
-    assigns = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Assign)
-        and any(isinstance(t, ast.Attribute) and t.attr == "judge_reason" for t in node.targets)
-    ]
+    # 1. the pipeline sets judge_reason for EVERY attempt -- no condition.
+    # Scan every module under ``src/socr/pipeline/`` so extracted mixins stay guarded.
+    assign_pairs: list[tuple[ast.Module, ast.Assign]] = []
+    for path in sorted((src / "pipeline").rglob("*.py")):
+        mod_tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(mod_tree):
+            if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Attribute) and t.attr == "judge_reason" for t in node.targets
+            ):
+                assign_pairs.append((mod_tree, node))
     # Cold review round 2 added a SECOND assignment: the post-route crop
     # re-judge promotes an accepted candidate and records the verdict that
     # accepted it. That site is legitimate and is pinned separately below; the
     # GH-169 site is the one that reads from the attempt, and the enumeration
     # keeps a third site from appearing unnoticed.
-    attempt_assigns = [a for a in assigns if "att.reason" in ast.unparse(a.value)]
-    assert len(attempt_assigns) == 1, (
-        f"expected exactly one per-attempt judge_reason assignment, got {len(attempt_assigns)}"
+    attempt_pairs = [(t, a) for t, a in assign_pairs if "att.reason" in ast.unparse(a.value)]
+    assert len(attempt_pairs) == 1, (
+        f"expected exactly one per-attempt judge_reason assignment, got {len(attempt_pairs)}"
     )
-    other_rhs = sorted(ast.unparse(a.value) for a in assigns if a is not attempt_assigns[0])
+    tree, attempt_assign = attempt_pairs[0]
+    other_rhs = sorted(ast.unparse(a.value) for _, a in assign_pairs if a is not attempt_assign)
     # #1203 adds a THIRD site, and this enumeration is what surfaced it rather than
     # letting it pass unseen -- which is the job described above. The site strips #1048's
     # "table shipped marked unverified" claim when the final withhold gate takes that
@@ -157,8 +159,8 @@ def test_the_production_sites_are_the_ones_being_described() -> None:
         "_SETTLED_TABLE_CLAIM_RE.sub('', _reason).strip('; ')",
         "decision.attempts[0].reason or ''",
         "decision.reason or ''",
-    ], f"unexpected judge_reason assignment site(s) in the orchestrator: {other_rhs}"
-    assigns = attempt_assigns
+    ], f"unexpected judge_reason assignment site(s) in the pipeline: {other_rhs}"
+    assigns = [attempt_assign]
     rhs = ast.unparse(assigns[0].value)
     assert "att.reason" in rhs, f"judge_reason is not taken from the attempt: {rhs}"
     assert "if" not in rhs, (

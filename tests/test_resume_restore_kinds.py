@@ -259,3 +259,13 @@ def test_the_hard_coded_set_has_the_expected_size() -> None:
     # 100 with table_two_reader_verified (RESOLVING_KINDS member for socr-refinalize-tables).
     # 101 with native_coverage_two_reader_verified (socr-refinalize-ncfail).
     assert len(EXPECTED_RESUME_KINDS) == 101
+
+
+def test_w4_02_the_allowlist_lives_in_resume_policy_and_the_facade_reexports_it() -> None:
+    """W4-02: ``_RESUME_REPLAYED`` moved to ``pipeline/resume_policy.py`` as one object."""
+    from socr.pipeline import orchestrator, resume_policy
+
+    assert orchestrator._RESUME_REPLAYED is resume_policy._RESUME_REPLAYED
+    assert resume_policy._RESUME_REPLAYED.keys() <= EXPECTED_RESUME_KINDS
+    assert resume_policy._RESUME_REPLAYED.keys() <= UnifiedPipeline.resume_restore_kinds()
+    assert orchestrator._resume_skippable is resume_policy._resume_skippable
