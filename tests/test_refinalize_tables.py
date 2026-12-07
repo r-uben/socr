@@ -4,8 +4,11 @@
 from __future__ import annotations
 
 import json
+import shutil
 from collections import Counter
 from pathlib import Path
+
+import pytest
 
 from socr.core.audit_log import AuditEvent
 from socr.core.tables_trust import (
@@ -293,8 +296,10 @@ def test_withheld_table_recovered_promotes_page_and_doc_with_dry_run_and_idempot
     assert (doc_dir / LOG_NAME).is_file()
 
     # 3. Idempotent: second --apply skips the already-verified page.
+    verified = _snapshot_tree(doc_dir)
     again = refinalize_document(doc_dir, readings, apply=True)
     assert again == []
+    assert _snapshot_tree(doc_dir) == verified
 
 
 def test_non_table_clauses_and_failure_modes_are_never_restamped_success(tmp_path: Path) -> None:
@@ -943,8 +948,10 @@ def test_fail_closed_identity_independence_and_native_only(tmp_path: Path, monke
         r_no, "out_lighton", "fed-native-only", 1, text=_HTML_REAL_TABLE_EXPANDED, model="lighton-2"
     )
     skipped: Counter = Counter()
+    before_skip = _snapshot_tree(doc_no)
     assert refinalize_document(doc_no, r_no, apply=True, skipped=skipped) == []
     assert skipped["document was run with --native-only"] == 1
+    assert _snapshot_tree(doc_no) == before_skip
 
     # Pin real pipeline --native-only metadata write + refinalize skip end-to-end.
     import fitz
@@ -963,6 +970,8 @@ def test_fail_closed_identity_independence_and_native_only(tmp_path: Path, monke
     pipeline = UnifiedPipeline(
         PipelineConfig(
             primary_engine=EngineType.GEMINI,
+            local_engine=EngineType.QWEN,
+            enabled_engines=[EngineType.GEMINI, EngineType.QWEN],
             judge_backend="heuristic",
             native_only=True,
             quiet=True,
@@ -1265,6 +1274,8 @@ def test_crash_safe_write_order_and_post_sidecar_recovery(tmp_path: Path, monkey
     )
 
     writes: list[str] = []
+    interrupted = tmp_path / "interrupted" / doc_name
+    shutil.copytree(doc_dir, interrupted)
     real_write_json = tables_mod._write_json
 
     def _recording_write_json(path: Path, data) -> None:
@@ -1282,22 +1293,20 @@ def test_crash_safe_write_order_and_post_sidecar_recovery(tmp_path: Path, monkey
     assert writes.index(LOG_NAME) < sc_idx
     assert writes.index("metadata.json") > sc_idx
 
-    # Simulate a crash right after sidecar write: roll back metadata.json to stale state
-    # and verify that a second --apply reconciles metadata.json cleanly from committed sidecars.
-    stale_meta = json.loads((doc_dir / "metadata.json").read_text())
-    stale_meta["status"] = "partial"
-    stale_meta["tables"] = {
-        "shipped_text": 0,
-        "verified_text": 0,
-        "unverified_text": 0,
-        "withheld": 1,
-    }
-    stale_meta["error"] = "untrusted tables on 1 page(s), 1 flag(s) (see tables_trust.json)"
-    (doc_dir / "metadata.json").write_text(json.dumps(stale_meta, indent=2), encoding="utf-8")
+    def _interrupt_after_sidecar(path: Path, data) -> None:
+        real_write_json(path, data)
+        if path == interrupted / "pages/00001.json":
+            raise OSError("interrupted after sidecar commit")
 
+    monkeypatch.setattr(tables_mod, "_write_json", _interrupt_after_sidecar)
+    with pytest.raises(OSError, match="interrupted after sidecar commit"):
+        refinalize_document(interrupted, readings, apply=True)
+    assert json.loads((interrupted / "metadata.json").read_text())["status"] == "partial"
+    assert json.loads((interrupted / "pages/00001.json").read_text())["status"] == "success"
     monkeypatch.setattr(tables_mod, "_write_json", real_write_json)
-    refinalize_document(doc_dir, readings, apply=True)
-    reconciled = json.loads((doc_dir / "metadata.json").read_text())
+    assert refinalize_document(interrupted, readings, apply=True) == []
+    assert _snapshot_tree(interrupted) == _snapshot_tree(doc_dir)
+    reconciled = json.loads((interrupted / "metadata.json").read_text())
     assert reconciled["status"] == "completed"
     assert reconciled["error"] is None
     assert reconciled["tables"]["withheld"] == 0
@@ -2544,8 +2553,10 @@ def test_dissenting_readers_surface_warning_and_block_trust_clearance(
     _write_reading(
         r_2v2, "out_gemini", "fed-contested-2v2", 1, text=_HTML_REAL_TABLE, model="gemini-4-neon"
     )
+    before_contested = _snapshot_tree(d_2v2)
     res_2v2 = refinalize_document(d_2v2, r_2v2, apply=True)
     assert len(res_2v2) == 1 and res_2v2[0].outcome == "unresolved"
+    assert _snapshot_tree(d_2v2) == before_contested
     assert (d_2v2 / "pages" / "00001.md").read_text(encoding="utf-8") == page_text
     assert "1,600" not in (d_2v2 / "fed-contested-2v2.md").read_text(encoding="utf-8")
 
@@ -2737,7 +2748,9 @@ def test_dissenting_readers_surface_warning_and_block_trust_clearance(
     assert log["pages"]["1"]["after"]["status"] == "warning"
 
     # Idempotent: second apply does nothing.
+    warning = _snapshot_tree(doc_dir)
     assert refinalize_document(doc_dir, r_dis, apply=True) == []
+    assert _snapshot_tree(doc_dir) == warning
 
     # 3. Contrast: an INVALID/truncated 3rd reader (finish_reason="length") does NOT emit
     #    a spurious dissent; clean 2-reader consensus still promotes to SUCCESS.
