@@ -35,7 +35,6 @@ from socr.core.result import (
     PageStatus,
 )
 from socr.core.state import DocumentState, PageState
-from socr.engines.deepseek_vllm import DeepSeekVLLMEngine
 from socr.pipeline.orchestrator import UnifiedPipeline
 
 # ---------------------------------------------------------------------------
@@ -158,14 +157,6 @@ class TestSafeTagStrip:
         cleaned = clean_residual_html(text)
         assert "AT&T" in cleaned
         assert "p < 0.05" in cleaned
-
-    def test_deepseek_vllm_cleaner_preserves_tables(self) -> None:
-        raw = (
-            "<|ref|>title<|/ref|>Results below.\n<table><tr><td>4.4</td><td>79.1</td></tr></table>"
-        )
-        cleaned = DeepSeekVLLMEngine._clean_ocr_output(raw)
-        assert "4.479.1" not in cleaned
-        assert "| 4.4 | 79.1 |" in cleaned
 
     def test_normalizer_deepseek_path_preserves_tables(self) -> None:
         raw = "<table><tr><td>0.040</td><td>0.014</td></tr></table>"

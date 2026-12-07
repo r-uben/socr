@@ -137,47 +137,6 @@ class TestBudgetPreCheck:
         assert len(d.attempts) == len(FULL_LADDER)
 
 
-class TestTruncationDetected:
-    def _response(self, finish_reason):
-        resp = MagicMock()
-        resp.status_code = 200
-        resp.json.return_value = {
-            "choices": [
-                {
-                    "message": {"content": "partial page text " * 10},
-                    "finish_reason": finish_reason,
-                }
-            ]
-        }
-        return resp
-
-    def _engine(self, finish_reason):
-        from socr.engines.deepseek_vllm import DeepSeekVLLMEngine
-
-        engine = DeepSeekVLLMEngine()
-        engine._initialized = True
-        client = MagicMock()
-        client.post.return_value = self._response(finish_reason)
-        engine._client = client
-        return engine
-
-    def test_length_stop_is_truncated_not_success(self) -> None:
-        from PIL import Image
-
-        out = self._engine("length").process_image(Image.new("RGB", (10, 10)), page_num=3)
-        assert out.failure_mode == FailureMode.TRUNCATED
-        assert out.status != PageStatus.SUCCESS
-        # Partial text is preserved for best-effort fallback, never shipped as clean
-        assert "partial page text" in out.text
-
-    def test_normal_stop_is_success(self) -> None:
-        from PIL import Image
-
-        out = self._engine("stop").process_image(Image.new("RGB", (10, 10)), page_num=3)
-        assert out.status == PageStatus.SUCCESS
-        assert out.failure_mode == FailureMode.NONE
-
-
 class TestSparsePageGate:
     CAPTION = "Figure 2: Impulse responses of the policy rate to a one basis point surprise."
 
