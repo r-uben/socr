@@ -156,7 +156,6 @@ def _uncovered_text_img_re(page_num: int) -> re.Pattern[str]:
 class NcfailPageResult:
     """Outcome for one eligible ``native_coverage=FAIL`` page."""
 
-    doc: str
     page_num: int
     bucket: str  # "with_table" | "prose_only" | "unresolved"
     outcome: str  # "verified" | "unresolved"
@@ -894,7 +893,6 @@ def refinalize_document(
         if match is None:
             results.append(
                 NcfailPageResult(
-                    doc=doc_dir.name,
                     page_num=pn,
                     bucket="unresolved",
                     outcome="unresolved",
@@ -918,7 +916,6 @@ def refinalize_document(
         planned.append((sp, new_text, new_sc, ev))
         results.append(
             NcfailPageResult(
-                doc=doc_dir.name,
                 page_num=pn,
                 bucket=match["bucket"],
                 outcome="verified",
