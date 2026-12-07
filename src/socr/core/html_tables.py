@@ -41,6 +41,7 @@ _FLAGS = re.DOTALL | re.IGNORECASE
 _TABLE_OPEN_RE = re.compile(r"<table[^>]*>", re.IGNORECASE)
 _TABLE_RE = re.compile(r"<table[^>]*>(.*?)</table>", _FLAGS)
 _TR_RE = re.compile(r"<tr[^>]*>(.*?)</tr>", _FLAGS)
+_OPEN_ROW_RE = re.compile(r"<tr[^>]*>(.*)\Z", _FLAGS)
 _TR_SPLIT_RE = re.compile(r"<tr[^>]*>", re.IGNORECASE)
 _CELL_RE = re.compile(r"<(t[dh])([^>]*)>(.*?)</t[dh]>", _FLAGS)
 _OPEN_CELL_RE = re.compile(r"\s*<t[dh][^>]*>([^<]*)\Z", _FLAGS)
@@ -118,21 +119,37 @@ def _parsed_cell(m: re.Match) -> tuple[str, int, int]:
     return (_cell_text(m.group(3)), _span(m.group(2), _COLSPAN_RE), _span(m.group(2), _ROWSPAN_RE))
 
 
+def _parse_row_cells(row_inner: str) -> tuple[list[tuple[str, int, int]], str]:
+    """Parse one row's inner HTML into ``(cells, trailing_unconsumed)``."""
+    cells: list[tuple[str, int, int]] = []
+    last_end = 0
+    for m in _CELL_RE.finditer(row_inner):
+        cells.append(_parsed_cell(m))
+        last_end = m.end()
+    rest = row_inner[last_end:]
+    open_cell = _OPEN_CELL_RE.match(rest)
+    if open_cell and open_cell.group(1).strip():
+        cells.append((_cell_text(open_cell.group(1)), 1, 1))
+        rest = ""
+    return cells, rest
+
+
 def _row_cells(row_inner: str) -> list[tuple[str, int, int]]:
     """Parse one row's inner HTML into (text, colspan, rowspan) triples.
 
     Tolerates a trailing cell whose closing tag never arrived (truncated
     generation): its text is kept rather than dropped.
     """
-    cells: list[tuple[str, int, int]] = []
-    last_end = 0
-    for m in _CELL_RE.finditer(row_inner):
-        cells.append(_parsed_cell(m))
-        last_end = m.end()
-    open_cell = _OPEN_CELL_RE.match(row_inner, last_end)
-    if open_cell and open_cell.group(1).strip():
-        cells.append((_cell_text(open_cell.group(1)), 1, 1))
+    cells, _ = _parse_row_cells(row_inner)
     return cells
+
+
+def _append_split_row(rows: list[list[tuple[str, int, int]]], row_inner: str) -> None:
+    """Split *row_inner* on stray interior ``<tr>`` markers and append parsed rows."""
+    for part in _TR_SPLIT_RE.split(row_inner):
+        cells = _row_cells(part)
+        if cells:
+            rows.append(cells)
 
 
 def _parse_rows(fragment: str) -> list[list[tuple[str, int, int]]]:
@@ -141,10 +158,7 @@ def _parse_rows(fragment: str) -> list[list[tuple[str, int, int]]]:
     so each matched row body is re-split on interior ``<tr>`` markers."""
     rows: list[list[tuple[str, int, int]]] = []
     for m in _TR_RE.finditer(fragment):
-        for part in _TR_SPLIT_RE.split(m.group(1)):
-            cells = _row_cells(part)
-            if cells:
-                rows.append(cells)
+        _append_split_row(rows, m.group(1))
     return rows
 
 
@@ -224,27 +238,14 @@ def _consume_truncated_table(tail: str) -> tuple[str, int] | None:
             continue
         row = _TR_RE.match(tail, pos)
         if row:
-            for part in _TR_SPLIT_RE.split(row.group(1)):
-                cells = _row_cells(part)
-                if cells:
-                    parsed.append(cells)
+            _append_split_row(parsed, row.group(1))
             pos = row.end()
             continue
         break
     # One trailing open row, only when it runs cleanly to end-of-text.
-    open_row = re.compile(r"<tr[^>]*>(.*)\Z", _FLAGS).match(tail, pos)
+    open_row = _OPEN_ROW_RE.match(tail, pos)
     if open_row:
-        inner = open_row.group(1)
-        inner_cells: list[tuple[str, int, int]] = []
-        last_end = 0
-        for m in _CELL_RE.finditer(inner):
-            inner_cells.append(_parsed_cell(m))
-            last_end = m.end()
-        rest = inner[last_end:]
-        open_cell = _OPEN_CELL_RE.match(rest)
-        if open_cell and open_cell.group(1).strip():
-            inner_cells.append((_cell_text(open_cell.group(1)), 1, 1))
-            rest = ""
+        inner_cells, rest = _parse_row_cells(open_row.group(1))
         if inner_cells and not rest.strip():
             parsed.append(inner_cells)
             pos = len(tail)
