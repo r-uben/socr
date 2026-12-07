@@ -80,16 +80,6 @@ class ChartRegionAsset:
     def filename(self) -> str:
         return chart_region_filename(self.page_num, self.region_index)
 
-    def to_dict(self) -> dict:
-        return {
-            "page_num": self.page_num,
-            "region_index": self.region_index,
-            "bbox": list(self.bbox),
-            "rel_path": self.rel_path,
-            "rendered": self.rendered,
-            "error": self.error,
-        }
-
 
 @dataclass(frozen=True)
 class ChartRegionOutcome:
@@ -1048,8 +1038,6 @@ def render_chart_region_crops(
     name. #1187 passes its own so a page that carries BOTH an unshipped-figure crop and a
     chart-region crop cannot have one lane's asset overwritten by the other's.
     """
-    from socr.figures.chart_regions import ChartRegionAsset, chart_region_filename  # noqa: PLC0415
-
     wanted = list(indices) if indices is not None else list(range(1, len(bboxes) + 1))
     assets: list = []
     for region_idx in wanted:
