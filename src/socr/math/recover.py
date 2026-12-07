@@ -534,6 +534,16 @@ def recover_math_regions(
                 latex = ocr(png, model=model, host=host)
             latex = clean_latex(latex)
             validation_ok, validation_reason = validate_latex_structure(latex)
+            if validation_ok:
+                # Assembly-contract gate: the syntax check accepts '## Page N' lines,
+                # which the page-body contract reads as boundaries. Imported here
+                # because socr.math.equation_latex imports this module at load time.
+                from socr.math.equation_latex import contract_delimiter_violation
+
+                violation = contract_delimiter_violation(latex)
+                if violation:
+                    validation_ok = False
+                    validation_reason = f"assembly-contract violation: {violation}"
         if crop_path is None:
             validation_ok = False
             crop_reason = "crop could not be retained as visual ground truth"

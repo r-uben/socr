@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -443,6 +444,32 @@ def test_recover_rejects_structurally_invalid_latex(tmp_path: Path):
     assert result.crop_path is not None
 
 
+def test_recover_rejects_embedded_page_marker_and_splice_keeps_native(tmp_path: Path):
+    # The LaTeX syntax gate accepts 'y=2x\n## Page 3'; the output contract would then
+    # read that line as a page boundary. The candidate must be rejected, not spliced.
+    from ocr_output_contract import PAGE_MARKER_RE
+
+    _doc, page = _page([(100, _EQ)])
+    regions = recover_math_regions(
+        page,
+        ocr=lambda png, **kwargs: "y=2x\n## Page 3",
+        crop_dir=tmp_path / "equations",
+        page_num=7,
+    )
+
+    [result] = regions
+    assert result.validation_ok is False
+    assert "boundary marker" in result.validation_reason
+    assert result.resolved is False
+    assert result.crop_path is not None
+    assert (tmp_path / result.crop_path).is_file()
+
+    spliced = splice_math(page, _EQ, regions)
+    assert spliced.startswith(_EQ)
+    assert "y=2x" not in spliced
+    assert PAGE_MARKER_RE.search(spliced) is None
+
+
 def test_recover_render_failure_remains_explicit():
     page = MagicMock()
     text_dict = {
@@ -627,3 +654,104 @@ def test_overlapping_later_source_becomes_visible_unresolved_evidence():
     assert "![Corrupt equation crop](equations/second.png)" in out
     assert "source overlapped an earlier recovery" in out
     assert "original bytes represented by that earlier recovery" in out
+
+
+# ---------------------------------------------------------------------------
+# Shipping boundary: the guard must hold through UnifiedPipeline.process, not only
+# inside recover_math_regions. The reader is injected at latex_for_image (the
+# orchestrator imports it at call time), so recovery, splice, fragment write and the
+# final assembly all run for real.
+# ---------------------------------------------------------------------------
+
+_PAGE_ONE_PROSE = "Alpha prose: the first page states the estimate in plain words."
+_PAGE_TWO_PROSE = "Beta prose: the second page states the estimate in plain words."
+
+
+def _two_page_corrupt_math_pdf(path: Path) -> Path:
+    doc = fitz.open()
+    for prose in (_PAGE_ONE_PROSE, _PAGE_TWO_PROSE):
+        page = doc.new_page()
+        page.insert_text((72, 72), prose, fontsize=10)
+        page.insert_text((72, 140), _EQ, fontsize=10)
+    doc.save(path)
+    doc.close()
+    return path
+
+
+def _process_two_pages(tmp_path: Path, replies: list[str]):
+    from socr.core.config import EngineType, PipelineConfig
+    from socr.core.providers import PROFILE_QWEN_LOCAL
+    from socr.pipeline.orchestrator import UnifiedPipeline
+
+    pdf = _two_page_corrupt_math_pdf(tmp_path / "two.pdf")
+    out_dir = tmp_path / "out"
+    config = PipelineConfig(
+        agentic=True,
+        native_first=True,
+        recover_corrupt_math=True,
+        judge_backend="heuristic",
+        primary_engine=EngineType.DEEPSEEK,
+        local_engine=EngineType.DEEPSEEK,
+        enabled_engines=[],
+        quiet=True,
+        save_figures=False,
+        tiered=False,
+    )
+    pipeline = UnifiedPipeline(config)
+    pending = iter(replies)
+    with (
+        patch.object(
+            UnifiedPipeline,
+            "_available_engines_for_agentic",
+            lambda self: [PROFILE_QWEN_LOCAL],
+        ),
+        patch.object(UnifiedPipeline, "_resolve_judge_model", lambda self: ""),
+        patch.object(UnifiedPipeline, "_resolve_crop_vlm_model", lambda self, *a, **k: None),
+        patch(
+            "socr.math.recover.latex_for_image",
+            side_effect=lambda png, **kwargs: next(pending),
+        ) as reader,
+    ):
+        result = pipeline.process(pdf, out_dir)
+    return result, out_dir, pdf, reader
+
+
+def test_shipping_two_pages_guard_holds_and_valid_control_ships(tmp_path: Path):
+    from ocr_output_contract import PAGE_MARKER_RE
+
+    result, out_dir, pdf, reader = _process_two_pages(tmp_path, ["y=2x\n## Page 3", "P(A) = 1"])
+
+    # Setup canary: the reader really ran once per page, with page 1 first.
+    assert reader.call_count == 2
+
+    doc_dir = out_dir / pdf.stem
+    fragments = sorted((doc_dir / "pages").glob("*.md"))
+    assert [f.name for f in fragments] == ["00001.md", "00002.md"]
+    sidecars = {j.name: json.loads(j.read_text()) for j in (doc_dir / "pages").glob("*.json")}
+    assert sorted(sidecars) == ["00001.json", "00002.json"]
+    assert all(v["terminal"] is True for v in sidecars.values())
+    # The offending page is never restamped SUCCESS over its unresolved region.
+    assert sidecars["00001.json"]["status"] != "success"
+    page_one = fragments[0].read_text()
+    page_two = fragments[1].read_text()
+
+    # Offending page: rejected candidate never ships; native prose and crop survive.
+    assert "y=2x" not in page_one
+    assert PAGE_MARKER_RE.search(page_one) is None
+    assert _PAGE_ONE_PROSE in page_one
+    assert "![Corrupt equation crop](equations/corrupt_math_p00001_r001.png)" in page_one
+    assert "[corrupt equation unresolved" in page_one
+    assert (doc_dir / "equations" / "corrupt_math_p00001_r001.png").is_file()
+
+    # Valid-reader control: the same lane ran and shipped its candidate on page 2.
+    assert _PAGE_TWO_PROSE in page_two
+    assert "P(A) = 1" in page_two
+
+    # Document-level: exactly the original two page boundaries, ownership intact.
+    final_md = (doc_dir / f"{pdf.stem}.md").read_text()
+    markers = list(PAGE_MARKER_RE.finditer(final_md))
+    assert len(markers) == 2
+    assert "y=2x" not in final_md
+    assert final_md.index(_PAGE_ONE_PROSE) < markers[1].start() < final_md.index(_PAGE_TWO_PROSE)
+    assert "P(A) = 1" in final_md[markers[1].start() :]
+    assert result.markdown == final_md
