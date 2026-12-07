@@ -41,11 +41,15 @@ class ManifestReplayReport:
     manifest_path: Path
     page_count: int
     recorded_gemini_pages: int = 0
-    old_gemini_pages: int = 0
     new_gemini_pages: int = 0
     engine_final: Counter = field(default_factory=Counter)
     block_reasons: Counter = field(default_factory=Counter)
     rows: list[PageReplayRow] = field(default_factory=list)
+
+    @property
+    def old_gemini_pages(self) -> int:
+        """Pages recorded with a Gemini attempt under the old rules (same count as recorded)."""
+        return self.recorded_gemini_pages
 
 
 def _last_reason_before_engine(journal: list[dict], engine: str) -> str:
@@ -209,7 +213,6 @@ def replay_manifest(path: Path, rules: ReplayRules | None = None) -> ManifestRep
         gemini_attempted = any(j.get("engine") == "gemini" for j in journal)
         if gemini_attempted:
             report.recorded_gemini_pages += 1
-            report.old_gemini_pages += 1
 
         qwen_reason = _last_reason_before_engine(journal, "gemini")
         would_new = gemini_attempted
