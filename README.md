@@ -175,9 +175,10 @@ socr batch <DIR> [OPTIONS]
   --limit N                    Process first N files
 
 socr preflight [OPTIONS]         Report which tools this run's flags need and whether they are
-                                 present; exit 1 if a needed one is missing (process and batch
-                                 run the same check before any page; so do library and
-                                 --hpc-sequential. --native-only does not exempt a tool:
+                                 present; exit 1 if a needed one is missing (process, batch, and
+                                 library run the same check before any page; `--hpc-sequential`
+                                 is retired in favor of the standard vLLM-backed UnifiedPipeline
+                                 via `--qwen-backend vllm`. --native-only does not exempt a tool:
                                  scans still reach OCR, so a convert-only run on a machine
                                  without a model passes --allow-missing model-server etc.
                                  The Python API (UnifiedPipeline.process) is not gated.)

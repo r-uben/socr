@@ -124,10 +124,11 @@ document budget cannot cover it.
     manifest. `build_manifest()` freezes the winning output per page; `replay()`
     reconstructs the document from cache with **no engine calls**.
 - `engines/`: one adapter per CLI engine implementing `BaseEngine`
-  (`qwen`, `gemma`, `gemini`, `deepseek`, `marker`, `glm`, `nougat`, `mistral`) + HPC vLLM
-  engines. `qwen` is listed first because it is the primary local workhorse --
-  `qwen3-vl:30b-a3b-instruct`, the model `CLAUDE.md` names as *the* local OCR model,
-  and the engine most runs actually use. `registry.py` resolves/probes engines.
+  (`qwen`, `gemma`, `gemini`, `deepseek`, `marker`, `glm`, `nougat`, `mistral`) plus
+  `vllm.py` (`VLLMEngine`) and `vllm_manager.py`. `qwen` is listed first because it is
+  the primary local workhorse -- `qwen3-vl:30b-a3b-instruct`, the model `CLAUDE.md`
+  names as *the* local OCR model, and the engine most runs actually use. `registry.py`
+  resolves/probes engines.
 - `judge/`: the OCR-faithfulness judge. `judge.py` (`JudgeVerdict`, prompt loader,
   parser), `ollama_judge.py` (local VLM), `benchmark.py` (score a judge against
   labeled pages). Prompt lives in `prompts/judge_page.md` (policy as data).
@@ -138,7 +139,6 @@ document budget cannot cover it.
     assembly. Writes the manifest.
   - `agentic.py`: `route_page()` (Python-owned per-page loop) + `PageJudge`
     adapters (`VLMPageJudge`, `HeuristicPageJudge`).
-  - `reconciler.py`, `hpc_pipeline.py`: reconciliation and the HPC/vLLM path.
 - `refinalize/`: offline post-processing CLIs (`socr-refinalize-*`) that re-finalize
   finished runs without re-running the original OCR pipeline (the optional
   `second_reader.py` tool can still make model calls): `own_text.py`, `point_drops.py`,
@@ -184,7 +184,8 @@ answerable without the manifest.
   cheapest-first and lets the judge escalate — no static "engine X handles math"
   capability tables.
 - **One pipeline.** `UnifiedPipeline` is the only orchestrator
-  (`StandardPipeline` was removed). `--hpc-sequential` is a thin dedicated path.
+  (`StandardPipeline` and `HPCPipeline` were removed; cluster vLLM runs use
+  `UnifiedPipeline` with `--qwen-backend vllm`).
 
 ## Testing
 - Install (editable, venv off iCloud): `uv pip install -e ".[dev]" --python ~/venvs/socr/bin/python`
