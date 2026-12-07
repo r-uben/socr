@@ -1,34 +1,30 @@
-"""GH-517: `hpc.enabled` selects the HPC lane, or it should not exist.
+"""GH-517 / 0a-07: fail-closed containment of ``--hpc-sequential``, ``hpc.enabled``,
+and ``HPCPipeline.process``.
 
-Found by the GH-142 flag sweep. `--hpc-sequential` wrote `config.hpc.enabled`
-and `config.hpc.sequential` and then built `HPCPipeline` from the LOCAL
-variable, so the flag worked while both fields were read nowhere in the source
-tree. `hpc.enabled: true` in a config file did nothing, and the lane was
-reachable only through the flag.
+Previously, ``--hpc-sequential`` and ``hpc.enabled: true`` routed ``process``
+into ``HPCPipeline``. ``HPCPipeline`` bypassed the agentic page-major
+verification loop and suffered silent-loss defects, so it is now contained
+fail-closed pending deletion:
 
-A config key that looks like a switch and is not one misleads exactly the way a
-flag does -- which is GH-142's whole thesis, one layer down. Its sibling
-`hpc.audit_enabled` IS read, which made the dead ones more convincing, not less.
-
-Both halves are handled, differently, because they are not the same case:
-
-- `hpc.enabled` becomes REAL: it selects the pipeline, from YAML as well as from
-  the flag.
-- `hpc.sequential` is REFUSED when false. There is one HPC mode -- sequential
-  model loading for a single GPU is what HPCPipeline implements -- so `false`
-  asks for something that does not exist. Running the sequential pipeline anyway
-  would be the flag-that-lies failure at the YAML layer.
+- ``socr process`` (and ``socr preflight`` / ``socr batch`` / ``socr library``)
+  refuse BOTH ``--hpc-sequential`` and config-only ``hpc.enabled: true`` with
+  ``click.UsageError`` BEFORE model probes, preflight, output directory
+  creation, or pipeline construction, pointing callers to the standard
+  vLLM-backed agentic pipeline.
+- ``HPCPipeline.process()`` raises ``RuntimeError`` immediately before loading
+  models, rendering pages, running OCR, or writing any files.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from click.testing import CliRunner
 
 from socr.cli import cli
-from socr.core.config import EngineType
+from socr.core.config import EngineType, PipelineConfig
 
 
 def _pdf(tmp_path: Path) -> Path:
@@ -39,16 +35,17 @@ def _pdf(tmp_path: Path) -> Path:
 
 
 def _config(tmp_path: Path, body: str) -> Path:
+    tmp_path.mkdir(parents=True, exist_ok=True)
     path = tmp_path / "socr.yaml"
     path.write_text(body)
     return path
 
 
-def _run(tmp_path: Path, body: str):
-    """Invoke `process` with a config file, capturing which pipeline was built."""
-    from unittest.mock import patch
-
+def _run(tmp_path: Path, body: str, extra_args: list[str] | None = None):
+    """Invoke `process` with a config file, capturing pipeline/probe/preflight calls."""
     built: list[str] = []
+    probes: list[str] = []
+    preflights: list[str] = []
 
     class _Recorder:
         def __init__(self, config):
@@ -61,38 +58,66 @@ def _run(tmp_path: Path, body: str):
     hpc = type("HPCPipeline", (_Recorder,), {})
     unified = type("UnifiedPipeline", (_Recorder,), {})
 
-    # #885: this file is about the HPC-vs-agentic lane switch, not engine
-    # selection, but the non-HPC lane in cli.py resolves AUTO before the
-    # (stubbed) pipeline is built. Pin it so the run does not shell out to
-    # `ollama`.
+    def _record_probe(_cfg=None):
+        probes.append("auto")
+        return EngineType.QWEN
+
+    def _record_preflight(*_a, **_k):
+        preflights.append("preflight")
+        return []
+
+    out_dir = tmp_path / "out"
+    args = [
+        "process",
+        str(_pdf(tmp_path)),
+        "-o",
+        str(out_dir),
+        "--config",
+        str(_config(tmp_path, body)),
+    ]
+    if extra_args:
+        args.extend(extra_args)
+
     with (
         patch("socr.pipeline.hpc_pipeline.HPCPipeline", hpc),
         patch("socr.pipeline.orchestrator.UnifiedPipeline", unified),
-        patch(
-            "socr.engines.registry.resolve_auto_engine_for_config",
-            lambda _cfg=None: EngineType.QWEN,
-        ),
+        patch("socr.engines.registry.resolve_auto_engine_for_config", _record_probe),
+        patch("socr.preflight.run_preflight", _record_preflight),
     ):
-        result = CliRunner().invoke(
-            cli, ["process", str(_pdf(tmp_path)), "--config", str(_config(tmp_path, body))]
-        )
-    return built, result
+        result = CliRunner().invoke(cli, args)
+    return built, probes, preflights, out_dir, result
 
 
-def test_a_config_file_can_reach_the_hpc_lane(tmp_path: Path) -> None:
-    """The fix: `hpc.enabled: true` selects HPCPipeline."""
-    built, _result = _run(tmp_path / "enabled", "hpc:\n  enabled: true\n  sequential: true\n")
+@pytest.mark.parametrize(
+    ("name", "yaml_body", "extra_args"),
+    [
+        ("enabled_seq", "hpc:\n  enabled: true\n  sequential: true\n", []),
+        ("bare_enabled", "hpc:\n  enabled: true\n", []),
+        ("non_seq", "hpc:\n  enabled: true\n  sequential: false\n", []),
+        ("enabled_dry_run", "hpc:\n  enabled: true\n", ["--dry-run"]),
+    ],
+)
+def test_config_only_hpc_enabled_refuses_fail_closed(
+    tmp_path: Path, name: str, yaml_body: str, extra_args: list[str]
+) -> None:
+    """Config-only ``hpc.enabled: true`` refuses before probes, preflight, mkdir, or pipeline."""
+    built, probes, preflights, out_dir, result = _run(tmp_path / name, yaml_body, extra_args)
 
-    assert built == ["HPCPipeline"], (
-        f"hpc.enabled: true did not select the HPC lane (built {built}); the "
-        "key looks like a switch and controls nothing"
+    assert result.exit_code != 0, (
+        f"hpc.enabled: true ({name}) was accepted (built {built}); HPCPipeline must fail closed"
     )
+    assert "hpc.enabled" in result.output, result.output
+    assert "vllm" in result.output.lower(), result.output
+    assert "agentic" in result.output.lower(), result.output
+    assert built == [], f"pipeline constructed before refusal: {built}"
+    assert probes == [], f"model probes ran before refusal: {probes}"
+    assert preflights == [], f"preflight ran before refusal: {preflights}"
+    assert not out_dir.exists(), f"output dir created before refusal: {out_dir}"
 
 
 def test_the_default_still_takes_the_agentic_pipeline(tmp_path: Path) -> None:
-    """Control. Without it, a change that always chose HPCPipeline would satisfy
-    the test above while breaking every ordinary run."""
-    built, _result = _run(tmp_path / "default", "quiet: true\n")
+    """Control: a default config still selects UnifiedPipeline."""
+    built, _probes, _preflights, _out_dir, _result = _run(tmp_path / "default", "quiet: true\n")
 
     assert built == ["UnifiedPipeline"], (
         f"a default config no longer takes the agentic path: {built}"
@@ -100,48 +125,16 @@ def test_the_default_still_takes_the_agentic_pipeline(tmp_path: Path) -> None:
 
 
 def test_hpc_enabled_false_is_not_the_hpc_lane(tmp_path: Path) -> None:
-    """The other direction: the key must be read, not merely present."""
-    built, _result = _run(tmp_path / "off", "hpc:\n  enabled: false\n  sequential: true\n")
+    """Control: ``hpc.enabled: false`` still selects UnifiedPipeline."""
+    built, _probes, _preflights, _out_dir, _result = _run(
+        tmp_path / "off", "hpc:\n  enabled: false\n  sequential: true\n"
+    )
 
     assert built == ["UnifiedPipeline"], f"hpc.enabled: false selected the HPC lane anyway: {built}"
 
 
-def test_a_non_sequential_hpc_config_is_refused(tmp_path: Path) -> None:
-    """`sequential: false` asks for a mode that does not exist.
-
-    Still reachable after GH-536 raised the DEFAULT to true, which is the point
-    of keeping this case: the default change must make a bare enable work
-    without making the guard unreachable for someone who typed the invalid
-    value.
-
-    Silently running the sequential pipeline would be the failure this ticket
-    family is about: a setting that reads as a choice and is not one. The error
-    must say which key and what to do, not just fail.
-    """
-    built, result = _run(tmp_path / "nonseq", "hpc:\n  enabled: true\n  sequential: false\n")
-
-    assert result.exit_code != 0, (
-        f"hpc.sequential: false was accepted (built {built}); the run would have "
-        "used sequential loading while the config said otherwise"
-    )
-    assert "hpc.sequential" in result.output, (
-        f"the refusal does not name the key that caused it: {result.output!r}"
-    )
-    assert built == [], f"a pipeline was built before the config was rejected: {built}"
-
-
 def test_batch_refuses_an_hpc_config_rather_than_ignoring_it(tmp_path: Path) -> None:
-    """cubic P2 on #535: making `hpc.enabled` authoritative for ONE command.
-
-    `process` honours it now. `batch` does not implement the HPC lane at all --
-    `HPCPipeline` has no `process_batch` -- so accepting the config there would
-    run the agentic pipeline while the config asked for HPC. That is the same
-    silent-ignore this ticket exists to remove, newly created by fixing it one
-    command over.
-
-    Refused rather than routed: routing would mean inventing a batch loop for a
-    pipeline that has none, which is a feature rather than a bug fix.
-    """
+    """``batch`` continues to refuse ``hpc.enabled: true`` without advising ``--hpc-sequential``."""
     tmp = tmp_path / "batch_hpc"
     tmp.mkdir(parents=True, exist_ok=True)
     (tmp / "d.pdf").write_bytes(b"%PDF-1.4\n")
@@ -163,12 +156,13 @@ def test_batch_refuses_an_hpc_config_rather_than_ignoring_it(tmp_path: Path) -> 
     assert "hpc.enabled" in result.output, (
         f"the refusal does not name the setting that caused it: {result.output!r}"
     )
+    assert "--hpc-sequential" not in result.output, (
+        f"batch refusal must not recommend retired --hpc-sequential: {result.output!r}"
+    )
 
 
 def test_batch_still_works_without_an_hpc_config(tmp_path: Path) -> None:
     """Control: the refusal must be scoped to HPC configs, not to batch."""
-    from unittest.mock import patch
-
     tmp = tmp_path / "batch_plain"
     tmp.mkdir(parents=True, exist_ok=True)
     (tmp / "d.pdf").write_bytes(b"%PDF-1.4\n")
@@ -179,11 +173,6 @@ def test_batch_still_works_without_an_hpc_config(tmp_path: Path) -> None:
         def __init__(self, config):
             built.append("UnifiedPipeline")
             self.config = config
-            # A real outcome, because the CLI reads `last_outcome.exit_code`
-            # after the batch (cubic P2 on #535). Leaving it None made the
-            # command fail AFTER constructing the pipeline, and this test still
-            # passed -- it asserted construction and never looked at the exit
-            # code, so "batch still works" was not what it measured.
             from ocr_output_contract import RunOutcome
 
             self.last_outcome = RunOutcome()
@@ -207,45 +196,16 @@ def test_batch_still_works_without_an_hpc_config(tmp_path: Path) -> None:
         f"output={result.output!r}"
     )
     assert result.exit_code == 0, (
-        f"an ordinary batch did not succeed (exit {result.exit_code}): "
-        f"{result.output!r}. Constructing the pipeline is not the same as "
-        "running, which is what this control claims."
+        f"an ordinary batch did not succeed (exit {result.exit_code}): {result.output!r}."
     )
 
 
-def test_a_bare_hpc_enabled_selects_the_lane(tmp_path: Path) -> None:
-    """GH-536: `hpc.enabled: true` alone must work.
-
-    Every positive case above writes BOTH keys, so the footgun this covers was
-    green: with `sequential` defaulting to False, a bare enable hit the GH-517
-    guard and was refused -- a guard meant for someone explicitly asking for a
-    mode that does not exist, firing on someone who asked for the only one.
-
-    Omitted and explicit-false are indistinguishable after `from_file`, so the
-    DEFAULT is what separates them. It is True now, because sequential is the
-    only HPC mode.
-    """
-    built, result = _run(tmp_path / "bare", "hpc:\n  enabled: true\n")
-
-    assert built == ["HPCPipeline"], (
-        f"a bare hpc.enabled: true did not select the HPC lane (built {built}); "
-        f"output={result.output!r}"
-    )
-
-
-def test_the_flag_still_selects_the_lane(tmp_path: Path) -> None:
-    """GH-541: `--hpc-sequential` end to end, which no case covered.
-
-    Every other case here drives the config file. GH-517 changed the flag from
-    "build HPCPipeline directly" to "set the config, then let the config
-    choose", so the flag now depends on a second step -- and the GH-142 audit
-    covers only that `hpc.enabled` has a consumer, not that the flag reaches it.
-
-    One CliRunner case closes that: flag in, HPC lane out.
-    """
-    from unittest.mock import patch
-
+@pytest.mark.parametrize("extra_args", [[], ["--dry-run"]])
+def test_hpc_sequential_flag_refuses_fail_closed(tmp_path: Path, extra_args: list[str]) -> None:
+    """``--hpc-sequential`` refuses before model probes, preflight, mkdir, or pipeline."""
     built: list[str] = []
+    probes: list[str] = []
+    preflights: list[str] = []
 
     class _Recorder:
         def __init__(self, config):
@@ -257,15 +217,89 @@ def test_the_flag_still_selects_the_lane(tmp_path: Path) -> None:
 
     hpc = type("HPCPipeline", (_Recorder,), {})
     unified = type("UnifiedPipeline", (_Recorder,), {})
+    out_dir = tmp_path / "out"
 
     with (
         patch("socr.pipeline.hpc_pipeline.HPCPipeline", hpc),
         patch("socr.pipeline.orchestrator.UnifiedPipeline", unified),
+        patch(
+            "socr.engines.registry.resolve_auto_engine_for_config",
+            lambda _cfg=None: probes.append("auto") or EngineType.QWEN,
+        ),
+        patch(
+            "socr.preflight.run_preflight", lambda *_a, **_k: preflights.append("preflight") or []
+        ),
     ):
-        CliRunner().invoke(cli, ["process", str(_pdf(tmp_path / "flag")), "--hpc-sequential"])
+        result = CliRunner().invoke(
+            cli,
+            [
+                "process",
+                str(_pdf(tmp_path / "flag")),
+                "-o",
+                str(out_dir),
+                "--hpc-sequential",
+                *extra_args,
+            ],
+        )
 
-    assert built == ["HPCPipeline"], (
-        f"--hpc-sequential no longer reaches the HPC lane (built {built}); since "
-        "GH-517 the flag routes through the config, so the two steps have to "
-        "stay connected"
-    )
+    assert result.exit_code != 0, f"--hpc-sequential was accepted: {result.output!r}"
+    assert "--hpc-sequential" in result.output, result.output
+    assert "vllm" in result.output.lower(), result.output
+    assert "agentic" in result.output.lower(), result.output
+    assert built == [], f"pipeline constructed before refusal: {built}"
+    assert probes == [], f"model probes ran before refusal: {probes}"
+    assert preflights == [], f"preflight ran before refusal: {preflights}"
+    assert not out_dir.exists(), f"output dir created before refusal: {out_dir}"
+
+
+def test_preflight_refuses_hpc_enabled_fail_closed(tmp_path: Path) -> None:
+    """``socr preflight`` refuses ``hpc.enabled: true`` before probing models."""
+    probes: list[str] = []
+    preflights: list[str] = []
+    cfg_path = _config(tmp_path / "pre", "hpc:\n  enabled: true\n")
+
+    with (
+        patch(
+            "socr.engines.registry.resolve_auto_engine_for_config",
+            lambda _cfg=None: probes.append("auto") or EngineType.QWEN,
+        ),
+        patch(
+            "socr.preflight.run_preflight", lambda *_a, **_k: preflights.append("preflight") or []
+        ),
+    ):
+        result = CliRunner().invoke(cli, ["preflight", "--config", str(cfg_path)])
+
+    assert result.exit_code != 0, result.output
+    assert "hpc.enabled" in result.output, result.output
+    assert probes == [], f"model probes ran before refusal: {probes}"
+    assert preflights == [], f"preflight ran before refusal: {preflights}"
+
+
+def test_direct_hpc_pipeline_process_refuses_fail_closed(tmp_path: Path) -> None:
+    """Direct ``HPCPipeline.process()`` fails closed before loading models, OCR, or writing."""
+    from socr.pipeline.hpc_pipeline import HPCPipeline
+
+    pdf = _pdf(tmp_path / "direct")
+    out_dir = tmp_path / "direct_out"
+    pipeline = HPCPipeline(PipelineConfig(quiet=True))
+
+    with (
+        patch(
+            "socr.pipeline.hpc_pipeline.DocumentHandle.from_path",
+            side_effect=AssertionError("DocumentHandle.from_path must not run"),
+        ),
+        patch.object(
+            pipeline.server_manager,
+            "start",
+            side_effect=AssertionError("VLLMServerManager.start must not run"),
+        ),
+    ):
+        with pytest.raises(RuntimeError) as exc_info:
+            pipeline.process(pdf, out_dir)
+
+    msg = str(exc_info.value)
+    assert "HPCPipeline" in msg, msg
+    assert "UnifiedPipeline" in msg, msg
+    assert "vllm" in msg.lower(), msg
+    assert "retired" in msg.lower() or "disabled" in msg.lower(), msg
+    assert not out_dir.exists(), f"output dir created despite fail-closed error: {out_dir}"

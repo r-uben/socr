@@ -214,10 +214,12 @@ CLASSIFIED: dict[str, tuple[str, str]] = {
         AGENTIC,
         "native_cell_gating; gates _apply_native_cell_check_demotion on the agentic loop",
     ),
-    # -- non-agentic by design
-    "fallback": (REJECTED, "GH-142: no execution reader; raises UsageError"),
-    "hpc_sequential": (NON_AGENTIC, "HPC lane only; sets hpc.enabled, read at pipeline choice"),
     # -- rejected outright
+    "fallback": (REJECTED, "GH-142: no execution reader; raises UsageError"),
+    "hpc_sequential": (
+        REJECTED,
+        "GH-517 / 0a-07: HPCPipeline retired/disabled due to silent-loss defects; raises UsageError",
+    ),
     "no_audit": (REJECTED, "GH-139: no consumer in any mode; raises UsageError"),
     "no_judge_hard_pages": (REJECTED, "GH-142: gates nothing; raises UsageError"),
 }

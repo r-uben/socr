@@ -460,42 +460,36 @@ def test_the_run_records_what_it_went_without(tmp_path: Path) -> None:
 # --- every CLI path that processes pages is gated -----------------------------------------
 
 
-def test_hpc_lane_is_gated_and_records_what_it_went_without(
+def test_hpc_sequential_refuses_before_preflight_or_pipeline_construction(
     pdf: Path, tmp_path: Path, others_present, monkeypatch
 ) -> None:
-    monkeypatch.setattr(preflight, "check_engine_cli", _REAL_CHECK_ENGINE_CLI)
-    nougat = types.SimpleNamespace(cli_command="nougat", name="nougat", is_available=lambda: False)
+    """0a-07: ``--hpc-sequential`` fails closed before preflight or pipeline construction."""
     built: list = []
 
     class _Hpc:
         def __init__(self, config) -> None:
-            self.processed: list = []
             built.append(self)
 
-        def process(self, pdf_path, output_dir=None):
-            from socr.core.result import DocumentStatus, EngineResult
-
-            self.processed.append(pdf_path)
-            return EngineResult(document_path=pdf_path, engine="hpc", status=DocumentStatus.SUCCESS)
-
-    base = ["process", str(pdf), "-o", str(tmp_path / "out"), "--hpc-sequential"]
+    out_dir = tmp_path / "out"
+    base = ["process", str(pdf), "-o", str(out_dir), "--hpc-sequential"]
     runner = CliRunner()
 
-    def tesseract_probed(*a, **k):
-        raise AssertionError("the HPC lane probed Tesseract, a tool it does not use")
+    def probe_or_preflight_forbidden(*a, **k):
+        raise AssertionError("preflight/probes must not run for retired --hpc-sequential")
 
     with (
         patch("socr.pipeline.hpc_pipeline.HPCPipeline", _Hpc),
-        patch.object(preflight, "get_engine", return_value=nougat),
-        patch.object(preflight, "classical_ocr_backend_state", side_effect=tesseract_probed),
+        patch.object(preflight, "run_preflight", side_effect=probe_or_preflight_forbidden),
+        patch.object(
+            preflight, "classical_ocr_backend_state", side_effect=probe_or_preflight_forbidden
+        ),
     ):
         stopped = runner.invoke(cli, base)
         allowed = runner.invoke(cli, [*base, "--allow-missing", "engine-cli"])
-    assert stopped.exit_code != 0 and allowed.exit_code == 0, (stopped.output, allowed.output)
-    assert built[0].processed == [] and len(built[1].processed) == 1
-    assert built[1].ran_without == [preflight.CHECK_ENGINE_CLI]
-    # The lane uses no judge, Tesseract or maths reader, so none of them is needed.
-    assert "tesseract      not needed" in stopped.output
+    assert stopped.exit_code != 0 and allowed.exit_code != 0, (stopped.output, allowed.output)
+    assert "--hpc-sequential" in stopped.output
+    assert built == []
+    assert not out_dir.exists()
 
 
 def test_library_is_gated_and_records_what_it_went_without(tmp_path: Path, monkeypatch) -> None:
