@@ -826,8 +826,6 @@ def _visible_layer_plain(page) -> str:
 
     if upright_rotation_for(page) == 0:
         try:
-            import fitz
-
             page_pix = page.get_pixmap(matrix=mat, alpha=False)
         except Exception:
             logger.debug("text-layer ink page render failed", exc_info=True)
@@ -1215,7 +1213,6 @@ def build_scanned_evidence(
     *,
     ocr_image_fn: OcrImageFn | None = None,
     include_text_layer: bool = True,
-    text_layer_from_words: bool = False,
     allow_full_page_ocr: bool = True,
     dpi: int = _EVIDENCE_OCR_DPI,
 ) -> SourceEvidenceBundle:
@@ -1225,9 +1222,6 @@ def build_scanned_evidence(
 
     ``dpi`` is the raster resolution of the pixel readings (#1357: the extra
     rungs of ``widen_scanned_evidence`` pass the ladder's resolutions).
-
-    ``text_layer_from_words=True`` reads the layer via ``get_text("words")`` (for
-    rotated born-digital pages) instead of a single ``get_text()`` blob.
 
     GH-163 review (cubic P1): the text layer is the FIRST source merged in, and
     the full-page raster branch below only fires when nothing else produced any
@@ -1282,14 +1276,11 @@ def build_scanned_evidence(
     ambiguous = 0
 
     if include_text_layer:
-        if text_layer_from_words:
-            n_plain, c_plain, a_plain = _tokens_from_page_text_layer(page)
-        else:
-            try:
-                plain = page.get_text() or ""
-            except Exception:
-                plain = ""
-            n_plain, c_plain, a_plain = _tokens_and_dash_led(plain)
+        try:
+            plain = page.get_text() or ""
+        except Exception:
+            plain = ""
+        n_plain, c_plain, a_plain = _tokens_and_dash_led(plain)
         ambiguous += a_plain
         numeric, content = _merge_evidence(numeric, content, n_plain, c_plain)
 
@@ -1825,7 +1816,6 @@ def verify_scanned_table(
             page,
             ocr_image_fn=ocr_image_fn,
             include_text_layer=native_trusted is not False and layer_is_evidence,
-            text_layer_from_words=False,
         )
     # #1355: a second reading only stands in for a LOSSY RASTER witness. The pixel-only bundle is
     # one throughout; the born-digital bundle is one PER TOKEN (its ``pixel_numeric`` /

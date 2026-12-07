@@ -1444,8 +1444,6 @@ def _carries_minus(text: str) -> bool:
 # A glyph the builder put on a line of its own is exactly the case this check exists for.
 SIGN_BAND_TOL = LINE_CENTRE_TOL
 
-_RANGE_DASHES = "\u2013\u2014\u2012"  # en dash, em dash, figure dash: a minus or a range separator
-
 
 def _is_word_box(w, t) -> bool:
     return w[0] == t.x0 and w[2] == t.x1 and str(w[4]) == t.text

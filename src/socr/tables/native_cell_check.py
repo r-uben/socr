@@ -143,40 +143,10 @@ def _header_year_mismatch(result: BindingResult, markdown: str) -> bool:
     model_years = _model_header_years_from_markdown(markdown)
     if not model_years:
         return False
-    if not model_years:
-        return False
     native_years = _native_header_year_tokens(result)
     if not native_years or len(native_years) != len(model_years):
         return False
     return list(model_years) != list(native_years)
-
-
-def _soft_row_label_mismatch(candidate_label: str, native_path: tuple[str, ...]) -> bool:
-    """Wrapped/truncated native labels or unverifiable columns → doubt, not contradiction."""
-    native_text = " ".join(p.strip() for p in native_path if p.strip())
-    cand_k = normalize_label(candidate_label)
-    native_k = normalize_label(native_text)
-    last_k = normalize_label(native_path[-1].strip()) if native_path else ""
-    if not cand_k or not (native_k or last_k):
-        return True
-    keys = [k for k in (native_k, last_k) if k]
-    if any(cand_k == k for k in keys):
-        return False
-    for nk in keys:
-        if nk.startswith(cand_k) or cand_k.startswith(nk):
-            return True
-    return False
-
-
-def _row_label_contradictions_are_soft(result: BindingResult) -> bool:
-    if not result.row_label_contradictions:
-        return True
-    if result.column_binding_unverifiable:
-        return True
-    return all(
-        _soft_row_label_mismatch(rl.candidate_label, rl.row_path)
-        for rl in result.row_label_contradictions
-    )
 
 
 def _row_has_numeric_data(cand_row: list[str]) -> bool:
@@ -658,10 +628,6 @@ def classify_binding_for_cell_check(
         if not _model_covers_native_data_rows(result, markdown):
             return NativeCellOutcome.AMBIGUOUS
         return NativeCellOutcome.VERIFIED
-    if result.row_label_contradictions and result.column_binding_unverifiable:
-        return NativeCellOutcome.AMBIGUOUS
-    if mismatches:
-        return NativeCellOutcome.AMBIGUOUS
     return NativeCellOutcome.AMBIGUOUS
 
 

@@ -80,7 +80,6 @@ logger = logging.getLogger(__name__)
 SIGN = "sign"
 ROW_SHIFT = "row_shift"
 NUMBER_ABSENT = "number_absent"
-CONTRADICTION_KINDS: tuple[str, ...] = (SIGN, ROW_SHIFT, NUMBER_ABSENT)
 
 #: Outcome of one check.
 CONTRADICTED = "contradicted"
@@ -607,16 +606,6 @@ def _box_has_numbers_beyond_markdown(
         return False
     extra = in_box - covered
     return sum(extra.values()) >= 1
-
-
-def _is_ruled_subpanel_geometry(
-    outer: tuple[float, float, float, float],
-    inner: tuple[float, float, float, float],
-) -> bool:
-    return (
-        _box_contains(outer, inner)
-        and (_box_area_tuple(inner) / max(_box_area_tuple(outer), 1.0)) < 0.55
-    )
 
 
 def refine_check_region(
