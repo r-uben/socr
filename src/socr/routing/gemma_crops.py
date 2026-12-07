@@ -17,16 +17,22 @@ class GemmaCropPlan:
     full_page_unverified: bool = False
 
 
-def _forbidden_rects(page) -> list:
-    """Table and equation regions that must not be cut."""
+def _forbidden_rects(page) -> tuple[list, bool]:
+    """Table and equation regions that must not be cut.
+
+    Returns ``(rects, complete)``. ``complete`` is False when table or equation
+    detection raised, so the forbidden regions are unknown and the caller must
+    not treat any split as layout-safe.
+    """
     import fitz
 
     rects: list[fitz.Rect] = []
+    complete = True
     try:
         for t in page.find_tables() or []:
             rects.append(fitz.Rect(t.bbox))
     except Exception:
-        pass
+        complete = False
     try:
         blocks = page.get_text("dict", flags=fitz.TEXT_PRESERVE_LIGATURES)["blocks"]
         for block in blocks:
@@ -40,8 +46,8 @@ def _forbidden_rects(page) -> list:
             if "$" in text or "\\(" in text or "\\[" in text:
                 rects.append(fitz.Rect(block["bbox"]))
     except Exception:
-        pass
-    return rects
+        complete = False
+    return rects, complete
 
 
 def _split_intersects_forbidden(split_is_vertical: bool, coord: float, forbidden: list) -> bool:
@@ -116,7 +122,10 @@ def plan_gemma_page_crops(page) -> GemmaCropPlan:
     import fitz
 
     rect = page.rect
-    forbidden = _forbidden_rects(page)
+    forbidden, forbidden_known = _forbidden_rects(page)
+    if not forbidden_known:
+        # Table/equation regions are unknown: no crop split can be proven safe.
+        return GemmaCropPlan(clips=(("full", fitz.Rect(rect)),), full_page_unverified=True)
     clips: tuple[tuple[str, object], ...] | None = None
     try:
         words = page.get_text("words")
@@ -124,7 +133,9 @@ def plan_gemma_page_crops(page) -> GemmaCropPlan:
         if gutter is not None:
             clips = _two_column_clips(page, gutter, forbidden)
     except Exception:
-        clips = None
+        # Column layout is unknown: a horizontal split could cut across both
+        # columns, so fail closed instead of falling through to single-column.
+        return GemmaCropPlan(clips=(("full", fitz.Rect(rect)),), full_page_unverified=True)
     if clips is None:
         clips = _single_column_clips(page, forbidden)
     if clips is None:

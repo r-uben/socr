@@ -87,6 +87,143 @@ def test_gemma_crop_gutter_matches_reconstruct_detector() -> None:
     assert plan.full_page_unverified is False
 
 
+def _two_block_page() -> fitz.Document:
+    doc = fitz.open()
+    page = doc.new_page(width=400, height=600)
+    page.insert_text((50, 100), "Top section text here.", fontsize=12)
+    page.insert_text((50, 420), "Bottom section continues.", fontsize=12)
+    return doc
+
+
+def test_find_tables_failure_fails_closed_through_guard() -> None:
+    """find_tables() raising must not yield a verified (audit_passed=True) page.
+
+    Control: the same page with find_tables() working gets split crops and
+    audit_passed=True. The raising case must differ: full-page, unverified.
+    """
+    text = "Top section text here.\n\nBottom section continues."
+
+    doc = _two_block_page()
+    plan_ok = plan_gemma_page_crops(doc[0])
+    out_ok = apply_gemma_output_guards(
+        text,
+        page_num=1,
+        max_output_tokens=4096,
+        full_page_unverified=plan_ok.full_page_unverified,
+    )
+    doc.close()
+    assert len(plan_ok.clips) == 2
+    assert out_ok.audit_passed is True
+
+    doc = _two_block_page()
+    with patch.object(fitz.Page, "find_tables", side_effect=RuntimeError("tables boom")):
+        plan_err = plan_gemma_page_crops(doc[0])
+    out_err = apply_gemma_output_guards(
+        text,
+        page_num=1,
+        max_output_tokens=4096,
+        full_page_unverified=plan_err.full_page_unverified,
+    )
+    doc.close()
+    assert plan_err.full_page_unverified is True
+    assert out_err.audit_passed is False
+
+
+def _get_text_raising_on(option_to_raise: str, *, require_flags: bool = False):
+    """Return a ``Page.get_text`` replacement that raises only for one option.
+
+    With ``require_flags`` only calls that also pass ``flags=`` raise. The
+    equation-region scan is the one ``dict`` call that passes flags; the
+    single-column planner calls ``get_text("dict")`` without them, so this
+    keeps that sibling call working and the test pins the equation scan alone.
+    """
+    real_get_text = fitz.Page.get_text
+
+    def _get_text(self, option="text", *args, **kwargs):
+        if option == option_to_raise and (not require_flags or "flags" in kwargs):
+            raise RuntimeError(f"{option_to_raise} boom")
+        return real_get_text(self, option, *args, **kwargs)
+
+    return _get_text
+
+
+def test_equation_scan_failure_fails_closed_through_guard() -> None:
+    """get_text("dict") raising (equation-region scan) must not yield audit_passed=True.
+
+    Control: find_tables() and get_text("words") succeed, so the page splits into
+    2 clips with audit_passed=True. The raising case differs only in the dict call.
+    """
+    text = "Top section text here.\n\nBottom section continues."
+
+    doc = _two_block_page()
+    plan_ok = plan_gemma_page_crops(doc[0])
+    out_ok = apply_gemma_output_guards(
+        text,
+        page_num=1,
+        max_output_tokens=4096,
+        full_page_unverified=plan_ok.full_page_unverified,
+    )
+    doc.close()
+    assert len(plan_ok.clips) == 2
+    assert out_ok.audit_passed is True
+
+    doc = _two_block_page()
+    with patch.object(fitz.Page, "get_text", _get_text_raising_on("dict", require_flags=True)):
+        plan_err = plan_gemma_page_crops(doc[0])
+    out_err = apply_gemma_output_guards(
+        text,
+        page_num=1,
+        max_output_tokens=4096,
+        full_page_unverified=plan_err.full_page_unverified,
+    )
+    doc.close()
+    assert plan_err.full_page_unverified is True
+    assert out_err.audit_passed is False
+
+
+@pytest.mark.parametrize("failing", ["words", "gutter"])
+def test_column_layout_failure_fails_closed_through_guard(failing: str) -> None:
+    """Column-layout probe raising must not fall through to single-column splits.
+
+    Control: find_tables() and get_text("dict") succeed, so the page splits into
+    2 clips with audit_passed=True. The raising case must be full-page, unverified,
+    because a horizontal split could cut across both columns.
+    """
+    text = "Top section text here.\n\nBottom section continues."
+
+    doc = _two_block_page()
+    plan_ok = plan_gemma_page_crops(doc[0])
+    out_ok = apply_gemma_output_guards(
+        text,
+        page_num=1,
+        max_output_tokens=4096,
+        full_page_unverified=plan_ok.full_page_unverified,
+    )
+    doc.close()
+    assert len(plan_ok.clips) == 2
+    assert out_ok.audit_passed is True
+
+    doc = _two_block_page()
+    if failing == "words":
+        patcher = patch.object(fitz.Page, "get_text", _get_text_raising_on("words"))
+    else:
+        patcher = patch(
+            "socr.routing.gemma_crops.detect_column_gutter",
+            side_effect=RuntimeError("gutter boom"),
+        )
+    with patcher:
+        plan_err = plan_gemma_page_crops(doc[0])
+    out_err = apply_gemma_output_guards(
+        text,
+        page_num=1,
+        max_output_tokens=4096,
+        full_page_unverified=plan_err.full_page_unverified,
+    )
+    doc.close()
+    assert plan_err.full_page_unverified is True
+    assert out_err.audit_passed is False
+
+
 def test_parse_token_usage_ignores_total_tokens() -> None:
     stderr = "prompt_tokens: 100\ntotal_tokens: 9999\ncompletion_tokens: 42"
     inp, out = parse_token_usage(stderr, "")
