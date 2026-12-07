@@ -398,36 +398,6 @@ def _parse_reading_status(
     return "ok", raw, norm, model, len(tables)
 
 
-def _valid_reading(
-    rec: dict | None,
-    *,
-    expected_checksum: str,
-    expected_doc: str,
-    expected_page: int,
-    min_tables: int,
-    expected_family: str = "",
-) -> tuple[bool, str, str, str]:
-    """Validate one reading JSON record. Returns ``(ok, raw_text, norm_tables, model)``.
-
-    Fails closed unless the reading carries a non-empty ``input_checksum`` matching
-    *expected_checksum*, names *expected_doc* and *expected_page*, names a recognized
-    ``model`` matching *expected_family* (when given), finished cleanly
-    (``finish_reason`` absent/empty or ``"stop"``), has closed markup, and contains at
-    least *min_tables* parsed markdown/HTML tables.
-    """
-    status, raw, norm, model, _n_tables = _parse_reading_status(
-        rec,
-        expected_checksum=expected_checksum,
-        expected_doc=expected_doc,
-        expected_page=expected_page,
-        min_tables=min_tables,
-        expected_family=expected_family,
-    )
-    if status != "ok":
-        return False, "", "", ""
-    return True, raw, norm, model
-
-
 def _has_competing_independent_pair(dissent_norms: list[tuple[str, str]]) -> bool:
     """True when dissenting readers themselves contain two distinct, independent vision
     readers that bidirectionally agree on a different table reading (a 2-vs-2 split)."""
