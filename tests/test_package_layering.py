@@ -12,6 +12,8 @@ DAG encoded here:
   ``socr.refinalize``: offline re-finalization tools sit above the runtime
   pipeline and may consume shared core/pipeline helpers, never the reverse.
 * ``socr.preflight`` MUST NOT import ``socr.cli``.
+* ``socr.core`` MUST NOT import ``socr.judge`` or ``socr.tables.image_locate``.
+* ``socr.engines`` MUST NOT import ``socr.tables.extract``.
 * A private (``_``-prefixed) name MUST NOT be imported across first-level
   ``socr.*`` packages.
 

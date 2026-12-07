@@ -94,7 +94,7 @@ ROW_BINDING_EVENT_KINDS: frozenset[str] = frozenset(
 #: ``ROW_BINDING_EVENT_KINDS`` (the check's rollback must never drop it).
 TABLE_POINT_REPAIRED_KIND = "table_point_repaired"
 
-#: All audit-event kinds this module defines, for callers that want to
+#: All four table-ladder terminal audit-event kinds, for callers that want to
 #: sanity-check membership without importing each constant by name.
 TABLE_LADDER_EVENT_KINDS: frozenset[str] = frozenset(
     {

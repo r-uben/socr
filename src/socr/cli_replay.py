@@ -1,7 +1,6 @@
 """``replay``, ``cascade-replay`` and ``judge-benchmark`` subcommands.
 
-Moved verbatim out of ``socr.cli``, which re-exports them. Imported at the bottom of
-``socr.cli`` after the ``cli`` group is bound.
+Moved verbatim out of ``socr.cli``, which re-exports them.
 """
 
 from pathlib import Path

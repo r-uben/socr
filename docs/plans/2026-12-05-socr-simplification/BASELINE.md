@@ -3,7 +3,7 @@
 **Ticket:** `W0b-03`
 **HEAD SHA:** `026fca3666e09fd8496e25cc85e7c1deb3bf9c85`
 **Branch:** `refactor/w0b-03-seams-baseline` (off `refactor/socr-simplification` / `main` at `026fca36`)
-**Worktree:** `/Users/rubenffuertes/.herdr/worktrees/socr/refactor-w0b-03-seams-baseline`
+**Worktree:** `$WT`
 **Import Canary (`G0`):** `src/socr/__init__.py` resolved inside worktree (`PYTHONPATH=$WT/src`)
 
 ---
@@ -22,14 +22,14 @@
 
 ## 2. CI Formatter (`G4`)
 
-- **Command:** `HOME=/Users/rubenffuertes uvx ruff@0.16.0 format --check .`
+- **Command:** `HOME=$HOME uvx ruff@0.16.0 format --check .`
 - **Observed Result:** `1188 files already formatted` (exit `0`)
 
 ---
 
 ## 3. Mypy Baseline (`G5`)
 
-- **Pinned Version & Command:** `mypy 2.4.1` — `HOME=/Users/rubenffuertes PYTHONPATH="$WT/src" uvx mypy==2.4.1 src/socr/ --ignore-missing-imports`
+- **Pinned Version & Command:** `mypy 2.4.1` — `HOME=$HOME PYTHONPATH="$WT/src" uvx mypy==2.4.1 src/socr/ --ignore-missing-imports`
 - **CI Note:** GitHub CI produces **no** mypy count: `mypy` is not in `pyproject.toml` or `uv.lock`, so the CI step (`uv run mypy src/socr/ --ignore-missing-imports`) currently fails to spawn `mypy` (`No such file or directory`, exit `2`, masked by `continue-on-error`). Gate **G5** is therefore measured locally against this pinned `mypy 2.4.1` baseline, not against CI.
 - **Observed Total:** **`Found 313 errors in 61 files (checked 171 source files)`** (exit `1`)
 
@@ -105,7 +105,7 @@
 
 Runnable without live GPUs against the in-repo frozen fixture corpus `tests/fixtures/replay_binding/corpus` (`~/Data/socr/` is not present on this machine):
 
-- **Command:** `HOME=/Users/rubenffuertes PYTHONPATH="$WT/src" ~/venvs/socr/bin/socr-replay-binding tests/fixtures/replay_binding/corpus`
+- **Command:** `HOME=$HOME PYTHONPATH="$WT/src" ~/venvs/socr/bin/socr-replay-binding tests/fixtures/replay_binding/corpus`
 - **Exit Code:** `0`
 
 ```text

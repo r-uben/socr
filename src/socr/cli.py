@@ -21,7 +21,7 @@ from socr.cli_config import (  # noqa: F401 (re-exports)
 from socr.cli_replay import cascade_replay, judge_benchmark, replay  # noqa: F401
 from socr.cli_review import review  # noqa: F401
 from socr.core.cli_diagnostics import format_timings_summary_line as format_timings_summary_line
-from socr.core.config import EngineType, PipelineConfig
+from socr.core.config import DEFAULT_GEMINI_MODEL, EngineType, PipelineConfig
 from socr.preflight import CHECK_NAMES
 
 
