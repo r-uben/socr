@@ -109,6 +109,7 @@ def _apply_table_emission_guard(output: PageOutput, page_num: int) -> PageOutput
         failure_mode=FailureMode.TABLE_EMISSION_INVALID,
         error=detail,
         audit_notes=[*output.audit_notes, detail],
+        table_corroboration=output.table_corroboration if content_defect else None,
     )
 
 

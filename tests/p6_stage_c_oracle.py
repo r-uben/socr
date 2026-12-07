@@ -1010,7 +1010,7 @@ _OLD_ERROR_NOTE = (
 _NEW_ERROR_NOTE = (
     "page(s) 2, 6, 9, 10, 12 produced no usable output; "
     "corrupt equation candidate unverified on page(s) 11; "
-    "untrusted tables on 6 page(s), 6 flag(s) (see tables_trust.json); "
+    "untrusted tables on 8 page(s), 8 flag(s) (see tables_trust.json); "
     "page(s) 10: structure-class ladder exhausted; fail-closed floor shipped "
     "(marker plus page image, native geometry grid withheld); "
     "invalid final table emission on page(s) 9, 12"
@@ -1023,7 +1023,8 @@ RESULT_ERROR_DIFFERENCES: list[ExpectedDiff] = [
         new_value=_NEW_ERROR_NOTE,
         description=(
             "Result error note drops page 12 from corrupt equations (now page 11 only) "
-            "and updates pre-emission table trust from 7 pages/7 flags to 6 pages/6 flags."
+            "and syncs table trust with post-emission tables_trust.json (8 pages/8 flags, "
+            "including late table_structure_failed on pages 9 and 12)."
         ),
     ),
 ]

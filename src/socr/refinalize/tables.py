@@ -51,6 +51,7 @@ import argparse
 import sys
 from collections import Counter
 from dataclasses import dataclass
+from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -180,21 +181,43 @@ def _swap_page_in_doc_md(
 def _live_sidecar_sets(
     sidecar_paths: list[Path],
     planned_overrides: dict[int, dict] | None = None,
-) -> tuple[frozenset[int], frozenset[int]]:
-    """Derive current ``(label_unverified_pages, ditto_unresolved_pages)`` from final sidecars."""
+) -> tuple[frozenset[int], frozenset[int], dict[int, bool]]:
+    """Derive current ``(label_unverified_pages, ditto_unresolved_pages, row_corroborated_by_page)``
+    from final sidecars.
+
+    ``row_corroborated_by_page`` maps only pages whose sidecar carries a
+    ``winning_output`` dict so pages with missing/unavailable sidecars fall
+    back to chronological history rather than silently retiring distrust.
+    """
     overrides = planned_overrides or {}
     label_pages: set[int] = set()
     ditto_pages: set[int] = set()
+    row_corrob_by_page: dict[int, bool] = {}
     for p in sidecar_paths:
         raw_sc = _read_json(p)
         pn = int(raw_sc.get("page_num") or int(p.stem))
         sc = overrides.get(pn, raw_sc)
-        win = sc.get("winning_output") or {}
+        win = sc.get("winning_output")
+        if not isinstance(win, dict):
+            continue
         if win.get("table_label_unverified"):
             label_pages.add(pn)
         if win.get("table_ditto_columns"):
             ditto_pages.add(pn)
-    return frozenset(label_pages), frozenset(ditto_pages)
+        disp_reason = (sc.get("disposition") or {}).get("primary_reason")
+        has_corrob = (
+            win.get("table_corroboration") is not None
+            and not win.get("table_floor_body")
+            and disp_reason != "two_reader_table_verified"
+        )
+        # A dissenting two-reader rebuild that spliced replacement tables clears
+        # stale ``table_corroboration`` from ``winning_output`` (different grid),
+        # but the dissent itself resolves nothing -- leave it to chronological
+        # history so the dissent distrust is not silently retired.
+        if not has_corrob and disp_reason == "two_reader_table_verified_with_dissent":
+            continue
+        row_corrob_by_page[pn] = has_corrob
+    return frozenset(label_pages), frozenset(ditto_pages), row_corrob_by_page
 
 
 def _write_audit_and_trust(
@@ -204,6 +227,7 @@ def _write_audit_and_trust(
     *,
     label_unverified_pages: frozenset[int],
     ditto_unresolved_pages: frozenset[int],
+    row_corroborated_pages: Mapping[int, bool] | frozenset[int] | None = None,
 ):
     """Update ``audit_log.json`` and ``tables_trust.json`` idempotently without reordering
     existing events (so distrust events logged after an earlier apply stay after it)."""
@@ -246,6 +270,7 @@ def _write_audit_and_trust(
         event_objs,
         label_unverified_pages=label_unverified_pages,
         ditto_unresolved_pages=ditto_unresolved_pages,
+        row_corroborated_pages=row_corroborated_pages,
     )
     trust_dict = trust.to_dict()
     trust_path = doc_dir / "tables_trust.json"
@@ -474,13 +499,14 @@ def refinalize_document(
         # reordering existing events.
         committed_events = _sidecar_verified_events(sidecar_paths)
         if committed_events:
-            lbl_pages, ditto_pages = _live_sidecar_sets(sidecar_paths)
+            lbl_pages, ditto_pages, row_corrob_pages = _live_sidecar_sets(sidecar_paths)
             trust = _write_audit_and_trust(
                 doc_dir,
                 meta,
                 committed_events,
                 label_unverified_pages=lbl_pages,
                 ditto_unresolved_pages=ditto_pages,
+                row_corroborated_pages=row_corrob_pages,
             )
             _sync_document_metadata(doc_dir, meta_path, meta, sidecar_paths, trust)
         return results
@@ -511,13 +537,14 @@ def refinalize_document(
         _write_json(manifest_path, manifest)
 
     planned_overrides = {int(new_sc["page_num"]): new_sc for _p, _t, new_sc, _ev, _lr in planned}
-    lbl_pages, ditto_pages = _live_sidecar_sets(sidecar_paths, planned_overrides)
+    lbl_pages, ditto_pages, row_corrob_pages = _live_sidecar_sets(sidecar_paths, planned_overrides)
     trust = _write_audit_and_trust(
         doc_dir,
         meta,
         [ev for _p, _t, _sc, ev, _lr in planned],
         label_unverified_pages=lbl_pages,
         ditto_unresolved_pages=ditto_pages,
+        row_corroborated_pages=row_corrob_pages,
     )
 
     log_path = doc_dir / LOG_NAME

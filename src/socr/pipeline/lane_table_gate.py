@@ -2132,14 +2132,19 @@ class TableGateLaneMixin:
         derived leaves ``None``, which the metadata renders as an absent block.
         """
         try:
+            from socr.core.audit_log import build_run_audit
             from socr.core.table_counts import count_document_tables, withheld_table_events
-            from socr.core.tables_trust import build_tables_trust
+            from socr.core.tables_trust import (
+                build_tables_trust,
+                row_corroborated_pages_from_records,
+            )
 
             trust = build_tables_trust(
                 getattr(getattr(state, "handle", None), "filename", ""),
-                list(getattr(state, "events", [])),
+                build_run_audit(state).events,
                 label_unverified_pages=frozenset(self._label_unverified_pages(records)),
                 ditto_unresolved_pages=frozenset(self._ditto_unresolved_pages(records)),
+                row_corroborated_pages=row_corroborated_pages_from_records(records),
                 native_cell_advisory=not self.config.native_cell_gating,
             )
             counts = count_document_tables(
