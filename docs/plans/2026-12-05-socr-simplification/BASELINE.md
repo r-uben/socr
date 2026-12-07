@@ -16,20 +16,21 @@
 | Integration marker check | `~/venvs/socr/bin/pytest --collect-only -m 'integration' -q` | `no tests collected (12016 deselected)` (`13.50s`) |
 | Total collection | `~/venvs/socr/bin/pytest --collect-only -q` | **`12016 tests collected`** (`14.13s`) |
 | Package layering (`G2`) | `~/venvs/socr/bin/pytest -q tests/test_package_layering.py` | **`36 passed`** (`2.45s`) |
-| Replay & golden byte-identity subset | `~/venvs/socr/bin/pytest -q -rs tests/test_replay_binding.py tests/test_p3_judged_bytes_ship.py tests/test_p1_golden_flag_pinned.py tests/test_gh1282_point_repair_golden.py tests/test_pp1_fragment_flush.py tests/test_pp4_inline_figures.py` | **`96 passed, 4 skipped`** (`3.97s`; the 4 skips are in `tests/test_gh1282_point_repair_golden.py` due to absent gitignored `scratch/army` PDFs) |
+| Replay & golden byte-identity subset | `~/venvs/socr/bin/pytest -q -rs tests/test_replay_binding.py tests/test_p3_judged_bytes_ship.py tests/test_p1_golden_flag_pinned.py tests/test_gh1282_point_repair_golden.py tests/test_pp1_fragment_flush.py tests/test_pp4_inline_figures.py` | **`96 passed, 4 skipped`** (`3.97s`; all 4 skips are in `tests/test_gh1282_point_repair_golden.py` due to absent gitignored `scratch/army` PDFs, so `test_gh1282_point_repair_golden.py` is not part of the frozen evidence on this machine) |
 
 ---
 
 ## 2. CI Formatter (`G4`)
 
 - **Command:** `HOME=/Users/rubenffuertes uvx ruff@0.16.0 format --check .`
-- **Observed Result:** `1187 files already formatted` (exit `0`)
+- **Observed Result:** `1188 files already formatted` (exit `0`)
 
 ---
 
 ## 3. Mypy Baseline (`G5`)
 
-- **Command:** `HOME=/Users/rubenffuertes PYTHONPATH="$WT/src" uvx mypy src/socr/ --ignore-missing-imports`
+- **Pinned Version & Command:** `mypy 2.4.1` — `HOME=/Users/rubenffuertes PYTHONPATH="$WT/src" uvx mypy==2.4.1 src/socr/ --ignore-missing-imports`
+- **CI Note:** GitHub CI produces **no** mypy count: `mypy` is not in `pyproject.toml` or `uv.lock`, so the CI step (`uv run mypy src/socr/ --ignore-missing-imports`) currently fails to spawn `mypy` (`No such file or directory`, exit `2`, masked by `continue-on-error`). Gate **G5** is therefore measured locally against this pinned `mypy 2.4.1` baseline, not against CI.
 - **Observed Total:** **`Found 313 errors in 61 files (checked 171 source files)`** (exit `1`)
 
 ### Per-File Error Summary (61 files, 313 errors)
@@ -156,4 +157,5 @@ Generated from `src/socr/pipeline/orchestrator.py` (`26,637` lines) and `tests/`
   - `T3_other_seam`: `22` methods (`4,614` lines)
   - `FROZEN_FACADE`: `11` methods (`6,135` lines)
 - **Qualified `UnifiedPipeline.<x>` / `__class__` lookups:** `14` methods
-- **Code-level `inspect.getsource` / file-path inspection test files on `orchestrator.py`:** `22` files (plus `4` files using `inspect.getsource`/`getfile` on non-orchestrator modules)
+- **Code-level `inspect.getsource` / file-path inspection on `orchestrator.py`:** `34` sites across `22` test files (`46` in earlier plan notes was an unverified estimate; plus `4` files using `inspect.getsource`/`getfile` on non-orchestrator modules)
+- **Whole-tree `src/socr` source walkers:** `8` additional test files traverse all `src/**/*.py` files via `rglob("*.py")` without naming `orchestrator.py` (`tests/test_gh139_no_audit_rejected.py`, `tests/test_gh95_tables_trust.py`, `tests/test_p35_cold_review_round7.py`, `tests/test_gh1189_texttrace_abort.py`, `tests/test_resume_source_version_gh214.py`, `tests/test_pdf_open.py`, `tests/test_gh1145_chart_values_clause.py`, `tests/test_gh142_flag_audit.py`), alongside `tests/test_gh304_derotate_before_ocr.py` and `tests/test_package_layering.py` (which are in the `22`-file list).
