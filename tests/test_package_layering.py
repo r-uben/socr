@@ -39,7 +39,7 @@ _ALLOWED_PRIVATE_IMPORTS = {
     # harness was built to rule out.
     ("benchmark/binding_coverage.py", "socr.core.born_digital", "_is_lane_stacked"),
     ("math/detect_equations.py", "socr.core.born_digital", "_MATH_FONT_RE"),
-    ("pipeline/agentic.py", "socr.tables.locate", "_horizontal_rules"),
+    ("pipeline/table_judges.py", "socr.tables.locate", "_horizontal_rules"),
     ("pipeline/orchestrator.py", "socr.core.manifest", "_whole_doc_page_texts"),
 }
 

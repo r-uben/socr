@@ -580,6 +580,7 @@ _W2_07_MOVED = {
         "_UnverifiedTableRejection",
         "_second_reading_of",
         "SourceEvidenceTableJudge",
+        "NativeTableVerifierJudge",
     ),
     "socr.pipeline.table_settlement": (
         "_evidence_readable_table_count",

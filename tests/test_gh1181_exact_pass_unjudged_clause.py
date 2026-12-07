@@ -278,22 +278,31 @@ def test_the_emitter_and_the_clause_name_the_same_event_and_reason(tmp_path) -> 
 
     from socr.pipeline import agentic
 
-    src = inspect.getsource(agentic)
+    # W2-07: the guard reads the verifier where it is DEFINED. ``agentic`` only re-exports
+    # the class since the split, so its source alone would hold neither the emitter nor a
+    # literal that crept back in.
+    verifier = agentic.NativeTableVerifierJudge
+    home = inspect.getmodule(verifier)
+    assert home.__name__ == "socr.pipeline.table_judges", home.__name__
+    src = inspect.getsource(verifier)
     assert src.count("kind=NATIVE_TABLE_EXACT_PASS_KIND") == 1, (
         "the EXACT_PASS emitter no longer uses the shared constant"
     )
     assert src.count("reason=EXACT_PASS_ACCEPT_REASON") == 1, (
         "the EXACT_PASS accepting decision no longer uses the shared constant"
     )
-    for literal in (
-        '"native_table_verifier_exact_pass"',
-        "'native_table_verifier_exact_pass'",
-        '"native_table_verifier: EXACT_PASS"',
-        "'native_table_verifier: EXACT_PASS'",
-    ):
-        assert literal not in src, (
-            f"{literal} is spelled as a literal again, which can drift from the clause"
-        )
+    for module in (home, agentic):
+        module_src = inspect.getsource(module)
+        for literal in (
+            '"native_table_verifier_exact_pass"',
+            "'native_table_verifier_exact_pass'",
+            '"native_table_verifier: EXACT_PASS"',
+            "'native_table_verifier: EXACT_PASS'",
+        ):
+            assert literal not in module_src, (
+                f"{literal} is spelled as a literal again in {module.__name__}, "
+                "which can drift from the clause"
+            )
 
 
 # ---------------------------------------------------------------------------
