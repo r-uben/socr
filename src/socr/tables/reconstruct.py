@@ -40,17 +40,227 @@ the char-exact native glyph.
 from __future__ import annotations
 
 import logging
-import re
-import statistics
+import sys
 from collections import defaultdict
 
-from socr.core.box_clusters import cluster_box_indices
+import socr.tables.chart_clusters as _chart_clusters_mod
+import socr.tables.lane_gate as _lane_gate_mod
+import socr.tables.rowizer as _rowizer_mod
 from socr.core.table_grid import NUM_TOKEN_RE as _NUM_TOKEN_RE
+from socr.core.table_grid import NUMERIC_RE as _NUMERIC_RE
+from socr.tables.chart_clusters import (
+    _CHART_CLUSTER_GAP_PT as _CHART_CLUSTER_GAP_PT,
+)
+from socr.tables.chart_clusters import (
+    _CHART_MIN_CLUSTER_AREA_PT2 as _CHART_MIN_CLUSTER_AREA_PT2,
+)
+from socr.tables.chart_clusters import (
+    _DEFAULT_GROUND as _DEFAULT_GROUND,
+)
+from socr.tables.chart_clusters import (
+    _RULE_THINNESS_RATIO as _RULE_THINNESS_RATIO,
+)
+from socr.tables.chart_clusters import (
+    _drawing_bboxes as _drawing_bboxes,
+)
+from socr.tables.chart_clusters import (
+    _drawing_item_bbox as _drawing_item_bbox,
+)
+from socr.tables.chart_clusters import (
+    _expanded_clusters as _expanded_clusters,
+)
+from socr.tables.chart_clusters import (
+    _has_filled_rects_or_thick_strokes as _has_filled_rects_or_thick_strokes,
+)
+from socr.tables.chart_clusters import (
+    _page_ground as _page_ground,
+)
+from socr.tables.chart_clusters import (
+    _paints_nothing as _paints_nothing,
+)
+from socr.tables.chart_clusters import (
+    _point_coords as _point_coords,
+)
+from socr.tables.chart_clusters import (
+    _rect_coords as _rect_coords,
+)
+from socr.tables.chart_clusters import (
+    _same_colour as _same_colour,
+)
+from socr.tables.chart_clusters import (
+    _to_rgb as _to_rgb,
+)
+from socr.tables.chart_clusters import (
+    _union_find_clusters as _union_find_clusters,
+)
+from socr.tables.chart_clusters import (
+    _word_in_any_bbox as _word_in_any_bbox,
+)
+from socr.tables.chart_clusters import (
+    chart_region_bboxes as chart_region_bboxes,
+)
+from socr.tables.chart_clusters import (
+    chart_region_clusters as chart_region_clusters,
+)
+from socr.tables.chart_clusters import (
+    sized_drawing_clusters as sized_drawing_clusters,
+)
 from socr.tables.column_gutter import (
     detect_column_gutter as _detect_column_gutter,
-    median_word_gap as _median_word_gap,
 )
-from socr.core.table_grid import NUMERIC_RE as _NUMERIC_RE
+from socr.tables.column_gutter import (
+    median_word_gap as _median_word_gap,  # noqa: F401
+)
+from socr.tables.lane_gate import (
+    _LANE_SNAP_MULT as _LANE_SNAP_MULT,
+)
+from socr.tables.lane_gate import (
+    _LANE_X_TOL_PT as _LANE_X_TOL_PT,
+)
+from socr.tables.lane_gate import (
+    _MIN_COLS as _MIN_COLS,
+)
+from socr.tables.lane_gate import (
+    _MIN_DATA_ROW_FRAC as _MIN_DATA_ROW_FRAC,
+)
+from socr.tables.lane_gate import (
+    _MIN_LANES_PER_ROW as _MIN_LANES_PER_ROW,
+)
+from socr.tables.lane_gate import (
+    _MIN_NUMERIC_FRAC as _MIN_NUMERIC_FRAC,
+)
+from socr.tables.lane_gate import (
+    _MIN_ROWS as _MIN_ROWS,
+)
+from socr.tables.lane_gate import (
+    _MIN_TABLE_ROWS as _MIN_TABLE_ROWS,
+)
+from socr.tables.lane_gate import (
+    _OPENERS as _OPENERS,
+)
+from socr.tables.lane_gate import (
+    _ROUNDING_BIN_PT as _ROUNDING_BIN_PT,
+)
+from socr.tables.lane_gate import (
+    _SPLIT_GAP_MIN_PT as _SPLIT_GAP_MIN_PT,
+)
+from socr.tables.lane_gate import (
+    MIN_COLS as MIN_COLS,
+)
+from socr.tables.lane_gate import (
+    MIN_TABLE_ROWS as MIN_TABLE_ROWS,
+)
+from socr.tables.lane_gate import (
+    _adjacent_lane_of as _adjacent_lane_of,
+)
+from socr.tables.lane_gate import (
+    _has_row_labels as _has_row_labels,
+)
+from socr.tables.lane_gate import (
+    _is_lane_numeric as _is_lane_numeric,
+)
+from socr.tables.lane_gate import (
+    _is_numeric_word as _is_numeric_word,
+)
+from socr.tables.lane_gate import (
+    _lane_words as _lane_words,
+)
+from socr.tables.lane_gate import (
+    _lanes_after_merge as _lanes_after_merge,
+)
+from socr.tables.lane_gate import (
+    _merge_unclosed_bracket_words as _merge_unclosed_bracket_words,
+)
+from socr.tables.lane_gate import (
+    _numeric_columns_on_anchor as _numeric_columns_on_anchor,
+)
+from socr.tables.lane_gate import (
+    _numeric_lane_centers as _numeric_lane_centers,
+)
+from socr.tables.lane_gate import (
+    _promote_stub_lanes as _promote_stub_lanes,
+)
+from socr.tables.lane_gate import (
+    _seeded_lane_of as _seeded_lane_of,
+)
+from socr.tables.lane_gate import (
+    has_numeric_columns as has_numeric_columns,
+)
+from socr.tables.lane_gate import (
+    has_recurring_numeric_columns as has_recurring_numeric_columns,
+)
+from socr.tables.rowizer import (
+    _FOLDED_MARGINAL as _FOLDED_MARGINAL,
+)
+from socr.tables.rowizer import (
+    _RUNHEAD_RE as _RUNHEAD_RE,
+)
+from socr.tables.rowizer import (
+    _SPLIT_GAP_MULT as _SPLIT_GAP_MULT,
+)
+from socr.tables.rowizer import (
+    _clean_grid as _clean_grid,
+)
+from socr.tables.rowizer import (
+    _collapse_header_prefix as _collapse_header_prefix,
+)
+from socr.tables.rowizer import (
+    _esc as _esc,
+)
+from socr.tables.rowizer import (
+    _FacadeModule,
+)
+from socr.tables.rowizer import (
+    _fold_marginal_bands as _fold_marginal_bands,
+)
+from socr.tables.rowizer import (
+    _grid_to_markdown as _grid_to_markdown,
+)
+from socr.tables.rowizer import (
+    _is_data_row as _is_data_row,
+)
+from socr.tables.rowizer import (
+    _is_folded_marginal as _is_folded_marginal,
+)
+from socr.tables.rowizer import (
+    _is_header_row as _is_header_row,
+)
+from socr.tables.rowizer import (
+    _is_runhead as _is_runhead,
+)
+from socr.tables.rowizer import (
+    _looks_tabular as _looks_tabular,
+)
+from socr.tables.rowizer import (
+    _prepend_header_band as _prepend_header_band,
+)
+from socr.tables.rowizer import (
+    _rotate_point as _rotate_point,
+)
+from socr.tables.rowizer import (
+    _rotate_rect as _rotate_rect,
+)
+from socr.tables.rowizer import (
+    _rotate_word_bbox as _rotate_word_bbox,
+)
+from socr.tables.rowizer import (
+    _rowize_segment as _rowize_segment,
+)
+from socr.tables.rowizer import (
+    _rowize_word_group as _rowize_word_group,
+)
+from socr.tables.rowizer import (
+    _words_center as _words_center,
+)
+from socr.tables.rowizer import (
+    rowize_from_word_list as rowize_from_word_list,
+)
+from socr.tables.rowizer import (
+    rowize_from_words as rowize_from_words,
+)
+from socr.tables.rowizer import (
+    rowize_from_words_chart_aware as rowize_from_words_chart_aware,
+)
 
 # Private aliases so same-package callers (native_verifier, header_repair)
 # keep importing ``_NUM_TOKEN_RE`` from here. Canonical names live in
@@ -73,47 +283,6 @@ _SILENT_LOSS_FOLLOWUP_ISSUE = 195
 # p8 = 213). Skip pages far above that — they are both slow and unlikely to be a
 # clean table. Raise if a legitimately huge table is ever missed.
 _MAX_PAGE_WORDS = 1500
-
-# A reconstructed grid is kept only if it still looks like a table after cleaning:
-# enough rows, at least two columns, and a real share of numeric cells (econ
-# tables are mostly numbers). These guard against text-strategy firing on prose.
-_MIN_ROWS = 3
-_MIN_COLS = 2
-_MIN_NUMERIC_FRAC = 0.20
-# Majority of non-empty rows must be real data rows (>=2 numeric cells) for a
-# text-strategy grid to be trusted. Rejects whole-page over-capture on
-# prose/references pages that merely contain a small embedded table.
-_MIN_DATA_ROW_FRAC = 0.5
-
-# The structural table gate. A real data table puts numbers in vertical lanes and
-# each data ROW populates several lanes at once (FabPr | 0.253 | 0.124 | 0.179 |
-# 0.211). A reference list scatters numbers one-per-line, so no row co-occupies
-# multiple numeric lanes. These distinguish a grid from prose/references without
-# the cost (or truncation risk) of running text-strategy first. Validated on real
-# pages: a table page yields ~10-50 multi-column rows; a references page yields 0.
-_LANE_X_TOL_PT = 6.0  # numeric tokens within this x distance share a lane
-_MIN_LANES_PER_ROW = 3  # a data row must populate this many numeric lanes
-_MIN_TABLE_ROWS = 3  # and there must be this many such rows
-# GH-994: public names for the two table-evidence minimums, so ``core.born_digital`` can
-# apply the same thresholds without importing private symbols across packages.
-MIN_TABLE_ROWS = _MIN_TABLE_ROWS
-MIN_COLS = _MIN_COLS
-
-# Width of the bin that ``round`` maps an x into: adjacent quantised positions
-# differ by exactly this, so two raw coordinates further apart than this were
-# never separated by the rounding alone. Derived from the same rounding call
-# rather than written as a literal -- but it IS an explicit span boundary, and
-# is named as one: the rounding-bin width, not a threshold-free quantity.
-_ROUNDING_BIN_PT = float(round(1.0)) - float(round(0.0))
-# A running-head row swept in from the page margin reads like a journal/volume
-# line. Matched with OCR tolerance because older PDFs carry corrupted text layers
-# (observed "Joumal" for "Journal", "(/997)" for "(1997)"): journal-name tokens
-# ("jou[rm]nal", "econom", "review", "quarterly") or a year/volume in parens.
-# Best-effort: a stray runhead row is cosmetic, never a correctness risk.
-_RUNHEAD_RE = re.compile(
-    r"jou[rm]nal|econom|review|quarterly|econometrica|\([\d/]{3,5}\)",
-    re.IGNORECASE,
-)
 
 
 def reconstruct_table_regions(
@@ -774,1671 +943,6 @@ def _destroyed_numeric_tokens(words: list, table, grid: list[list], scope_bbox) 
     return records
 
 
-def has_numeric_columns(page) -> bool:
-    """True if the page's numeric tokens form a real grid (not a reference list).
-
-    Clusters numeric token x-positions into lanes, then counts rows that populate
-    at least ``_MIN_LANES_PER_ROW`` lanes at once. Cheap (text only, no table
-    inference) and truncation-free, so it is the gate before the expensive
-    text-strategy call. Never raises.
-
-    GH-248: co-occupancy alone does not separate a table from corrupt-layer
-    scatter — scatter carries as many numeric tokens, each in its own lane, and
-    co-occupies just as readily. The discriminator is lane REUSE: the same
-    x-lanes recurring across data rows. That filter is what this function adds,
-    and stating only the co-occupancy half is how the bug returns from the docs
-    (GH-348).
-
-    Two kinds of caller, and the distinction matters:
-
-    - ``BornDigitalDetector._detect_tables`` uses it as the SECOND PASS, reached
-      only when ``find_tables()`` finds nothing. That is the GH-248 path.
-    - ``reconstruct_table_regions`` and the rowizers call it FIRST, as a
-      structural gate before any reconstruction work (``if not
-      has_numeric_columns(page): return []``). That gate runs BEFORE this
-      module's own ``find_tables(strategy="text")`` call, and is not
-      conditional on it -- the opposite order from the detector above, where
-      the heuristic runs only after a ``find_tables`` miss.
-
-    Naming only the first would be the same one-sided attribution GH-348 exists
-    to remove.
-    """
-    try:
-        words = page.get_text("words")  # (x0, y0, x1, y1, word, block, line, word_no)
-    except Exception:  # pragma: no cover - defensive
-        return False
-    return has_recurring_numeric_columns(words)
-
-
-def has_recurring_numeric_columns(
-    words: list,
-    min_lanes_per_row: int = _MIN_LANES_PER_ROW,
-    *,
-    seeded_lanes: bool = False,
-) -> bool:
-    """``has_numeric_columns``' test on a WORD LIST rather than a page.
-
-    Factored out for #703 so a caller that already holds
-    ``page.get_text("words")`` can ask the same question without re-extracting
-    (the same factoring ``native_verifier._lane_count_from_words`` did for its
-    own page-level twin), and so a caller can ask for a weaker row arity than
-    the detector's ``_MIN_LANES_PER_ROW``.
-
-    *min_lanes_per_row* is how many COLUMN-LIKE lanes a band must populate at
-    once to count as a data row; "column-like" (recurrence over at least
-    ``_MIN_TABLE_ROWS`` bands) is unchanged and not a caller's choice.
-
-    *seeded_lanes* selects how x positions are grouped into lanes:
-
-    ``False`` (default) keeps this function byte-identical to
-    ``has_numeric_columns`` for its existing callers -- greedy adjacency, in
-    which any x position within ``_LANE_X_TOL_PT`` of the previous one extends
-    the current lane.
-
-    ``True`` uses recurrence-seeded lanes instead (``_seeded_lane_of``), where
-    only x positions that themselves recur down the page may found a lane and a
-    one-off position can never merge two of them. Adjacency chaining is
-    acceptable when the answer is used POSITIVELY (a merged lane can only lower
-    the lane count, so the detector stays conservative about claiming a grid),
-    but #703 uses a NEGATIVE verdict to switch a loss guard off -- there an
-    under-count is the unsafe direction, and one unrelated footnote numeral
-    landing between two real columns was enough to collapse them into one lane
-    and disable A2's shortfall term on a genuinely numeric table.
-    """
-    numeric_words = [w for w in words if _NUM_TOKEN_RE.match(w[4]) and _NUMERIC_RE.search(w[4])]
-    if len(numeric_words) < min_lanes_per_row * _MIN_TABLE_ROWS:
-        return False
-
-    # GH-349: try BOTH edges as the column anchor. Keying lanes on x0 alone
-    # assumes left alignment. A right-aligned numeric column has a stable x1 and
-    # a varying x0 -- "1" against "1000.00" differ by far more than
-    # _LANE_X_TOL_PT -- so its tokens split into separate lanes, none of which
-    # reaches the reuse threshold, and a real 3-column borderless table returns
-    # False. That is the booktabs page this gate exists for.
-    #
-    # This does NOT weaken reuse (measured: dropping to 2 rows readmits 2 of the
-    # 4 Glaeser noise pages). The same >= _MIN_TABLE_ROWS recurrence is required;
-    # only the anchor changes. Scatter has neither a stable left nor a stable
-    # right edge, so it still fails on both.
-    return any(
-        _numeric_columns_on_anchor(
-            numeric_words, edge, min_lanes_per_row, seeded_lanes=seeded_lanes
-        )
-        for edge in (0, 2)
-    )
-
-
-def _adjacent_lane_of(xs: list[float]) -> dict[float, int]:
-    """Greedy adjacency clustering: the original ``has_numeric_columns`` lanes.
-
-    Every x position joins the running lane when it is within
-    ``_LANE_X_TOL_PT`` of the PREVIOUS one, so a chain of near-neighbours can
-    span far more than the tolerance and a single intermediate position can
-    merge two clusters. Kept unchanged for the detector's positive use.
-    """
-    lanes: list[list[float]] = []
-    for x in xs:
-        if lanes and x - lanes[-1][-1] <= _LANE_X_TOL_PT:
-            lanes[-1].append(x)
-        else:
-            lanes.append([x])
-    return {x: i for i, lane in enumerate(lanes) for x in lane}
-
-
-def _seeded_lane_of(nums: list[tuple[float, float]], xs: list[float]) -> dict[float, int]:
-    """Recurrence-seeded clustering (#703): only a recurring x founds a lane,
-    and two columns that appear together on a row are never merged.
-
-    Four steps, none of which introduces a threshold of its own:
-
-    1. **Quantise.** An x is reduced to a POSITION with ``round``, the same
-       rounding the band key already applies to y. Sub-point extraction jitter
-       within one printed column therefore lands on one position; anything
-       coarser is left to step 3's tolerance.
-    1b. **Rejoin the halves the rounding split.** Jitter of a hundredth of a
-       point across a bin BOUNDARY (12.49 / 12.51) lands one printed column on
-       two positions and halves its evidence, so a four-row column can leave
-       neither half on ``_MIN_TABLE_ROWS`` bands and found nothing. Before
-       qualifying, a position under the minimum joins a group whose members'
-       ORIGINAL x coordinates span at most ``_ROUNDING_BIN_PT`` -- one point,
-       the rounding-bin width, an explicit span boundary and the same quantity
-       step 1 already uses -- and whose bands are DISJOINT from its own: same
-       column, different rows. The group's union then qualifies the seed.
-       Grouping instead within ``_LANE_X_TOL_PT`` was measured and rejected:
-       it distributes scattered positions over six points and reopens two
-       inspected non-table pages (BoE 2018 p3, ECB 2000 p3).
-    2. **Qualify.** A position is recurring when tokens sit on at least
-       ``_MIN_TABLE_ROWS`` bands at the position ITSELF, or at the group step
-       1b joined it to -- the occupancy of its own representative, never the
-       union over a neighbourhood. Round 3 counted the neighbourhood, so a footnote
-       value printed once between two columns borrowed both columns' support
-       (21 + 20 bands -> 22), outranked both, and founded the only centre.
-       A position occurring once now cannot found a lane at any ranking.
-    3. **Found.** Recurring positions are taken in order of decreasing
-       occupancy (ties by x) and each founds a lane unless it is within
-       ``_LANE_X_TOL_PT`` of one already founded AND does not CO-OCCUR with it:
-       two recurring positions carrying distinct numerals on the same band are
-       separate columns by direct evidence whatever their x distance, because
-       one column cannot hold two cells of the same row. Co-occurrence
-       therefore overrides the tolerance; without that, two genuine columns
-       printed 5pt apart merged into one centre on eighteen dense rows.
-
-       Co-occurrence carries NO count of its own -- one shared band already
-       settles the question. Requiring it to recur over ``_MIN_TABLE_ROWS``
-       bands divides a column's evidence exactly the way step 1's rounding
-       can: a column whose anchor jitters across the boundary is two positions
-       sharing the neighbour's rows between them, and neither half reaches the
-       count even when four rows carry a cell in both columns.
-    4. **Assign.** Every other x joins the nearest centre within the tolerance
-       (ties by lane order); an x within reach of no centre is dropped and
-       contributes to no row's lane set.
-
-    The returned mapping is keyed on the ORIGINAL x values and need not cover
-    all of *xs*.
-    """
-    position = {x: float(round(x)) for x in xs}
-
-    # Step 1b: rejoin the halves of a column whose anchor straddles a bin
-    # boundary. Only a position UNDER the recurrence minimum may join, only a
-    # group whose raw x coordinates span at most one rounding bin, and only
-    # when their bands are disjoint (one column cannot hold two cells of a
-    # row). Deterministic in the input order: groups are founded by the
-    # recurring positions in x order, joiners taken by decreasing occupancy.
-    occupancy: dict[float, set] = {}
-    raw_at: dict[float, list[float]] = {}
-    for x, y in nums:
-        occupancy.setdefault(position[x], set()).add(y)
-        raw_at.setdefault(position[x], []).append(x)
-
-    def _raw_span(members: list[float]) -> float:
-        raw = [v for pos in members for v in raw_at[pos]]
-        return max(raw) - min(raw)
-
-    groups: list[list[float]] = [
-        [pos] for pos in sorted(occupancy) if len(occupancy[pos]) >= _MIN_TABLE_ROWS
-    ]
-    for pos in sorted(occupancy, key=lambda seed: (-len(occupancy[seed]), seed)):
-        if len(occupancy[pos]) >= _MIN_TABLE_ROWS:
-            continue
-        eligible = [
-            group
-            for group in groups
-            if _raw_span([*group, pos]) <= _ROUNDING_BIN_PT
-            and all(not (occupancy[pos] & occupancy[other]) for other in group)
-        ]
-        if eligible:
-            nearest = min(eligible, key=lambda g: min(abs(pos - other) for other in g))
-            nearest.append(pos)
-        else:
-            groups.append([pos])
-    representative = {pos: group[0] for group in groups for pos in group}
-    position = {x: representative[position[x]] for x in xs}
-
-    bands_at: dict[float, set] = {}
-    for x, y in nums:
-        bands_at.setdefault(position[x], set()).add(y)
-    recurring = {pos for pos, ys in bands_at.items() if len(ys) >= _MIN_TABLE_ROWS}
-
-    # Same-band co-occurrence between recurring positions: direct evidence of
-    # two cells of one row, i.e. of two columns.
-    together: dict[tuple[float, float], int] = {}
-    band_positions: dict[float, set] = {}
-    for x, y in nums:
-        if position[x] in recurring:
-            band_positions.setdefault(y, set()).add(position[x])
-    for present in band_positions.values():
-        ordered = sorted(present)
-        for i, a in enumerate(ordered):
-            for b in ordered[i + 1 :]:
-                together[(a, b)] = together.get((a, b), 0) + 1
-
-    def _distinct_columns(a: float, b: float) -> bool:
-        return together.get((a, b) if a < b else (b, a), 0) > 0
-
-    centres: list[float] = []
-    for pos in sorted(recurring, key=lambda seed: (-len(bands_at[seed]), seed)):
-        if all(
-            abs(pos - centre) > _LANE_X_TOL_PT or _distinct_columns(pos, centre)
-            for centre in centres
-        ):
-            centres.append(pos)
-
-    lane_of: dict[float, int] = {}
-    for x in xs:
-        pos = position[x]
-        if pos in centres:
-            lane_of[x] = centres.index(pos)
-            continue
-        reachable = [
-            (abs(pos - centre), lane)
-            for lane, centre in enumerate(centres)
-            if abs(pos - centre) <= _LANE_X_TOL_PT
-        ]
-        if reachable:
-            lane_of[x] = min(reachable)[1]
-    return lane_of
-
-
-def _numeric_columns_on_anchor(
-    numeric_words: list,
-    edge: int,
-    min_lanes_per_row: int = _MIN_LANES_PER_ROW,
-    *,
-    seeded_lanes: bool = False,
-) -> bool:
-    """``has_numeric_columns``' lane test, keyed on one edge (0 = x0, 2 = x1)."""
-    nums = [(w[edge], round(w[1])) for w in numeric_words]
-
-    xs = sorted({x for x, _ in nums})
-    lane_of = _seeded_lane_of(nums, xs) if seeded_lanes else _adjacent_lane_of(xs)
-
-    row_lanes: dict[float, set] = {}
-    for x, y in nums:
-        if x in lane_of:
-            row_lanes.setdefault(y, set()).add(lane_of[x])
-
-    # GH-248: a lane only counts if it behaves like a COLUMN -- i.e. it recurs down
-    # the page. A borderless table reuses the same x positions row after row; a
-    # corrupt text layer manufactures numeric-looking tokens that scatter into many
-    # nearly-unique lanes, and the co-occupancy count alone read that scatter as a
-    # grid. Measured on the mirrored-OCR reproduction (Glaeser/Sacerdote/Scheinkman
-    # pp. 6, 17, 36, 38): 43-66 spurious tokens across 22-30 lanes, roughly two per
-    # lane, versus a real regression table putting one token in each of a handful of
-    # lanes on every data row.
-    #
-    # Deliberately NO new constant: a lane is column-like when it appears on at least
-    # ``_MIN_TABLE_ROWS`` rows -- the same count already required of the grid itself.
-    # The gate then asks for ``_MIN_TABLE_ROWS`` rows that each populate
-    # ``_MIN_LANES_PER_ROW`` *column-like* lanes, which is the original predicate with
-    # "lane" tightened to "column".
-    lane_rows: dict[int, set] = {}
-    for y, lanes_here in row_lanes.items():
-        for lane in lanes_here:
-            lane_rows.setdefault(lane, set()).add(y)
-    column_lanes = {lane for lane, ys in lane_rows.items() if len(ys) >= _MIN_TABLE_ROWS}
-
-    grid_rows = sum(1 for ls in row_lanes.values() if len(ls & column_lanes) >= min_lanes_per_row)
-    return grid_rows >= _MIN_TABLE_ROWS
-
-
-def _clean_grid(grid) -> list[list[str]]:
-    """Normalise cells, drop empty rows, a leading running-head row, empty columns."""
-    g = [[("" if c is None else str(c)).replace("\n", " ").strip() for c in row] for row in grid]
-    g = [r for r in g if any(r)]  # drop fully-empty rows
-    # Drop a leading row that is a page running-head (one populated cell, journal-ish).
-    while g and _is_runhead(g[0]):
-        g = g[1:]
-    if not g:
-        return []
-    ncol = max(len(r) for r in g)
-    g = [r + [""] * (ncol - len(r)) for r in g]
-    keep = [c for c in range(ncol) if any(r[c] for r in g)]  # drop all-empty columns
-    return [[r[c] for c in keep] for r in g]
-
-
-def _is_runhead(row: list[str]) -> bool:
-    """A page running-head swept into the grid: its joined text reads like a
-    journal/volume/page line, not table data.
-
-    Matched on the whole row because text-strategy may split the head across
-    several cells. A real data row ("FabPr 0.253 0.124 ...") never matches the
-    journal/(year)/page-range pattern.
-    """
-    joined = " ".join(c for c in row if c)
-    return bool(joined) and bool(_RUNHEAD_RE.search(joined))
-
-
-def _looks_tabular(grid: list[list[str]]) -> bool:
-    if len(grid) < _MIN_ROWS or not grid or len(grid[0]) < _MIN_COLS:
-        return False
-    cells = [c for row in grid for c in row]
-    nonempty = [c for c in cells if c]
-    if not nonempty:
-        return False
-    numeric = sum(1 for c in nonempty if _NUMERIC_RE.search(c))
-    if numeric / len(nonempty) < _MIN_NUMERIC_FRAC:
-        return False
-
-    # Localization guard against whole-page over-capture: PyMuPDF's text-strategy
-    # grids EVERYTHING on a page by whitespace alignment, so a page that is mostly
-    # prose/references with one small embedded data table comes back as a single
-    # page-spanning "table" whose prose lines are shredded into cells. A genuine
-    # data table has most of its rows populate multiple numeric lanes; a prose page
-    # with a small table does not. Require a MAJORITY of non-empty rows to be real
-    # data rows (>=2 numeric cells). Empirically separates a clean booktabs grid
-    # (~0.83) from a prose+references+small-table page (~0.40). Rejected pages fall
-    # back to plain get_text() (clean linearized prose), never a shredded grid.
-    data_rows = sum(1 for row in grid if sum(1 for c in row if c and _NUMERIC_RE.search(c)) >= 2)
-    nonempty_rows = sum(1 for row in grid if any(row))
-    if not nonempty_rows:
-        return False
-    return data_rows / nonempty_rows >= _MIN_DATA_ROW_FRAC
-
-
-def _is_data_row(row: list[str]) -> bool:
-    """True when *row* carries observations and must not become a header.
-
-    A row is data when it names an entity in column 0 **and** at least one data
-    cell holds a value-shaped token (``0.67``, ``(0.14)``, ``1,204``, ``45%``).
-    That is the shape of a table body line: label + values.
-
-    Value-shapedness is delegated to ``native_verifier.is_numeric_token``, which
-    strips presentation before matching (GH-103): significance markers
-    (``0.67***``), markdown emphasis (``**23,126**``), unicode minus
-    (``−0.253``) and currency prefixes (``£43.2``). The bare anchored
-    ``_NUM_TOKEN_RE`` rejects all of those, which would let a starred coefficient
-    row — the common case in an econometrics table — become the header again.
-
-    GH-818: cells are normalized through ``_normalize_cell`` first, the same
-    decode/dash-strip step already applied on the sibling markdown-table paths
-    (``collect_table_tokens`` #679, ``binding._candidate_row_multiset`` #690).
-    Without it, a cell carrying a trailing dash-rule run (``41.3--``) or an
-    HTML dash entity (``41.3&mdash;``) fails ``is_numeric_token`` on the raw
-    text even though it is plainly a decorated ``41.3``, so the row is missed
-    as data and ``_grid_to_markdown`` emits a different table shape than for
-    the plain value. Only the TRAILING decoration is stripped — a LEADING sign
-    (``-1.5``) is preserved by ``_normalize_cell`` and stays numeric.
-
-    Deliberately narrower than the negation of ``_is_header_row``. A header may
-    well name its label column (``['Firm', 'Nominal', 'Real']``) — that row is
-    not data because its cells are words, not values. The residual ambiguity is
-    a single-line header whose cells are themselves numeric, such as
-    ``['Firm', '2024', '2025']`` or ``['Variable', '(1)', '(2)']``; those are
-    indistinguishable from data by shape alone and are treated as data, trading
-    a lost column name for a guaranteed-present observation. Multi-line headers,
-    where the year or column-number band sits on its own row with an empty
-    column 0, are unaffected — ``_is_header_row`` accepts those and
-    ``_collapse_header_prefix`` merges them before this check runs.
-    """
-    # Imported lazily: native_verifier imports _NUM_TOKEN_RE from this module.
-    from socr.tables.native_verifier import _normalize_cell, is_numeric_token
-
-    if _is_header_row(row):
-        return False
-    return any(is_numeric_token(_normalize_cell(c)) for c in row[1:] if c.strip())
-
-
-def _grid_to_markdown(grid: list[list[str]], *, assume_header: bool = False) -> str:
-    """Render a cleaned grid as a GitHub-markdown table.
-
-    Row 0 becomes the header row *unless* it is demonstrably a data row (see
-    ``_is_data_row``), in which case an empty header row is emitted and row 0
-    stays in the body. Promoting a data row invents a schema and removes an
-    observation from the table without any numeric-multiset check noticing
-    (GH-146); an empty header is ugly but lossless.
-
-    ``assume_header`` opts out of that inference for callers that already know
-    row 0 is a header. ``header_repair`` is the one such caller: it rebuilds the
-    header from native word geometry and gates it on ``_header_is_faithful``, so
-    re-guessing there would discard a verified repair and emit an empty header
-    for any numeric-shaped header band (``['Firm', '2024', '2025']``). Evidence
-    beats inference — but only where the evidence actually exists.
-    """
-    if not grid:
-        return ""
-    ncol = len(grid[0])
-    if not assume_header and _is_data_row(grid[0]):
-        header = [""] * ncol
-        body = grid
-    else:
-        header = grid[0]
-        body = grid[1:]
-    lines = [
-        "| " + " | ".join(_esc(c) for c in header) + " |",
-        "| " + " | ".join(["---"] * ncol) + " |",
-    ]
-    for row in body:
-        lines.append("| " + " | ".join(_esc(c) for c in row) + " |")
-    return "\n".join(lines)
-
-
-def _esc(cell: str) -> str:
-    return cell.replace("|", r"\|")
-
-
-# ---------------------------------------------------------------------------
-# Coordinate transformation helpers (orientation-aware rowizer)
-# ---------------------------------------------------------------------------
-
-
-def _rotate_point(px: float, py: float, cx: float, cy: float, degrees: int) -> tuple[float, float]:
-    """Rotate point (px, py) around center (cx, cy) by given degrees.
-
-    Degrees must be a multiple of 90.
-    """
-    import math
-
-    if degrees == 0:
-        return px, py
-    radians = math.radians(degrees)
-    cos_a = math.cos(radians)
-    sin_a = math.sin(radians)
-    dx, dy = px - cx, py - cy
-    nx = cos_a * dx - sin_a * dy + cx
-    ny = sin_a * dx + cos_a * dy + cy
-    return nx, ny
-
-
-def _rotate_word_bbox(word: tuple, cx: float, cy: float, degrees: int) -> tuple:
-    """Rotate word tuple's bbox corners and return word with rotated coords.
-
-    Preserves all metadata (text, block_no, line_no, word_no).
-    """
-    if degrees == 0:
-        return word
-    x0, y0, x1, y1, text = word[0], word[1], word[2], word[3], word[4]
-    nx0, ny0 = _rotate_point(x0, y0, cx, cy, degrees)
-    nx1, ny1 = _rotate_point(x1, y1, cx, cy, degrees)
-    min_x, max_x = min(nx0, nx1), max(nx0, nx1)
-    min_y, max_y = min(ny0, ny1), max(ny0, ny1)
-    return (min_x, min_y, max_x, max_y, text, *word[5:])
-
-
-def _rotate_rect(rect: object, cx: float, cy: float, degrees: int) -> object:
-    """Rotate fitz.Rect by given degrees around center (cx, cy)."""
-    import fitz
-
-    if degrees == 0:
-        return rect
-    x0, y0, x1, y1 = rect.x0, rect.y0, rect.x1, rect.y1
-    corners = [
-        _rotate_point(x0, y0, cx, cy, degrees),
-        _rotate_point(x1, y0, cx, cy, degrees),
-        _rotate_point(x0, y1, cx, cy, degrees),
-        _rotate_point(x1, y1, cx, cy, degrees),
-    ]
-    xs = [c[0] for c in corners]
-    ys = [c[1] for c in corners]
-    return fitz.Rect(min(xs), min(ys), max(xs), max(ys))
-
-
-# ---------------------------------------------------------------------------
-# Word-geometry rowizer (TR-1)
-# ---------------------------------------------------------------------------
-# Gap threshold multiplier: an inter-row gap > (SPLIT_GAP_MULT × median row gap)
-# is treated as a region boundary. 1.5 is calibrated to separate table sections
-# (13-16 pt row height → threshold ~20 pt) from surrounding regions without
-# splitting multi-line headers (5-6 pt y-jitter within a header). This is a
-# structural constant derived from the observed row-height distribution, not a
-# magic pixel value — any table with consistent row heights will produce a clean
-# split at natural region boundaries.
-_SPLIT_GAP_MULT = 1.5
-
-# Minimum absolute gap (pt) for a region split. Prevents splitting on sub-pixel
-# y-jitter in densely-set headers where word baselines may vary by 1-2 pt.
-_SPLIT_GAP_MIN_PT = 10.0
-
-#: GH-459 marker: this word was reattached by `_fold_marginal_bands` and must
-#: be emitted even though it snaps to no lane. Not a coordinate; see that
-#: function for why it rides on the tuple.
-_FOLDED_MARGINAL = "__socr_folded_marginal__"
-
-
-def _is_folded_marginal(word: tuple) -> bool:
-    """Whether `_fold_marginal_bands` reattached this word from the margin."""
-    return len(word) > 8 and word[8] == _FOLDED_MARGINAL
-
-
-# Words within this factor × _LANE_X_TOL_PT of the nearest data-column x are
-# assigned to that column; words further left go into the label cell.
-# Using 3× the lane tolerance gives a comfortable snap radius for slight PDF
-# text-positioning variation while keeping labels out of the first data column.
-_LANE_SNAP_MULT = 3
-
-
-def _is_header_row(row: list[str]) -> bool:
-    """True when the row is safe to merge into the multi-line header prefix.
-
-    Two kinds of rows safely belong to a multi-line header:
-
-    1. **Empty-col-0 rows** — pure column-metadata rows like
-       ``['', 'GDP', 'GDP']`` or ``['', '2024', '2025']``.
-       No entity label; only header cell content.
-
-    2. **All-empty-data rows with non-empty col 0** — the label-column name
-       row like ``['Forecaster', '', '', '']``.  Provides the name for the
-       label column but carries no values in any data cell.
-
-    Everything else — col 0 non-empty AND at least one non-empty data cell —
-    is a data row that must NEVER be swallowed into the header.  This covers:
-
-    * All-na forecaster rows (``['EarlyFirm', '', '', '']``) — they look
-      identical to the label-column-name row structurally, but the scan stops
-      *before* reaching them because a real data row (or the end of the
-      empty/label-only prefix) intervenes first.
-    * Integer-only rows (``['Car Sales', '16', '17']``) and decimal-value
-      rows (``['Ashford Capital', '2.1', '1.9']``).
-    """
-    col0 = row[0].strip() if row else ""
-    if not col0:
-        return True  # empty col 0 — pure column-metadata row
-    # Non-empty col 0: safe only when ALL data cells are empty
-    # (label-column-name row like ['Forecaster', '', '', '']).
-    return not any(c.strip() for c in row[1:])
-
-
-def _collapse_header_prefix(grid: list[list[str]]) -> list[list[str]]:
-    """Merge a multi-row header prefix into a single combined header row.
-
-    Some tables (e.g. CE-style indicator-year grids) use two or three header
-    lines:
-
-        Row 0:  |             | GDP  | GDP  | CPI  | CPI  |  (indicator names — col 0 empty)
-        Row 1:  | Forecaster  |      |      |      |      |  (label name; data cells empty)
-        Row 2:  |             | 2024 | 2025 | 2024 | 2025 |  (year names — col 0 empty)
-        Row 3+: data rows (col 0 non-empty AND at least one non-empty data cell)
-
-    Header-prefix detection uses ``_is_header_row``: a row belongs to the header
-    prefix iff its col 0 is empty OR (col 0 is non-empty AND all data cells are
-    empty — the label-column-name row).  The scan stops at the FIRST row where
-    col 0 is non-empty AND any data cell is non-empty — that is a data row.
-
-    Column cells are merged with a space separator, giving a single header::
-
-        | Forecaster | GDP 2024 | GDP 2025 | CPI 2024 | CPI 2025 |
-
-    This lets the parity checker (after normalising underscores → spaces) find
-    ``GDP_2024`` → ``GDP 2024`` as a unique header cell.
-
-    Returns the original grid unchanged when:
-      - Fewer than two header-like rows exist at the top (no collapsing needed).
-      - All rows are header-like (degenerate — no data body to keep).
-
-    Safety guarantee: only rows satisfying ``_is_header_row`` are merged; a data
-    row (including all-na rows like ``['EarlyFirm', '', '']`` that appear *after*
-    a non-header row would have stopped the scan) is NEVER swallowed.
-    """
-    if len(grid) < 2:
-        return grid
-
-    # Find the boundary: first non-header row (a row with at least one
-    # decimal value in data columns).
-    hdr_end = 0
-    while hdr_end < len(grid) and _is_header_row(grid[hdr_end]):
-        hdr_end += 1
-
-    # No multi-line header (0 or 1 header rows), or every row is header-like
-    # (degenerate — no data body to keep).
-    if hdr_end < 2 or hdr_end >= len(grid):
-        return grid
-
-    # Normalise widths so column-wise zipping works across all header rows.
-    ncol = max(len(r) for r in grid)
-    header_rows = [r + [""] * (ncol - len(r)) for r in grid[:hdr_end]]
-
-    # Merge column-by-column: concatenate non-empty cells with a single space.
-    merged: list[str] = []
-    for ci in range(ncol):
-        parts = [r[ci] for r in header_rows if r[ci].strip()]
-        merged.append(" ".join(parts))
-
-    return [merged] + list(grid[hdr_end:])
-
-
-# ---------------------------------------------------------------------------
-# Chart-clip helpers (TR-2)
-# ---------------------------------------------------------------------------
-# Minimum area (pt²) for a vector drawing cluster to be considered a chart.
-# Reuses the same constant as figures/extractor.py CHART_MIN_CLUSTER_AREA.
-# Defined here independently to avoid a cross-module import cycle.
-_CHART_MIN_CLUSTER_AREA_PT2: float = 120.0 * 120.0  # 14 400 pt²
-
-# Gap (pt) used when clustering drawing bboxes into chart regions.
-# Reuses the same value as figures/extractor.py CLUSTER_GAP = 30.
-_CHART_CLUSTER_GAP_PT: float = 30.0
-
-
-def _to_rgb(channel) -> tuple[float, float, float] | None:
-    """One declared colour as RGB, or ``None`` when its shape is unknown.
-
-    PyMuPDF hands back whatever space the operator declared: one number for
-    grey, three for RGB, four for CMYK. Comparing those as tuples would call
-    CMYK white a different colour from RGB white, so each is converted into the
-    one space. The CMYK conversion is the standard one; nothing here is tuned.
-    """
-    try:
-        values = [float(c) for c in channel]
-    except (TypeError, ValueError):
-        return None
-    if len(values) == 1:
-        grey = values[0]
-        return (grey, grey, grey)
-    if len(values) == 3:
-        return (values[0], values[1], values[2])
-    if len(values) == 4:
-        cyan, magenta, yellow, black = values
-        return (
-            (1.0 - cyan) * (1.0 - black),
-            (1.0 - magenta) * (1.0 - black),
-            (1.0 - yellow) * (1.0 - black),
-        )
-    return None
-
-
-def _same_colour(a, b) -> bool:
-    """Two declared colours are the same ink, compared in one space."""
-    left, right = _to_rgb(a), _to_rgb(b)
-    if left is None or right is None:
-        return False
-    return all(round(x, 6) == round(y, 6) for x, y in zip(left, right, strict=True))
-
-
-#: An unpainted PDF page shows white, so that is the ground until a drawing
-#: paints another one over the whole page.
-_DEFAULT_GROUND: tuple[float, float, float] = (1.0, 1.0, 1.0)
-
-
-def _page_ground(page, drawings) -> tuple[float, float, float]:
-    """The colour this page shows where nothing is drawn on top of it.
-
-    A generator that wants a dark page paints one opaque fill over the whole of
-    it; the last such fill is what a reader sees behind everything else. With
-    no such fill the ground is the page's own white. Derived from the drawings
-    themselves -- no constant, and no measurement of the rendered pixels.
-    """
-    try:
-        page_rect = page.rect
-    except Exception:  # pragma: no cover - defensive
-        return _DEFAULT_GROUND
-    ground = _DEFAULT_GROUND
-    for d in drawings:
-        if "f" not in str(d.get("type") or ""):
-            continue
-        fill = d.get("fill")
-        rect = d.get("rect")
-        if fill is None or rect is None:
-            continue
-        alpha = d.get("fill_opacity")
-        if alpha is not None and float(alpha) < 1.0:
-            continue
-        covers = (
-            rect.x0 <= page_rect.x0
-            and rect.y0 <= page_rect.y0
-            and rect.x1 >= page_rect.x1
-            and rect.y1 >= page_rect.y1
-        )
-        if covers:
-            as_rgb = _to_rgb(fill)
-            if as_rgb is not None:
-                ground = as_rgb
-    return ground
-
-
-def _paints_nothing(d, ground: tuple[float, float, float]) -> bool:
-    """True when the drawing lays down no ink the page can show.
-
-    A drawing paints only through the channels it declares: a fill if its
-    operator fills, a stroke if its operator strokes. A channel shows nothing
-    when it is absent, when its opacity is zero, or when its colour is the
-    GROUND the drawing sits on -- the colour the page shows there anyway. That
-    ground is derived from the page's own drawings by ``_page_ground`` and
-    defaults to white, so there is no threshold and no colour literal standing
-    in for a page that was never looked at. White is not privileged: on a page
-    painted dark, a white shape is ink and a shape in the page's own dark
-    colour is not, which is the opposite of what a white test would say.
-
-    This matters because clustering asks which drawings are near each other.
-    An invisible container rectangle drawn around a panel is not near the next
-    panel's ink in any sense a reader can see, yet it touches it: the Fed SEP
-    projection pages wrap each dot-plot panel in a white-on-white rectangle
-    whose slabs sit half a point apart, and counting those as ink merged all
-    five panels into one region (#735).
-    """
-    kind = str(d.get("type") or "")
-    fill, stroke = d.get("fill"), d.get("color")
-    fill_alpha = d.get("fill_opacity")
-    stroke_alpha = d.get("stroke_opacity")
-    fill_alpha = 1.0 if fill_alpha is None else float(fill_alpha)
-    stroke_alpha = 1.0 if stroke_alpha is None else float(stroke_alpha)
-
-    def shows(channel, painted: bool, alpha: float) -> bool:
-        if not painted or channel is None or alpha <= 0:
-            return False
-        return not _same_colour(channel, ground)
-
-    return not (shows(fill, "f" in kind, fill_alpha) or shows(stroke, "s" in kind, stroke_alpha))
-
-
-def _drawing_bboxes(page) -> list[tuple[float, float, float, float]]:
-    """Return (x0, y0, x1, y1) for every non-degenerate VISIBLE drawing on *page*.
-
-    A drawing that paints nothing (see ``_paints_nothing``) is not ink and is
-    excluded: it can neither anchor a cluster nor bridge two.
-
-    Returns [] on error or when there are no drawings.
-    """
-    try:
-        drawings = page.get_drawings()
-    except Exception:
-        return []
-    ground = _page_ground(page, drawings)
-    boxes: list[tuple[float, float, float, float]] = []
-    for d in drawings:
-        rect = d.get("rect")
-        if rect is None:
-            continue
-        if _paints_nothing(d, ground):
-            continue
-        x0, y0, x1, y1 = rect.x0, rect.y0, rect.x1, rect.y1
-        if x1 > x0 or y1 > y0:  # skip zero-area point/line markers
-            boxes.append((x0, y0, x1, y1))
-    return boxes
-
-
-def _union_find_clusters(
-    boxes: list[tuple[float, float, float, float]],
-    gap: float,
-) -> list[tuple[float, float, float, float]]:
-    """Cluster *boxes* by proximity (boxes within *gap* pt of each other merge).
-
-    Returns the merged bbox for each cluster as (x0, y0, x1, y1).
-    """
-    merged: list[tuple[float, float, float, float]] = []
-    for indices in cluster_box_indices(boxes, gap):
-        x0 = min(boxes[i][0] for i in indices)
-        y0 = min(boxes[i][1] for i in indices)
-        x1 = max(boxes[i][2] for i in indices)
-        y1 = max(boxes[i][3] for i in indices)
-        merged.append((x0, y0, x1, y1))
-    return merged
-
-
-# GH-372 / GH-377: a stroke whose bbox is many times longer than it is thick is
-# a RULE (a booktabs \toprule/\midrule, a tabular frame line), not a data mark.
-# LaTeX's heaviest table rule (\heavyrulewidth = 0.08em ≈ 1pt at text sizes)
-# spanning even half a column (≥ 200pt) gives a thickness/span ratio ≤ 0.005,
-# and a stroked line's bbox is thinner still; the flattest thick stroke that
-# should count as a chart mark on its own (a drawn line segment with real
-# vertical extent) sits well above 0.02. Only the thick-stroke branch consults
-# this — fills and coloured strokes are deliberately untouched, so a chart
-# whose axis is a thick rule still qualifies through its other marks.
-# GH-377: the ratio is evaluated per path item rather than on the drawing's union
-# rect, because some PDF generators pack all parallel rules of a table into a single
-# drawing path whose overall bounding box appears fat even though every individual
-# stroke item is flat. The drawing-rect ratio is retained only as a fallback when
-# item records are absent or cannot be safely interpreted.
-# Known limitation, accepted: a chart whose ONLY mark is a single flat
-# axis-aligned thick stroke (no fill, no colour, no frame for GH-150 A1's
-# framed-cluster path) is geometrically indistinguishable from a table rule
-# and is now missed — that shape is judged rarer than the booktabs tables
-# this gate protects (GH-372).
-_RULE_THINNESS_RATIO: float = 0.02
-
-
-def _point_coords(p: object) -> tuple[float, float] | None:
-    """Safely extract (x, y) coordinates from a Point object or tuple/list."""
-    try:
-        if hasattr(p, "x") and hasattr(p, "y"):
-            return float(p.x), float(p.y)
-        if isinstance(p, (tuple, list)) and len(p) >= 2:
-            return float(p[0]), float(p[1])
-        return None
-    except Exception:
-        return None
-
-
-def _rect_coords(r: object) -> tuple[float, float, float, float] | None:
-    """Safely extract (x0, y0, x1, y1) bounds from a Rect object or tuple/list."""
-    try:
-        if hasattr(r, "x0") and hasattr(r, "y0") and hasattr(r, "x1") and hasattr(r, "y1"):
-            x0, y0, x1, y1 = float(r.x0), float(r.y0), float(r.x1), float(r.y1)
-        elif hasattr(r, "rect"):
-            return _rect_coords(r.rect)
-        elif isinstance(r, (tuple, list)) and len(r) >= 4:
-            x0, y0, x1, y1 = float(r[0]), float(r[1]), float(r[2]), float(r[3])
-        else:
-            return None
-        return min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)
-    except Exception:
-        return None
-
-
-def _drawing_item_bbox(item: object) -> tuple[float, float, float, float] | None:
-    """Return axis-aligned bounding box (x0, y0, x1, y1) for a drawing item.
-
-    Handles PyMuPDF drawing path records:
-    - 'l': line segment ("l", p1, p2)
-    - 're': rectangle ("re", rect, ...)
-    - 'qu': quad ("qu", quad, ...)
-    - 'c': cubic Bézier curve ("c", p1, p2, p3, p4)
-
-    Returns None if item is malformed or an unsupported record kind. Never raises.
-    """
-    try:
-        if not isinstance(item, (tuple, list)) or not item:
-            return None
-        kind = item[0]
-        if kind == "l" and len(item) >= 3:
-            pts = [_point_coords(item[1]), _point_coords(item[2])]
-            if any(p is None for p in pts):
-                return None
-            xs = [p[0] for p in pts]  # type: ignore[index]
-            ys = [p[1] for p in pts]  # type: ignore[index]
-            return min(xs), min(ys), max(xs), max(ys)
-        if kind == "re" and len(item) >= 2:
-            return _rect_coords(item[1])
-        if kind == "qu" and len(item) >= 2:
-            q = item[1]
-            if hasattr(q, "rect"):
-                return _rect_coords(q.rect)
-            if hasattr(q, "ul") and hasattr(q, "ur") and hasattr(q, "ll") and hasattr(q, "lr"):
-                pts = [
-                    _point_coords(q.ul),
-                    _point_coords(q.ur),
-                    _point_coords(q.ll),
-                    _point_coords(q.lr),
-                ]
-                if any(p is None for p in pts):
-                    return None
-                xs = [p[0] for p in pts]  # type: ignore[index]
-                ys = [p[1] for p in pts]  # type: ignore[index]
-                return min(xs), min(ys), max(xs), max(ys)
-            if isinstance(q, (tuple, list)) and len(q) == 4:
-                if all(isinstance(v, (int, float)) for v in q):
-                    return _rect_coords(q)
-                pts = [_point_coords(p) for p in q]
-                if any(p is None for p in pts):
-                    return None
-                xs = [p[0] for p in pts]  # type: ignore[index]
-                ys = [p[1] for p in pts]  # type: ignore[index]
-                return min(xs), min(ys), max(xs), max(ys)
-            return None
-        if kind == "c" and len(item) >= 5:
-            pts = [
-                _point_coords(item[1]),
-                _point_coords(item[2]),
-                _point_coords(item[3]),
-                _point_coords(item[4]),
-            ]
-            if any(p is None for p in pts):
-                return None
-            xs = [p[0] for p in pts]  # type: ignore[index]
-            ys = [p[1] for p in pts]  # type: ignore[index]
-            return min(xs), min(ys), max(xs), max(ys)
-        return None
-    except Exception:
-        return None
-
-
-def _has_filled_rects_or_thick_strokes(page, bbox: tuple[float, float, float, float]) -> bool:
-    """Return True if the drawing cluster in *bbox* contains chart-like marks.
-
-    Chart-like = filled rectangles (bars, area fills) or strokes wider than
-    hairline. Self-contained approximation of the extractor's data-marks
-    signal (kept import-free to avoid cycles from figures/extractor.py
-    ``_has_vector_data_marks``) — NOT a mirror: the semantics already differ
-    (any ``'f'``/``'fs'`` fill, any non-black colour, width > 1.0 plus at least
-    one non-rule-shaped path item (with legacy rect fallback), vs. the
-    extractor's coloured-fill-or-thick-stroke check with a neutral-colour
-    carve-out). As of GH-150 A1, ``has_chart_marks`` additionally accepts
-    framed thin-stroke clusters via ``_has_framed_data_cluster``, which this
-    function does not implement.
-    """
-    try:
-        drawings = page.get_drawings()
-    except Exception:
-        return False
-    x0, y0, x1, y1 = bbox
-    for d in drawings:
-        rect = d.get("rect")
-        if rect is None:
-            continue
-        # Check the drawing overlaps the cluster bbox
-        if rect.x0 > x1 or rect.x1 < x0 or rect.y0 > y1 or rect.y1 < y0:
-            continue
-        d_type = d.get("type", "")
-        # Filled rect (bars, area fills)
-        if d_type in ("f", "fs"):
-            return True
-        # Coloured stroke (non-black = chart line)
-        color = d.get("color") or d.get("stroke_color")
-        if color and color != (0, 0, 0) and color != (0.0, 0.0, 0.0):
-            return True
-        # Thick stroke (> 1pt width) — unless it is rule-shaped.  GH-372: a
-        # booktabs table's own >1pt rules cleared this branch, reclassifying
-        # the whole table as a chart and starving the rowizer of every word in
-        # it (Cochrane–Piazzesi p18).  A rule-shaped stroke must not qualify
-        # the cluster by itself; a genuine chart still qualifies via fills,
-        # colour, or thick strokes with real two-dimensional extent.
-        # GH-377: evaluate geometry per item rather than on d["rect"] (the
-        # union AABB of all items in the path) so multiple parallel rules
-        # packed into a single get_drawings() path do not look like one fat mark.
-        width = d.get("width", 0.0) or 0.0
-        if width > 1.0:
-            items = d.get("items")
-            if not items:
-                span = max(rect.x1 - rect.x0, rect.y1 - rect.y0)
-                thickness = min(rect.x1 - rect.x0, rect.y1 - rect.y0)
-                if span > 0.0 and thickness / span > _RULE_THINNESS_RATIO:
-                    return True
-            else:
-                has_valid_items = False
-                fallback_to_rect = False
-                for item in items:
-                    bbox_item = _drawing_item_bbox(item)
-                    if bbox_item is None:
-                        fallback_to_rect = True
-                        break
-                    has_valid_items = True
-                    ix0, iy0, ix1, iy1 = bbox_item
-                    ispan = max(ix1 - ix0, iy1 - iy0)
-                    ithickness = min(ix1 - ix0, iy1 - iy0)
-                    if ispan > 0.0 and ithickness / ispan > _RULE_THINNESS_RATIO:
-                        return True
-                if fallback_to_rect or not has_valid_items:
-                    span = max(rect.x1 - rect.x0, rect.y1 - rect.y0)
-                    thickness = min(rect.x1 - rect.x0, rect.y1 - rect.y0)
-                    if span > 0.0 and thickness / span > _RULE_THINNESS_RATIO:
-                        return True
-    return False
-
-
-def chart_region_bboxes(page) -> list[object]:
-    """Return ``fitz.Rect`` bboxes covering chart-drawing clusters on *page*.
-
-    Uses the same union-find clustering as ``figures/extractor.py`` but is
-    self-contained to avoid import cycles.  Each qualifying cluster
-    (area >= ``_CHART_MIN_CLUSTER_AREA_PT2`` AND has chart-like marks) is
-    expanded by the page's own median inter-word-row gap so that nearby text
-    labels (axis tick values, year labels below bars) fall inside the returned
-    bbox and are excluded from the table rowizer.
-
-    The margin is derived from the page's word geometry — no fixed pt constant.
-    Returns ``[]`` when there are no qualifying chart clusters or on error.
-
-    Framed thin-stroke clusters that ``has_chart_marks`` accepts through
-    ``_has_framed_data_cluster`` are deliberately not boxed here. #1269 measured 6 Fed
-    pages where the two differ: the chart reader refused every region even when given
-    the census boxes, and on one page the census frames were text boxes, so widening
-    this would delete prose. The difference is recorded per page as
-    ``chart_floor_abstention.census_chart_marks``.
-
-    Never raises.
-    """
-    return [expanded for _core, expanded in chart_region_clusters(page)]
-
-
-def chart_region_clusters(page) -> list[tuple[tuple[float, float, float, float], object]]:
-    """``(drawing cluster, expanded bbox)`` per chart region, in ``chart_region_bboxes`` order.
-
-    The cluster is the union of the region's own drawings (no margin); the bbox is that cluster
-    expanded as ``chart_region_bboxes`` documents, to the page's left edge included. A caller
-    that needs where the chart is DRAWN, rather than where its labels might be, wants the
-    cluster (#1276: the crop must not run across the neighbouring column). Never raises.
-    """
-    return _expanded_clusters(page, require_marks=True)
-
-
-def sized_drawing_clusters(page) -> list[tuple[tuple[float, float, float, float], object]]:
-    """``(drawing cluster, expanded bbox)`` for EVERY drawing cluster large enough to be a chart.
-
-    :func:`chart_region_clusters` without its mark gate (#1393). That gate
-    (``_has_filled_rects_or_thick_strokes``) is what keeps ruled tables out of the chart
-    inventory, and it also drops a chart drawn only with thin strokes (a line chart): Fed p000
-    has six panels and the inventory holds the one bar chart. A caller that has to account for
-    the charts the inventory MISSES needs the clusters it threw away; deciding which of them
-    are charts is that caller's job. Never raises.
-    """
-    return _expanded_clusters(page, require_marks=False)
-
-
-def _expanded_clusters(
-    page, *, require_marks: bool
-) -> list[tuple[tuple[float, float, float, float], object]]:
-    try:
-        import fitz
-    except ImportError:  # pragma: no cover
-        return []
-
-    boxes = _drawing_bboxes(page)
-    if not boxes:
-        return []
-
-    clusters = _union_find_clusters(boxes, _CHART_CLUSTER_GAP_PT)
-
-    # Compute the page's median inter-word-row gap for the expansion margin.
-    # Falls back to _SPLIT_GAP_MIN_PT when the page has too few word rows.
-    try:
-        words = page.get_text("words")
-    except Exception:
-        words = []
-    ys_all = sorted({round(w[1]) for w in words}) if words else []
-    if len(ys_all) >= 2:
-        gaps = [ys_all[i + 1] - ys_all[i] for i in range(len(ys_all) - 1)]
-        row_margin = statistics.median(gaps)
-    else:
-        row_margin = _SPLIT_GAP_MIN_PT
-
-    result: list[tuple[tuple[float, float, float, float], object]] = []
-    for cx0, cy0, cx1, cy1 in clusters:
-        area = (cx1 - cx0) * (cy1 - cy0)
-        if area < _CHART_MIN_CLUSTER_AREA_PT2:
-            continue
-        if require_marks and not _has_filled_rects_or_thick_strokes(page, (cx0, cy0, cx1, cy1)):
-            continue
-        # Expand the bbox to capture nearby text labels.
-        #
-        # Vertical expansion: one row-height margin above and below to capture
-        # year labels (below the bars) and chart title (above).
-        #
-        # Horizontal expansion: axis tick labels appear to the LEFT of the
-        # chart's vertical axis line (the leftmost drawing element).  Tick
-        # labels are typically 1-3 characters wide (~10-25pt at small fonts)
-        # and positioned a few pt to the left of the axis.  A single
-        # row_margin may not reach them (e.g. tick labels at x=54 with
-        # chart x0=73 and row_margin=13 → expanded x0=60 still misses x=54).
-        # To reliably capture them, extend x0 to 0 (page left edge): tick
-        # labels are the only content to the left of the axis in the chart's
-        # y-band, so this is safe.  On the right side, row_margin is enough.
-        pw = page.rect.width
-        ph = page.rect.height
-        expanded = fitz.Rect(
-            0.0,  # left: extend to page left edge to capture axis tick labels
-            max(0.0, cy0 - row_margin),
-            min(pw, cx1 + row_margin),
-            min(ph, cy1 + row_margin),
-        )
-        result.append(((cx0, cy0, cx1, cy1), expanded))
-    return result
-
-
-def _word_in_any_bbox(w: tuple, bboxes: list) -> bool:
-    """Return True if word *w* falls inside any of the given ``fitz.Rect`` bboxes.
-
-    Only the word's top-left corner (x0, y0) is checked — the standard
-    convention for PyMuPDF word-in-region tests.
-    """
-    wx, wy = w[0], w[1]
-    for b in bboxes:
-        if b.x0 <= wx <= b.x1 and b.y0 <= wy <= b.y1:
-            return True
-    return False
-
-
-def rowize_from_words(page, *, orphan_drops: list[dict] | None = None) -> list[tuple[object, str]]:
-    """Return ``(rect, markdown)`` pairs built from word geometry on ``page``.
-
-    This is the TR-1 fallback for pages where ``find_tables(strategy="text")``
-    over-merges multiple regions (chart + table + prose) into one spanning grid
-    that fails the ``_looks_tabular`` gate. It segments the page by detecting
-    vertical gaps larger than 1.5 × the page's median inter-row gap (derived
-    from the page's own word positions — no fixed pixel threshold), then tries
-    to rowize each segment independently.
-
-    A missing token in a column lane produces a blank cell — the caller's
-    normalisation layer maps ``""`` → ``"na"`` for parity checks.
-
-    Guard: the same ``has_numeric_columns`` structural gate as
-    ``reconstruct_table_regions`` is applied first. This prevents the fallback
-    from firing on reference/bibliography pages where 2-column aligned rows
-    (author + year, or year + page) happen to pass ``_looks_tabular`` but do
-    not form a real numeric grid — which would produce spurious markdown tables
-    (silent content corruption on the citation corpus). A genuine table page
-    has ≥ ``_MIN_LANES_PER_ROW`` numeric lanes co-occupied per row; bibliography
-    pages do not.
-
-    Never raises. Returns ``[]`` if no valid table segment is found.
-    """
-    # Structural gate: only rowize where numeric tokens form a real grid.
-    # Mirrors the identical guard in reconstruct_table_regions (reconstruct.py
-    # line ~85) and ensures the same class of pages (references, equation dumps)
-    # that are already safely skipped by the text-strategy path are also skipped
-    # here. The word cap (_MAX_PAGE_WORDS) is NOT applied: unlike find_tables
-    # (strategy="text") which scales quadratically, the word-geometry rowizer is
-    # O(n) so the only skip needed is the structural gate, not a cost backstop.
-    if not has_numeric_columns(page):
-        return []
-
-    try:
-        words = page.get_text("words")  # (x0,y0,x1,y1,text,block,line,word)
-    except Exception:
-        return []
-
-    from socr.core.born_digital import upright_rotation_for
-
-    rotation = upright_rotation_for(page)
-    return rowize_from_word_list(
-        words, rotation=rotation, page_rect=page.rect, orphan_drops=orphan_drops
-    )
-
-
-def rowize_from_words_chart_aware(
-    page,
-    page_num: int = 1,
-    *,
-    orphan_drops: list[dict] | None = None,
-) -> list[tuple[object, str]]:
-    """Return ``(rect, content)`` pairs for table AND chart regions on *page*.
-
-    This is the TR-2 chart-aware variant of ``rowize_from_words``.  It:
-
-    1. Calls ``chart_region_bboxes(page)`` to get expanded chart-drawing bboxes.
-    2. Excludes words inside those bboxes from the table rowizer, so chart tick
-       labels and year labels do not dilute the historical table's
-       ``data_row_frac`` and cause ``_looks_tabular`` to reject it.
-    3. Returns a placeholder ``(rect, image_ref)`` entry for each chart cluster
-       so ``extract_structured`` can emit it in reading order.
-
-    The returned list contains BOTH table entries (``(rect, markdown_table)``)
-    and chart entries (``(rect, "![chart region N](chart_region_pN.png)")``)
-    sorted by ``rect.y0``.  The caller is responsible for building the final
-    reading-order output.
-
-    If no chart clusters exist on the page (or the page has no drawings), this
-    falls back to plain ``rowize_from_words(page)`` and returns no chart entries
-    — so the caller behaves identically to the TR-1 path for non-chart pages.
-
-    Never raises.  Returns ``[]`` if no valid table segment is found and no chart
-    regions exist.
-
-    GH-418 step 1: ``orphan_drops``, when given, receives the drop records from
-    whichever table path actually ran (the same word never appears twice).
-    """
-    chart_bboxes = chart_region_bboxes(page)
-    if not chart_bboxes:
-        # No chart regions — fall back to the plain rowizer (TR-1 path).
-        return rowize_from_words(page, orphan_drops=orphan_drops)
-
-    # Structural gate on the full word set (chart words included): if the page
-    # doesn't form a numeric grid at all, skip expensive clustering below.
-    if not has_numeric_columns(page):
-        # But still return chart placeholders so the chart region is represented.
-        result: list[tuple[object, str]] = []
-        for idx, cbbox in enumerate(chart_bboxes):
-            label = f"chart region {idx + 1}"
-            ref = f"![{label}](chart_region_p{page_num}_{idx + 1}.png)"
-            result.append((cbbox, ref))
-        return result
-
-    try:
-        all_words = page.get_text("words")
-    except Exception:
-        return rowize_from_words(page, orphan_drops=orphan_drops)
-
-    # Split words into chart words and non-chart (table/prose) words.
-    non_chart_words = [w for w in all_words if not _word_in_any_bbox(w, chart_bboxes)]
-
-    # Rowize the non-chart words.
-    from socr.core.born_digital import upright_rotation_for
-
-    rotation = upright_rotation_for(page)
-    table_regions = rowize_from_word_list(
-        non_chart_words, rotation=rotation, page_rect=page.rect, orphan_drops=orphan_drops
-    )
-
-    # Build placeholder entries for each chart cluster.
-    chart_regions: list[tuple[object, str]] = []
-    for idx, cbbox in enumerate(chart_bboxes):
-        label = f"chart region {idx + 1}"
-        ref = f"![{label}](chart_region_p{page_num}_{idx + 1}.png)"
-        chart_regions.append((cbbox, ref))
-
-    # Merge and sort by y0 (reading order, top-to-bottom).
-    all_regions = table_regions + chart_regions
-    all_regions.sort(key=lambda r: r[0].y0)
-    return all_regions
-
-
-def _fold_marginal_bands(rows_by_y: dict) -> dict:
-    """Attach a marginal note's words to the nearest real row, not a row of their own.
-
-    GH-406. A running header or marginal note set sideways in the page margin
-    is emitted by ``get_text("words")`` as one word per y-position. Those
-    positions interleave with the table's, and the damage is structural rather
-    than cosmetic: on the measured fixture a single 19-character rotated note
-    took the page from ONE reconstructed region to ZERO. The whole table
-    vanished, silently -- the native path just reports no table.
-
-    Measured mechanism, isolated by experiment rather than inferred:
-
-    - the page's dominant direction is NOT flipped (``upright_rotation_for``
-      returns 0 with and without the note), so this is not an orientation bug;
-    - the note contributes three single-word y-bands that interleave with the
-      four table rows, halving the median row gap (25 -> 17);
-    - removing the note words restores the table, AND so does keeping them but
-      snapping them onto existing rows -- so it is the extra BANDS that break
-      it, not the words.
-
-    So the words are kept and folded into the nearest existing band. Dropping
-    them would trade a table for a silent word loss, which is the #418 defect
-    this repo keeps re-learning.
-
-    A band qualifies as marginal only when it is a single word lying outside
-    the x-interval every other band occupies -- i.e. genuinely in the margin,
-    beside the body rather than part of it. A single-word row INSIDE the body's
-    x-span is left alone: that is an ordinary sparse row.
-    """
-    if len(rows_by_y) < 2:
-        return rows_by_y
-
-    body = [y for y, ws in rows_by_y.items() if len(ws) > 1]
-    if not body:
-        return rows_by_y
-
-    body_x0 = min(w[0] for y in body for w in rows_by_y[y])
-    body_x1 = max(w[2] for y in body for w in rows_by_y[y])
-
-    marginal = [
-        y
-        for y, ws in rows_by_y.items()
-        if len(ws) == 1 and (ws[0][0] > body_x1 or ws[0][2] < body_x0)
-    ]
-    if not marginal:
-        return rows_by_y
-
-    folded: dict = defaultdict(list)
-    for y, ws in rows_by_y.items():
-        if y in marginal:
-            continue
-        folded[y].extend(ws)
-    if not folded:
-        return rows_by_y
-    for y in marginal:
-        nearest = min(folded, key=lambda k: abs(k - y))
-        # GH-459: tag the word as folded-marginal. `_rowize_segment` drops any
-        # word that snaps to no lane, so a folded note only survived when
-        # something seeded a lane at its x -- in the GH-406 fixture the numeric
-        # `2026` did, which green-washed that PR's own keep test. An
-        # alphabetic-only note at the same x still vanished.
-        #
-        # The tag rides as a 9th tuple element. Word tuples are only ever
-        # INDEXED in this module (`word[0]`..`word[4]`), never unpacked by
-        # arity, so the extra element is inert everywhere else.
-        folded[nearest].extend((*w, _FOLDED_MARGINAL) for w in rows_by_y[y])
-    return folded
-
-
-def _has_row_labels(words: list) -> bool:
-    """True when a majority of this word-group's y-rows carry a non-numeric
-    (label) token that sits POSITIONALLY to the left of the band's own
-    leftmost numeric lane.
-
-    This is the structural signature of an independent table's own label
-    column, as distinct from a bare block of value columns that would result
-    from mis-splitting a SINGLE table's wide inter-column gap (e.g. the gap
-    between a "Mean" column-group and an "SD" column-group). Reuses
-    ``_MIN_DATA_ROW_FRAC`` for "majority" rather than inventing a second
-    threshold with the same meaning, and gates on ``_MIN_TABLE_ROWS`` as an
-    absolute floor (per the GH-152 plan's TICKET-A1 ruling) so a handful of
-    rows cannot satisfy the fraction alone.
-
-    GH-783: a token that fails ``_NUM_TOKEN_RE`` (e.g. a value carrying a
-    significance marker, ``0.253***``, or ``n.a.``) used to count as a
-    "label" no matter WHERE it sat, so a value-only band whose cells happen
-    to carry such markers read as having its own label column. Requiring the
-    non-numeric token to sit left of the band's leftmost numeric LANE is
-    what distinguishes an actual label cell from a decorated value sharing a
-    value lane: a decorated value's x0 lands inside (or right of) the
-    numeric lanes it is dressing up, never to their left.
-
-    "Leftmost numeric lane" is a CLUSTER, not a single token's x0: numeric
-    x0s are grouped with ``_adjacent_lane_of`` (the same greedy-adjacency
-    clustering ``has_numeric_columns`` uses) and only a lane that recurs
-    across at least ``_MIN_TABLE_ROWS`` distinct rows counts -- a one-off
-    numeric token stranded in the label column (e.g. a single row's ID
-    number) would otherwise found its own "lane" and drag the boundary left,
-    making every OTHER row's genuine text label read as sitting to the
-    right of it and so invisible to this positional check.
-    """
-    rows: dict[int, list] = defaultdict(list)
-    for w in words:
-        rows[round(w[1])].append(w)
-    if not rows:
-        return False
-
-    numeric_words = [w for w in words if _NUM_TOKEN_RE.match(w[4]) and _NUMERIC_RE.search(w[4])]
-    if not numeric_words:
-        # No numeric lane to be positioned relative to -- a label-only band
-        # has no value column to distinguish itself from, so it cannot be
-        # shown to be an independent table's OWN label column here (it is
-        # rejected elsewhere for having zero numeric lanes; see the
-        # docstring on ``rowize_from_word_list``).
-        return False
-
-    xs = sorted({w[0] for w in numeric_words})
-    lane_of = _adjacent_lane_of(xs)
-    lane_rows: dict[int, set] = defaultdict(set)
-    for w in numeric_words:
-        lane_rows[lane_of[w[0]]].add(round(w[1]))
-    recurring_lanes = [lane for lane, ys in lane_rows.items() if len(ys) >= _MIN_TABLE_ROWS]
-    if not recurring_lanes:
-        # No numeric lane behaves like a COLUMN here (recurs down the page),
-        # so there is nothing column-like to be left of.
-        return False
-    leftmost_lane = min(recurring_lanes)
-    leftmost_lane_x0 = min(w[0] for w in numeric_words if lane_of[w[0]] == leftmost_lane)
-
-    labeled = sum(
-        1
-        for row_words in rows.values()
-        if any(
-            w[0] < leftmost_lane_x0 and not (_NUM_TOKEN_RE.match(w[4]) and _NUMERIC_RE.search(w[4]))
-            for w in row_words
-        )
-    )
-    return labeled >= _MIN_TABLE_ROWS and labeled / len(rows) >= _MIN_DATA_ROW_FRAC
-
-
-def _rowize_word_group(
-    words: list, *, orphan_drops: list[dict] | None = None
-) -> list[tuple[object, str]]:
-    """Rowize one x-band's worth of words into ``(rect, markdown)`` regions.
-
-    Coordinates are assumed already upright (rotation, if any, has been
-    normalised by the caller). This is the y-segmentation + grid-building body
-    of ``rowize_from_word_list``, factored out so GH-152's column split can
-    call it once per x-band and once for the unsplit fallback without
-    duplicating the logic.
-
-    GH-418 step 1: ``orphan_drops``, when given, receives one record per word
-    dropped by ``_rowize_segment`` -- but ONLY for a segment that ships (passes
-    ``_looks_tabular`` and produces markdown below). A grid the prose guard
-    rejects sends its page down the prose path, so its drops are not table
-    losses; reporting them would be noise, not signal (panel ruling refinement
-    1). Each segment's drops are buffered locally and merged into
-    ``orphan_drops`` only on the same branch that appends to ``out``.
-    """
-    if not words:
-        return []
-
-    # ------------------------------------------------------------------
-    # 1. Group words into y-rows (round y0 to nearest point to merge
-    #    words on the same baseline that differ by sub-point jitter).
-    # ------------------------------------------------------------------
-    rows_by_y: dict[int, list] = defaultdict(list)
-    for w in words:
-        rows_by_y[round(w[1])].append(w)
-
-    rows_by_y = _fold_marginal_bands(rows_by_y)
-
-    ys = sorted(rows_by_y.keys())
-    if len(ys) < _MIN_TABLE_ROWS:
-        return []
-
-    # ------------------------------------------------------------------
-    # 2. Derive split threshold from the page's own row-height distribution.
-    #    The median gap between consecutive y-groups reflects the typical
-    #    row spacing for this document — no fixed pt constant.
-    # ------------------------------------------------------------------
-    gaps = [ys[i + 1] - ys[i] for i in range(len(ys) - 1)]
-    median_gap = statistics.median(gaps)
-    split_threshold = max(_SPLIT_GAP_MULT * median_gap, _SPLIT_GAP_MIN_PT)
-
-    # ------------------------------------------------------------------
-    # 3. Split into y-segments at gaps above the threshold.
-    # ------------------------------------------------------------------
-    segments: list[list[int]] = [[ys[0]]]
-    for i in range(1, len(ys)):
-        if ys[i] - ys[i - 1] > split_threshold:
-            segments.append([ys[i]])
-        else:
-            segments[-1].append(ys[i])
-
-    # ------------------------------------------------------------------
-    # 4. For each segment, attempt to build a column-consistent grid.
-    # ------------------------------------------------------------------
-    out: list[tuple[object, str]] = []
-    # Segments that already became their own table (index -> True). A
-    # segment's words are spoken for once it is consumed; absorbing its
-    # trailing rows into the NEXT segment's header band would then corrupt
-    # the table it already built, not repair the next one's header
-    # (CodeRabbit nit on PR #192).
-    consumed: set[int] = set()
-    for i, seg_ys in enumerate(segments):
-        seg_words: list = []
-        for y in seg_ys:
-            seg_words.extend(rows_by_y[y])
-
-        _seg_drops: list[dict] = []
-        grid_and_rect = _rowize_segment(seg_words, seg_ys, rows_by_y, orphan_drops=_seg_drops)
-        if grid_and_rect is None:
-            continue
-        grid, x0, y0, x1, y1 = grid_and_rect
-
-        # GH-144 A2b (#146 residual): a column-header band stranded in the
-        # preceding segment (see _prepend_header_band) belongs to this
-        # table -- but only when that segment was NOT already consumed by
-        # its own table (see `consumed` above).
-        if i > 0 and (i - 1) not in consumed:
-            grid, x0, y0, x1, y1 = _prepend_header_band(
-                grid, x0, y0, x1, y1, seg_words, segments[i - 1], rows_by_y
-            )
-
-        cleaned = _clean_grid(grid)
-        # TR-2: collapse multi-line headers (e.g. indicator row + year row)
-        # into a single combined header row so the parity checker can match
-        # "GDP 2024" against the ground-truth column name "GDP_2024".
-        cleaned = _collapse_header_prefix(cleaned)
-        if not _looks_tabular(cleaned):
-            logger.debug(
-                "rowizer: segment y=%d..%d rejected by _looks_tabular", seg_ys[0], seg_ys[-1]
-            )
-            continue
-        md = _grid_to_markdown(cleaned)
-        if md:
-            import fitz
-
-            rect = fitz.Rect(x0, y0, x1, y1)
-            out.append((rect, md))
-            consumed.add(i)
-            if orphan_drops is not None:
-                # This segment shipped: its drops are real table losses, not
-                # prose-guard noise (GH-418 scoping requirement).
-                orphan_drops.extend(_seg_drops)
-
-    return out
-
-
-def _words_center(words: list) -> tuple[float, float]:
-    """Centre of the bounding box of the words' top-left corners (the rotation pivot)."""
-    xs = [w[0] for w in words]
-    ys = [w[1] for w in words]
-    return (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2
-
-
-def rowize_from_word_list(
-    words: list,
-    rotation: int = 0,
-    page_rect: object | None = None,
-    *,
-    orphan_drops: list[dict] | None = None,
-) -> list[tuple[object, str]]:
-    """Build ``(rect, markdown)`` pairs from a flat list of PyMuPDF word tuples.
-
-    The word list has the PyMuPDF ``get_text("words")`` shape:
-    ``(x0, y0, x1, y1, text, block_no, line_no, word_no)``.
-
-    Column split (GH-152): before rowizing, ``_detect_column_gutter`` looks
-    for a single wide x-gap crossed by no word anywhere on the page. If found,
-    words are partitioned into a left and right band at the gutter and each
-    band is rowized independently (``_rowize_word_group``) -- the same
-    clip-then-rowize approach already used for a region bbox, applied to
-    columns first. The split is used only when BOTH bands independently (a)
-    yield at least one valid table region and (b) keep their own row-label
-    column (``_has_row_labels``); otherwise the words are rowized as one
-    group, unchanged from before this ticket. That guard is what keeps a
-    single wide table -- whose own label-to-value gap, or a gap between
-    column-groups, can itself look like a gutter -- from being torn in half:
-    a label-only band has no numeric lanes and never forms a valid table, and
-    a value-only band has no label words and fails ``_has_row_labels``, so
-    both routes fall back to the unsplit page, byte-identical to today.
-
-    Segmentation within a band: rows are grouped by rounded ``y0``; consecutive
-    y-groups separated by a gap > max(_SPLIT_GAP_MULT × median_gap,
-    _SPLIT_GAP_MIN_PT) are treated as distinct regions. Each segment passes
-    through the same ``_looks_tabular`` gate as ``reconstruct_table_regions``.
-
-    Column detection within a segment: numeric token x-positions are clustered
-    into lanes (same ``_LANE_X_TOL_PT`` as ``has_numeric_columns``); words to
-    the left of the leftmost lane minus a snap margin are concatenated into
-    the label cell for that row. A lane with no token in a given row becomes a
-    blank (``""``) cell — never dropped.
-
-    When ``rotation`` is non-zero, word coordinates are rotated into an upright
-    frame before rowization (and before the column-gutter check, so the split
-    reasons about the page's own upright geometry); returned region rects are
-    rotated back to the original orientation. The rotation centre is the centre of
-    the words' bounding box (``_words_center``); ``page_rect`` only switches rotation
-    on (without it ``rotation`` is treated as 0, unrotated behaviour).
-
-    Never raises. Returns ``[]`` if no valid table segment is found.
-
-    GH-418 step 1: ``orphan_drops``, when given, receives the drop records
-    from whichever attempt actually produced ``out`` (the gutter split if it
-    fires, else the unsplit call) -- never both, so a word is never reported
-    twice for the same page.
-    """
-    try:
-        import fitz  # noqa: F401
-    except ImportError:  # pragma: no cover
-        return []
-
-    if not words:
-        return []
-
-    if rotation == 0 or not page_rect:
-        rotation = 0
-
-    rotation_center = None
-    if rotation != 0:
-        rotation_center = cx, cy = _words_center(words)
-        # GH-902: +rotation, not -rotation. ``rotation`` is the correction that makes
-        # text upright, and _rotate_point's positive sense is that correction (measured
-        # on synthetic 90/270 pages); -rotation read the table 180 degrees flipped.
-        words = [_rotate_word_bbox(w, cx, cy, rotation) for w in words]
-
-    out: list[tuple[object, str]] = []
-    gutter_x = _detect_column_gutter(words)
-    _split_drops: list[dict] = []
-    if gutter_x is not None:
-        left_words = [w for w in words if w[2] <= gutter_x]
-        right_words = [w for w in words if w[0] >= gutter_x]
-        if (
-            left_words
-            and right_words
-            and _has_row_labels(left_words)
-            and _has_row_labels(right_words)
-        ):
-            left_regions = _rowize_word_group(left_words, orphan_drops=_split_drops)
-            right_regions = _rowize_word_group(right_words, orphan_drops=_split_drops)
-            if left_regions and right_regions:
-                out = left_regions + right_regions
-                out.sort(key=lambda r: (r[0].y0, r[0].x0))
-
-    if not out:
-        _split_drops = []
-        out = _rowize_word_group(words, orphan_drops=_split_drops)
-
-    if orphan_drops is not None:
-        orphan_drops.extend(_split_drops)
-
-    if rotation_center is not None:
-        out = [(_rotate_rect(rect, *rotation_center, -rotation), md) for rect, md in out]
-
-    return out
-
-
-def _numeric_lane_centers(num_words: list) -> list[float] | None:
-    """Cluster numeric-token x-positions into lanes; return each lane's centre.
-
-    Byte-faithful extraction of ``_rowize_segment``'s own lane-cluster block
-    (same algorithm as ``has_numeric_columns``), so a caller that needs a
-    segment's data-lane geometry without running the rest of
-    ``_rowize_segment`` — GH-144 A2b's header-prepend step — uses the
-    identical placement logic ``_rowize_segment`` uses for itself. Returns
-    ``None`` when fewer than ``_MIN_COLS`` lanes are found.
-    """
-    num_xs = sorted(set(w[0] for w in num_words))
-    lanes_x: list[list[float]] = []
-    for x in num_xs:
-        if lanes_x and x - lanes_x[-1][-1] <= _LANE_X_TOL_PT:
-            lanes_x[-1].append(x)
-        else:
-            lanes_x.append([x])
-
-    if len(lanes_x) < _MIN_COLS:
-        return None
-
-    return [sum(xs) / len(xs) for xs in lanes_x]
-
-
-# GH-360: square and round brackets only. ``\u27e8\u27e9`` and ``{}`` were advertised
-# here and in the docstring below, but a run only ever extends across words
-# ``_is_numeric_word`` accepts, and that predicate rejects ``\u27e80.00\u27e9`` and ``{1}``
-# outright -- so those two pairs could never merge anything. Listing them
-# claimed a capability the code does not have.
-_OPENERS = {"[": "]", "(": ")"}
-
-
-def _merge_unclosed_bracket_words(row_ws: list) -> list:
-    """Rejoin a bracketed value that PyMuPDF split across word boundaries.
-
-    GH-331. ``get_text("words")`` splits on whitespace, so a confidence interval
-    printed as ``[0.01, 0.35]`` arrives as two words -- ``[0.01,`` and ``0.35]``.
-    Lane assignment then places them by their own x positions and they land in
-    different columns, so the interval ships torn in half with a blank between:
-
-        | Small T | (0.15) | (0.34) | [0.01, |  | 0.35] |
-
-    A reader taking ``[0.01,`` as the value gets a truncated number with no signal
-    that anything is missing, which is the silent-loss class this repo forbids.
-
-    The rule is bracket balance, not punctuation: a word carrying an unclosed
-    opener absorbs following words on the same row until the bracket closes. That
-    covers ``[a, b]`` intervals and ``(a, b)`` pairs without special-casing the
-    comma, and it cannot run away -- an opener that never closes on the row is
-    left exactly as it was. Only those two pairs: a run extends across
-    ``_is_numeric_word`` words only, and that predicate rejects angle-bracket
-    and brace notation, so listing them here would promise a merge that can
-    never happen (GH-360).
-    """
-    merged: list = []
-    i = 0
-    while i < len(row_ws):
-        w = row_ws[i]
-        text = w[4]
-        depth = sum(text.count(o) - text.count(c) for o, c in _OPENERS.items())
-        if depth <= 0:
-            merged.append(w)
-            i += 1
-            continue
-        # Only a run whose every word is numeric may merge. An unclosed bracket in
-        # PROSE -- a table note reading "(as in Gertler and Karadi, 2015)." -- would
-        # otherwise be swallowed into one token and lost, which is silent content
-        # loss and strictly worse than the split this repairs. A numeric interval
-        # like `[0.01,` + `0.35]` qualifies; a sentence never does.
-        if not _is_numeric_word(w):
-            merged.append(w)
-            i += 1
-            continue
-        j = i + 1
-        parts = [text]
-        numeric_run = True
-        while j < len(row_ws) and depth > 0:
-            nxt_w = row_ws[j]
-            if not _is_numeric_word(nxt_w):
-                numeric_run = False
-                break
-            parts.append(nxt_w[4])
-            depth += sum(nxt_w[4].count(o) - nxt_w[4].count(c) for o, c in _OPENERS.items())
-            j += 1
-        if depth > 0 or not numeric_run:  # unclosed, or prose -- leave untouched
-            merged.append(w)
-            i += 1
-            continue
-        # One word spanning the whole run, positioned at the opener's x.
-        last = row_ws[j - 1]
-        merged.append((w[0], w[1], last[2], max(w[3], last[3]), " ".join(parts), *w[5:]))
-        i = j
-    return merged
-
-
-def _is_numeric_word(word: tuple) -> bool:
-    """True if a PyMuPDF word tuple's text is a numeric token (``0.67``,
-    ``(0.14)``, ``45%``)."""
-    return bool(_NUM_TOKEN_RE.match(word[4]) and _NUMERIC_RE.search(word[4]))
-
-
 def _extend_scope_for_header(tight, words: list):
     """Extend ``tight`` upward to include a preceding lane-snapping header band.
 
@@ -2504,499 +1008,77 @@ def _extend_scope_for_header(tight, words: list):
     return fitz.Rect(tight.x0, new_y0, tight.x1, tight.y1)
 
 
-def _promote_stub_lanes(lane_centers: list[float], seg_ys, rows_by_y) -> list[float]:
-    """Drop leading lanes that are row-identifier STUBS, not data columns.
-
-    GH-331. The label boundary was the leftmost NUMERIC lane, which assumes that
-    lane is the first data column. On a table with a numeric stub -- Cochrane's
-    ``n`` column holding 2, 3, 4, 5 -- it is not, so every row label sits to its
-    RIGHT, is snapped into the first data lane, and displaces the row. Measured
-    across the corpus: 18/18 orphaned-stub rows on one page, 37/51 on another,
-    the signature on 5 separate papers.
-
-    The discriminator is the bug's own evidence. A numeric STUB has row-label text
-    physically to its right; a numeric DATA lane never has label text between it
-    and the next lane on a row that carries data. So promote the leftmost lane
-    into the label region exactly when a non-numeric word sits strictly between it
-    and the next lane, clear of both by the snap radius.
-
-    Rows with no numeric token are skipped: a header band floats stray glyphs
-    mid-gap (measured on Cochrane p15) and would otherwise promote a real data
-    lane.
-
-    No new constant. "Strictly between" is the existing snap geometry, and when
-    adjacent lanes sit closer than twice the snap margin the interval is empty and
-    the rule is inert by construction -- which is what leaves densely-spaced tables
-    untouched.
-    """
-    snap = _LANE_X_TOL_PT * _LANE_SNAP_MULT
-    data_rows = [rows_by_y[y] for y in seg_ys if any(_is_numeric_word(w) for w in rows_by_y[y])]
-    j = 0
-
-    # GH-342: promote the LEADING stub only, once. The loop was open-ended on
-    # "any recurring non-numeric text in the gap", and recurrence does not
-    # distinguish a stub column from ordinary gutter marks: a "n.a." or a dagger
-    # footnote appearing on three data rows in a wide data-to-data gap satisfies
-    # the same test, moves data_start_x again, and swallows a real data column
-    # into the label cell.
-    #
-    # The first gap is the stub's by construction -- everything left of the
-    # first numeric lane is label territory. Past that, every gap lies BETWEEN
-    # two data lanes, where the same evidence means something different. One
-    # promotion, then stop.
-    def _rows_populating(center: float) -> int:
-        return sum(
-            1
-            for row in data_rows
-            if any(abs(w[0] - center) <= snap and _is_numeric_word(w) for w in row)
-        )
-
-    while j + 1 < len(lane_centers) and len(lane_centers) - (j + 1) >= _MIN_COLS:
-        if j >= 1:
-            break
-        # GH-342: the lane being promoted must itself BE a stub -- populated on
-        # fewer data rows than the lane after it. That is what a stub is
-        # (GH-331: row identifiers on block-start rows only), and it is the test
-        # the old code never made: it promoted on "there is recurring
-        # non-numeric text in the gap", which a "n.a." or dagger footnote in an
-        # ordinary wide data-to-data gutter satisfies just as well. The result
-        # was a real data column swallowed into the label cell.
-        if _rows_populating(lane_centers[j]) >= _rows_populating(lane_centers[j + 1]):
-            break
-        # GH-419: sparsity alone does not make a stub. A leftmost DATA column
-        # that is simply sparse -- populated on fewer rows than its neighbour --
-        # passes the comparison above, and if the gutter after it carries the
-        # usual recurring marks ("n.a.", a dagger) the whole real column is
-        # swallowed into the label cell. #416 capped that blast to one promotion
-        # (`j >= 1`) but never refused a false FIRST one, and its comment ("the
-        # first gap is the stub's by construction") is wrong on exactly this
-        # path: the first gap lies between two numeric lanes.
-        #
-        # The extra evidence is stub-specific, not another sparsity test. A stub
-        # holds the row identifier, so the row's LABEL sits to its right -- that
-        # is the whole premise in the docstring above, and it means nothing
-        # label-like sits to its LEFT. A sparse data column has its label
-        # already to the left, which is what tells the two shapes apart. Reuses
-        # the same snap geometry; no new constant.
-        # Two refinements, both from the #438 review:
-        #
-        # 1. Test the word's LEFT edge (w[0]), not its right. `_rowize_segment`
-        #    decides label membership with `w[0] < data_start_x - snap_margin`,
-        #    so a word that starts left of the lane but reaches into the snap
-        #    margin IS label text there. Keying on w[2] ignored exactly those,
-        #    letting the lane be promoted and swallow its values anyway.
-        # 2. Recurrence, not one sighting -- the same standard the gap test
-        #    below already applies, and for the same reason. A lone
-        #    left-margin footnote or significance marker is not a label column,
-        #    and treating it as one would refuse a GENUINE stub and hand back
-        #    the #331 label loss this promotion exists to prevent. Reuses
-        #    `_MIN_TABLE_ROWS`; no new constant.
-        rows_with_label_left = sum(
-            1
-            for row in data_rows
-            if any(w[0] < lane_centers[j] - snap and not _is_numeric_word(w) for w in row)
-        )
-        if rows_with_label_left >= _MIN_TABLE_ROWS:
-            break
-        lo, hi = lane_centers[j] + snap, lane_centers[j + 1] - snap
-        if lo >= hi:
-            break
-        # Recurrence, not one sighting: a lone stray word between two data lanes
-        # (a footnote marker, a loose glyph) must not move the boundary, or a real
-        # data column is swallowed into the label. Reuses `_MIN_TABLE_ROWS`, the
-        # existing minimum evidence for a table, rather than a new constant.
-        rows_with_text = sum(
-            1 for row in data_rows if any(lo < w[0] < hi and not _is_numeric_word(w) for w in row)
-        )
-        if rows_with_text < _MIN_TABLE_ROWS:
-            break
-        j += 1
-    return lane_centers[j:]
-
-
-def _lane_words(seg_ys, rows_by_y) -> tuple[list, list]:
-    """Numeric words to cluster column lanes on, AFTER bracket merging.
-
-    GH-360. The comma-split repair (``_merge_unclosed_bracket_words``) runs per
-    row when cells are built, but lanes used to be clustered on the RAW words.
-    So an interval printed ``[0.01, 0.35]`` contributed two lanes -- one at the
-    opener's x, one at the closer's -- while the merged token that actually
-    ships sits at the OPENER's x alone. The closer's lane then survives as a
-    column every repaired row leaves blank. ``_clean_grid`` only drops a column
-    that is empty on EVERY row, so a page mixing repaired intervals with a real
-    value near that x ships a phantom column.
-
-    Clustering on the merged words is the fix, but a merged token carries a
-    space (``[0.01, 0.35]``) and ``_NUM_TOKEN_RE`` is anchored, so testing the
-    merged text would silently drop every interval lane instead. The ticket
-    forbids widening the predicate, and widening it is not what is wanted here:
-    a merged token is numeric exactly when the opener it starts with was, and
-    it occupies exactly that opener's lane. So the predicate is applied to the
-    merged word's LEADING component, which for an unmerged word is the whole
-    word and leaves its behaviour identical.
-    """
-    merged_rows = [
-        _merge_unclosed_bracket_words(sorted(rows_by_y[y], key=lambda w: w[0])) for y in seg_ys
-    ]
-    merged_words = [w for row in merged_rows for w in row]
-    lane_ws = [w for w in merged_words if _is_lane_numeric(w)]
-    return lane_ws, merged_words
-
-
-def _is_lane_numeric(w) -> bool:
-    """Numeric test for lane clustering, applied to a possibly-merged word.
-
-    A merged token carries a space (``[0.01, 0.35]``) and ``_NUM_TOKEN_RE`` is
-    anchored, so testing the merged text would drop every interval lane. GH-360
-    forbids widening the predicate, and widening it is not what is wanted: a
-    merged token is numeric exactly when the opener it starts with was, and it
-    occupies exactly that opener's lane. For an unmerged word the leading
-    component is the whole word, so behaviour is unchanged.
-    """
-    head = w[4].split()[0] if w[4].split() else w[4]
-    return bool(_NUM_TOKEN_RE.match(head)) and bool(_NUMERIC_RE.search(head))
-
-
-def _lanes_after_merge(seg_words: list, seg_ys, rows_by_y) -> list[float] | None:
-    """Column lanes clustered on the MERGED words, minus nothing that is occupied.
-
-    GH-360, second half. Clustering on merged words alone removes the phantom
-    lane, but it also removes a lane that a NON-numeric word legitimately sits
-    in -- on the corpus, a lone header ``T`` above an otherwise data-less column
-    whose lane existed only because interval closers landed there. Words outside
-    every lane's snap radius are discarded (the pre-existing drop tracked by
-    #418), so pruning that lane deleted ``T``: a phantom column traded for lost
-    content, which is not a fix.
-
-    So a raw lane is dropped only when NOTHING occupies it after merging. Lanes
-    the merged numeric words describe are kept as the base; any raw lane that no
-    base lane covers is restored if some merged word -- numeric or not -- snaps
-    to it and to no base lane. On the measured corpus this removes the phantom
-    column on both affected pages and loses no token on either.
-    """
-    lane_ws, merged_words = _lane_words(seg_ys, rows_by_y)
-    base = _numeric_lane_centers(lane_ws)
-    if base is None:
-        return None
-    raw = _numeric_lane_centers(
-        [w for w in seg_words if _NUM_TOKEN_RE.match(w[4]) and _NUMERIC_RE.search(w[4])]
-    )
-    if not raw:
-        return base
-    snap = _LANE_X_TOL_PT * _LANE_SNAP_MULT
-
-    def _covered(x: float, lanes) -> bool:
-        return any(abs(c - x) <= snap for c in lanes)
-
-    rescued = [
-        c
-        for c in raw
-        if not _covered(c, base)
-        and any(abs(w[0] - c) <= snap and not _covered(w[0], base) for w in merged_words)
-    ]
-    return sorted(base + rescued) if rescued else base
-
-
-def _prepend_header_band(
-    grid: list[list[str]],
-    x0: float,
-    y0: float,
-    x1: float,
-    y1: float,
-    seg_words: list,
-    prev_seg_ys: list[int],
-    rows_by_y: dict[int, list],
-) -> tuple[list[list[str]], float, float, float, float]:
-    """Prepend a header band stranded in the PRECEDING y-segment (GH-144 A2b).
-
-    ``rowize_from_word_list``'s y-gap segmenter can isolate a column-header
-    band (e.g. "Nominal  Real  Inflation") into its own segment when the gap
-    above the data rows exceeds the split threshold; that header-only segment
-    then has zero numeric tokens, so ``_rowize_segment`` discards it before it
-    is ever a region candidate (A1 log §5-6 — the #146 residual).
-
-    Walks ``prev_seg_ys`` bottom-up (the segment immediately above this one)
-    and absorbs the maximal TRAILING run of y-rows whose every word snaps to
-    one of THIS segment's data-lane x-centres, within the same
-    ``_LANE_X_TOL_PT * _LANE_SNAP_MULT`` tolerance ``_rowize_segment`` uses
-    for its own cell placement. Stops at the first row with any non-snapping
-    word (an unrelated title/subtitle/running-head line above the header),
-    so it never absorbs a prefix past a gap. Returns the grid and rect
-    unchanged when there is no previous segment, this segment has no numeric
-    lanes, or nothing in the previous segment snaps.
-    """
-    lane_centers = _lanes_after_merge(
-        seg_words, sorted({round(w[1]) for w in seg_words}), rows_by_y
-    )
-    if lane_centers is None or not prev_seg_ys:
-        return grid, x0, y0, x1, y1
-    # GH-331: must match `_rowize_segment`'s promotion exactly, or the header band
-    # is built one column wider than the data rows it sits above.
-    lane_centers = _promote_stub_lanes(
-        lane_centers, sorted({round(w[1]) for w in seg_words}), rows_by_y
-    )
-
-    snap_radius = _LANE_X_TOL_PT * _LANE_SNAP_MULT
-
-    def _snaps(word: tuple) -> bool:
-        # A folded margin word never snaps to a lane by construction -- that is
-        # why it was folded. Rejecting its row here would drop the whole header
-        # band and reintroduce the loss this fold exists to stop (#460 review),
-        # so it is exempt from the eligibility test. It is then routed to the
-        # dedicated note column -- NOT the label cell, which is what this
-        # comment used to say before GH-461 replaced that placement.
-        if _is_folded_marginal(word):
-            return True
-        return min(abs(c - word[0]) for c in lane_centers) <= snap_radius
-
-    eligible_ys: list[int] = []
-    for y in reversed(prev_seg_ys):
-        row_ws = rows_by_y.get(y, [])
-        # A row that itself carries a numeric token is a data row, not a
-        # header — never absorb it, even if its words happen to snap to
-        # this segment's lanes (e.g. a second table's trailing data row
-        # stacked directly above this one).
-        if (
-            not row_ws
-            or any(_is_numeric_word(w) for w in row_ws)
-            or not all(_snaps(w) for w in row_ws)
-        ):
-            break
-        eligible_ys.append(y)
-
-    if not eligible_ys:
-        return grid, x0, y0, x1, y1
-
-    eligible_ys.reverse()  # restore top-to-bottom reading order
-
-    header_rows: list[list[str]] = []
-    band_words: list = []
-    for y in eligible_ys:
-        row_ws = _merge_unclosed_bracket_words(sorted(rows_by_y[y], key=lambda w: w[0]))
-        band_words.extend(row_ws)
-        row_cells = [""] * len(lane_centers)
-        band_note: list[str] = []
-        for w in row_ws:
-            # GH-461 review: the header band has its own cell loop, and without
-            # this check a folded margin word landing on a header row snapped
-            # into the nearest header cell -- `| Model 2026 |`. Same defect the
-            # dedicated note column exists to prevent, one row up.
-            if _is_folded_marginal(w):
-                band_note.append(w[4])
-                continue
-            best = min(range(len(lane_centers)), key=lambda i: abs(lane_centers[i] - w[0]))
-            existing = row_cells[best]
-            row_cells[best] = (existing + " " + w[4]).strip() if existing else w[4]
-        # Empty label cell -> _is_header_row(True); trailing cell is the note
-        # column, which `_clean_grid` drops when no row uses it.
-        header_rows.append(["", *row_cells, " ".join(band_note)])
-
-    new_x0 = min([x0] + [w[0] for w in band_words])
-    new_y0 = min([y0] + [w[1] for w in band_words])
-    new_x1 = max([x1] + [w[2] for w in band_words])
-    new_y1 = max([y1] + [w[3] for w in band_words])
-
-    return header_rows + grid, new_x0, new_y0, new_x1, new_y1
-
-
-def _rowize_segment(
-    seg_words: list,
-    seg_ys: list[int],
-    rows_by_y: dict[int, list],
-    *,
-    orphan_drops: list[dict] | None = None,
-) -> tuple[list[list[str]], float, float, float, float] | None:
-    """Build a raw grid from the words in one y-segment.
-
-    Returns ``(grid, x0, y0, x1, y1)`` on success, ``None`` if the segment
-    has too few numeric tokens to form a plausible table.
-
-    Column lanes are identified from numeric-token x-positions.  Words to the
-    left of the first lane (minus a snap margin) are collected into a single
-    label cell per row.  A lane absent from a row produces ``""`` — the blank
-    cell that maps to ``"na"`` in parity checks.
-
-    GH-418 step 1: a word further than the snap radius from every lane (and
-    not a folded-marginal note) used to fall through with no ``else`` -- no
-    cell, no record. Pass ``orphan_drops`` to receive one record per word
-    still dropped (``{"word", "x", "y"}``). This function does NOT know
-    whether its caller's grid will ship (that verdict is ``_looks_tabular``,
-    applied later in ``_rowize_word_group`` on the cleaned grid) -- so it
-    records every remaining drop unconditionally, and the caller is
-    responsible for keeping only the records for segments that actually
-    become a table.
-
-    GH-418 step 2: such a word is no longer unconditionally dropped. If its
-    own row already populates >= 2 numeric lanes -- the same predicate
-    ``_looks_tabular`` (``:978``) uses to call a row a "data row" -- it is
-    captured into GH-461's trailing ``orphan_marginals`` column instead
-    (never into a lane cell, never into the label). Rows with fewer than two
-    numeric lanes (a sparse row, a header row) still drop the word and still
-    record it when ``orphan_drops`` is given -- that residual is deliberate,
-    not a gap: the same row-shape that would falsely tabularise a prose page
-    if the gate were relaxed further (see the design note this ticket ships
-    against, ``docs/log/2026-09-16_418-design.md`` §3.4).
-    """
-    # Find numeric tokens to detect column lanes
-    # The density floor stays on the RAW words. It asks "is this block dense
-    # enough to be a table", and merging halves the token count of every
-    # interval column -- gating on merged words drops real tables below the
-    # floor (it un-detects the GH-331 fixture outright). Only the CLUSTERING
-    # moves to the merged words, which is the question GH-360 is about: where
-    # do the tokens that actually ship sit.
-    num_words = [w for w in seg_words if _NUM_TOKEN_RE.match(w[4]) and _NUMERIC_RE.search(w[4])]
-    if len(num_words) < _MIN_LANES_PER_ROW * _MIN_TABLE_ROWS:
-        return None
-
-    lane_centers = _lanes_after_merge(seg_words, seg_ys, rows_by_y)
-    if lane_centers is None:
-        return None
-    lane_centers = _promote_stub_lanes(lane_centers, seg_ys, rows_by_y)
-    data_start_x = lane_centers[0]
-
-    # Words further left than (data_start_x − snap_margin) form the label cell
-    snap_margin = _LANE_X_TOL_PT * _LANE_SNAP_MULT
-
-    # ------------------------------------------------------------------
-    # Build one grid row per y-group in the segment.
-    # ------------------------------------------------------------------
-    grid: list[list[str]] = []
-    # Use the actual word bounding-box coordinates for the region rect so that
-    # extract_structured's overlap check correctly suppresses the corresponding
-    # prose text blocks (which start at the same y as the words, not at the
-    # rounded y-group centre).
-    bbox_x0 = min(w[0] for w in seg_words)
-    bbox_x1 = max(w[2] for w in seg_words)
-    bbox_y0 = min(w[1] for w in seg_words)
-    bbox_y1 = max(w[3] for w in seg_words)
-
-    for y in seg_ys:
-        row_ws = _merge_unclosed_bracket_words(sorted(rows_by_y[y], key=lambda w: w[0]))
-
-        # Label: concatenate all words to the left of the data boundary
-        # GH-461 review: exclude tagged words BEFORE label classification. A note
-        # in the LEFT margin is left of the data boundary, so the label branch
-        # consumed it first and the stub stayed corrupted -- the dedicated note
-        # column only ever helped right-margin notes.
-        label_words = [
-            w[4] for w in row_ws if w[0] < data_start_x - snap_margin and not _is_folded_marginal(w)
-        ]
-        label = " ".join(label_words) if label_words else ""
-
-        # GH-418 step 2: does this row already populate >= 2 numeric lanes,
-        # via the same snap rule used below? This is `_looks_tabular`'s own
-        # definition of a "data row" (`reconstruct.py:978`,
-        # `sum(... >= 2 numeric cells)`), applied one step earlier, and it is
-        # computed over EVERY word in the row before any orphan is classified
-        # -- an orphan word is (by construction) never inside the snap radius
-        # of a lane, so it can never itself change this count, but computing
-        # it up front keeps the capture decision independent of word order.
-        row_numeric_lanes: set[int] = set()
-        for w in row_ws:
-            if w[0] < data_start_x - snap_margin and not _is_folded_marginal(w):
-                continue
-            if _is_folded_marginal(w):
-                continue
-            best = min(range(len(lane_centers)), key=lambda i: abs(lane_centers[i] - w[0]))
-            if (
-                abs(lane_centers[best] - w[0]) <= _LANE_X_TOL_PT * _LANE_SNAP_MULT
-                and _NUM_TOKEN_RE.match(w[4])
-                and _NUMERIC_RE.search(w[4])
-            ):
-                row_numeric_lanes.add(best)
-        is_data_row = len(row_numeric_lanes) >= 2
-
-        # Data cells: assign each word to the nearest lane by x-distance.
-        # A lane with no word assigned stays "" (blank / na).
-        row_cells = [""] * len(lane_centers)
-        orphan_marginals: list[str] = []
-        for w in row_ws:
-            if w[0] < data_start_x - snap_margin and not _is_folded_marginal(w):
-                continue  # already in the label
-            best = min(range(len(lane_centers)), key=lambda i: abs(lane_centers[i] - w[0]))
-            # The tag is checked BEFORE the snap assignment, not after. #460
-            # review: with the order reversed a tagged word that happened to
-            # land within the snap radius of a real lane went into that data
-            # cell -- contradicting this block's own comment, and doing exactly
-            # the misattribution it exists to avoid. A margin note near a
-            # column's x is still a margin note.
-            if _is_folded_marginal(w):
-                # GH-461: a DEDICATED cell, not the label and not an existing
-                # lane. #459 put these in the label and I published the result
-                # as if it were fine -- it reads `| OLS 2026 |`, silently
-                # corrupting the row's identity. That is the same class of
-                # wrongness as attaching the note to a data value, just on the
-                # stub side, and the test I wrote then ENCODED it by comparing
-                # `row[1:]` only.
-                #
-                # The note is neither a stub nor a datum, so it gets a column of
-                # its own. `_clean_grid` drops that column when no row has one,
-                # so a page without margin notes is unaffected.
-                orphan_marginals.append(w[4])
-            elif abs(lane_centers[best] - w[0]) <= _LANE_X_TOL_PT * _LANE_SNAP_MULT:
-                existing = row_cells[best]
-                row_cells[best] = (existing + " " + w[4]).strip() if existing else w[4]
-            elif is_data_row and not _is_runhead(
-                [label, *row_cells, " ".join([*orphan_marginals, w[4]])]
-            ):
-                # GH-418 step 2: further than the snap radius from every lane,
-                # but the row already populates >= 2 numeric lanes -- the same
-                # predicate that makes this a "data row" -- so capture the
-                # qualifier into the trailing column instead of deleting it.
-                # Never into a lane cell (would corrupt a value) and never
-                # into the label (would corrupt the row's identity) -- the
-                # same discipline GH-461's own capture above already follows.
-                # No event: this word is no longer dropped, so it must not be
-                # reported as one.
-                #
-                # The `_is_runhead` guard: `_clean_grid` peels a LEADING row
-                # off the finished grid when its joined text reads like a
-                # page running-head ("journal/volume/(year)"). That check
-                # runs over the WHOLE row, trailing column included -- so a
-                # captured word (e.g. "Journal", "Finance" off a reference
-                # citation) can flip an otherwise-genuine data row into
-                # matching the pattern and get the ENTIRE row deleted, not
-                # just the word. That is strictly worse than today's
-                # word-only drop, so this ticket must not ship it. Reusing
-                # `_is_runhead`/`_RUNHEAD_RE` here (not touching
-                # `_clean_grid`, which is shared with an unrelated caller)
-                # refuses the capture for exactly the word that would cause
-                # it, falling through to the drop+event branch below --
-                # the row survives, and the refusal is itself visible via
-                # `orphan_drops`.
-                orphan_marginals.append(w[4])
-            elif orphan_drops is not None:
-                # GH-418 step 1: still further than the snap radius from every
-                # lane, and the row does not populate >= 2 numeric lanes, so
-                # the gate above does not apply and the word is still deleted.
-                # This is the residual the panel ruling requires stay
-                # measurable -- no cell, no capture, only the visibility is
-                # new.
-                orphan_drops.append({"word": w[4], "x": round(w[0], 1), "y": round(w[1], 1)})
-
-        # Always emit the label as a first cell so all rows share the same
-        # column layout.  An empty label yields "" (empty first cell). The
-        # trailing cell is GH-461's margin-note column, empty on rows that have
-        # none and dropped entirely by `_clean_grid` when no row does.
-        grid_row = [label, *row_cells, " ".join(orphan_marginals)]
-        if any(c.strip() for c in grid_row):
-            grid.append(grid_row)
-
-    if not grid:
-        return None
-
-    # No padding or column-drop here. Every row is exactly `[label] +
-    # row_cells` with `row_cells` always `len(lane_centers)` wide (it is
-    # initialised as such above and never appended to), so `grid` is already
-    # uniform width by construction — the drop step this replaced was dead
-    # code. Leaving the all-empty-column drop to `_clean_grid` (called
-    # AFTER `_prepend_header_band` prepends the header band, in
-    # `rowize_from_word_list`) keeps the header rows' column positions
-    # aligned with these data rows': both are built against the same
-    # `lane_centers`, so dropping columns here — before the header band is
-    # even known — would reindex the data grid's columns first and misalign
-    # them against the header rows `_prepend_header_band` builds afterwards
-    # (GH-144 review finding 3). It also means a lane with no data in this
-    # segment but a name in the header band is no longer deleted before the
-    # header gets a chance to populate it.
-    return grid, bbox_x0, bbox_y0, bbox_x1, bbox_y1
+_REEXPORT_TARGETS = {
+    "_NUM_TOKEN_RE": (_lane_gate_mod, _rowizer_mod),
+    "_NUMERIC_RE": (_lane_gate_mod, _rowizer_mod),
+    "_detect_column_gutter": (_rowizer_mod,),
+    "_CHART_CLUSTER_GAP_PT": (_chart_clusters_mod,),
+    "_CHART_MIN_CLUSTER_AREA_PT2": (_chart_clusters_mod,),
+    "_DEFAULT_GROUND": (_chart_clusters_mod,),
+    "_RULE_THINNESS_RATIO": (_chart_clusters_mod,),
+    "_drawing_bboxes": (_chart_clusters_mod,),
+    "_drawing_item_bbox": (_chart_clusters_mod,),
+    "_expanded_clusters": (_chart_clusters_mod,),
+    "_has_filled_rects_or_thick_strokes": (_chart_clusters_mod,),
+    "_page_ground": (_chart_clusters_mod,),
+    "_paints_nothing": (_chart_clusters_mod,),
+    "_point_coords": (_chart_clusters_mod,),
+    "_rect_coords": (_chart_clusters_mod,),
+    "_same_colour": (_chart_clusters_mod,),
+    "_to_rgb": (_chart_clusters_mod,),
+    "_union_find_clusters": (_chart_clusters_mod,),
+    "_word_in_any_bbox": (_chart_clusters_mod, _rowizer_mod),
+    "chart_region_bboxes": (_chart_clusters_mod, _rowizer_mod),
+    "chart_region_clusters": (_chart_clusters_mod,),
+    "sized_drawing_clusters": (_chart_clusters_mod,),
+    "_LANE_SNAP_MULT": (_lane_gate_mod, _rowizer_mod),
+    "_LANE_X_TOL_PT": (_lane_gate_mod, _rowizer_mod),
+    "_MIN_COLS": (_lane_gate_mod, _rowizer_mod),
+    "_MIN_DATA_ROW_FRAC": (_lane_gate_mod, _rowizer_mod),
+    "_MIN_LANES_PER_ROW": (_lane_gate_mod, _rowizer_mod),
+    "_MIN_NUMERIC_FRAC": (_lane_gate_mod, _rowizer_mod),
+    "_MIN_ROWS": (_lane_gate_mod, _rowizer_mod),
+    "_MIN_TABLE_ROWS": (_lane_gate_mod, _rowizer_mod),
+    "_OPENERS": (_lane_gate_mod,),
+    "_ROUNDING_BIN_PT": (_lane_gate_mod,),
+    "_SPLIT_GAP_MIN_PT": (_lane_gate_mod, _chart_clusters_mod, _rowizer_mod),
+    "MIN_COLS": (_lane_gate_mod,),
+    "MIN_TABLE_ROWS": (_lane_gate_mod,),
+    "_adjacent_lane_of": (_lane_gate_mod,),
+    "_has_row_labels": (_lane_gate_mod, _rowizer_mod),
+    "_is_lane_numeric": (_lane_gate_mod,),
+    "_is_numeric_word": (_lane_gate_mod, _rowizer_mod),
+    "_lane_words": (_lane_gate_mod,),
+    "_lanes_after_merge": (_lane_gate_mod, _rowizer_mod),
+    "_merge_unclosed_bracket_words": (_lane_gate_mod, _rowizer_mod),
+    "_numeric_columns_on_anchor": (_lane_gate_mod,),
+    "_numeric_lane_centers": (_lane_gate_mod,),
+    "_promote_stub_lanes": (_lane_gate_mod, _rowizer_mod),
+    "_seeded_lane_of": (_lane_gate_mod,),
+    "has_numeric_columns": (_lane_gate_mod, _rowizer_mod),
+    "has_recurring_numeric_columns": (_lane_gate_mod,),
+    "_FOLDED_MARGINAL": (_rowizer_mod,),
+    "_RUNHEAD_RE": (_rowizer_mod,),
+    "_SPLIT_GAP_MULT": (_rowizer_mod,),
+    "_clean_grid": (_rowizer_mod,),
+    "_collapse_header_prefix": (_rowizer_mod,),
+    "_esc": (_rowizer_mod,),
+    "_fold_marginal_bands": (_rowizer_mod,),
+    "_grid_to_markdown": (_rowizer_mod,),
+    "_is_data_row": (_rowizer_mod,),
+    "_is_folded_marginal": (_rowizer_mod,),
+    "_is_header_row": (_rowizer_mod,),
+    "_is_runhead": (_rowizer_mod,),
+    "_looks_tabular": (_rowizer_mod,),
+    "_prepend_header_band": (_rowizer_mod,),
+    "_rotate_point": (_rowizer_mod,),
+    "_rotate_rect": (_rowizer_mod,),
+    "_rotate_word_bbox": (_rowizer_mod,),
+    "_rowize_segment": (_rowizer_mod,),
+    "_rowize_word_group": (_rowizer_mod,),
+    "_words_center": (_rowizer_mod,),
+    "rowize_from_word_list": (_rowizer_mod,),
+    "rowize_from_words": (_rowizer_mod,),
+    "rowize_from_words_chart_aware": (_rowizer_mod,),
+}
+sys.modules[__name__].__class__ = _FacadeModule
