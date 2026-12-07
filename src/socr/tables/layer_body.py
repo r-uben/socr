@@ -536,12 +536,6 @@ def classify_layer_numbers(
     return out
 
 
-def candidate_numbers(numbers: Sequence[LayerNumber]) -> list[LayerNumber]:
-    """The label-row tail numbers, in the order :func:`body_text` writes them."""
-    sel = [n for n in numbers if n.row is not None and n.line_index is not None]
-    return [sel[p] for p in sorted(range(len(sel)), key=lambda p: (sel[p].line_index, p))]
-
-
 def body_text(numbers: Sequence[LayerNumber]) -> str:
     """The label-row tail numbers' written forms: spaces within a line, newlines between."""
     lines: dict[int, list[str]] = {}

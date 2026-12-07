@@ -42,7 +42,7 @@ Two tiers (Consilium decision 20260615T170212Z-0362, Option C; updated TR-4):
    the VLM judge.
 
 Scanned pages bypass cleanly: get_text("words") is empty on a true scan, so
-_get_native_lane_count() returns 0 and the verifier exits without action.
+_lane_count_from_words() returns 0 and the verifier exits without action.
 
 Named tolerances (no magic literals):
 - ``_LANE_X_TOL_PT``: reused from reconstruct.py (6.0 pt) — tokens within
@@ -106,8 +106,6 @@ _ROW_CLUSTER_GAP_MULTIPLE: float = _YBAND_ROW_HEIGHT_CAP_PT / _YBAND_SINGLE_ROW_
 # predicate.  A row with < 2 numeric values cannot demonstrate collapse.
 _MIN_HARD_FAIL_LANES: int = 2
 
-# Markdown table cell regex — splits on | inside a row
-_MD_ROW_RE = re.compile(r"^\s*\|.*\|\s*$")
 _MD_SEP_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$")
 
 
@@ -205,26 +203,10 @@ def _cluster_x_positions(xs: list[float]) -> list[float]:
     return [sum(g) / len(g) for g in lanes]  # centre of each lane
 
 
-def _get_native_lane_count(page) -> tuple[int, dict[float, int]]:
-    """Cluster all numeric token x-positions on the page into lanes.
-
-    Returns (lane_count, lane_of_x) where lane_of_x maps each observed
-    numeric token x0 → lane index.  Returns (0, {}) on scan pages or errors.
-    """
-    try:
-        words = page.get_text("words")
-    except Exception:
-        return 0, {}
-    if not words:
-        return 0, {}
-    return _lane_count_from_words(words)
-
-
 def _lane_count_from_words(words: list) -> tuple[int, dict[float, int]]:
     """Cluster numeric x-positions from *words* into lanes.
 
-    Factored out of ``_get_native_lane_count`` so the same logic can be used
-    on a bbox-clipped word list (per-region scoping for TR-2).
+    Works on a bbox-clipped word list too (per-region scoping for TR-2).
 
     Returns ``(lane_count, lane_of_x)`` where ``lane_of_x`` maps each
     observed numeric token x0 → lane index.  Returns ``(0, {})`` on empty or
@@ -254,23 +236,10 @@ def _lane_count_from_words(words: list) -> tuple[int, dict[float, int]]:
     return len(lanes), lane_of
 
 
-def _rows_by_y(page) -> dict[float, list[tuple[float, str]]]:
-    """Group numeric tokens by their rounded y-coordinate (one dict entry per row).
-
-    Returns {y: [(x, word), ...]}, sorted by x within each row.
-    """
-    try:
-        words = page.get_text("words")
-    except Exception:
-        return {}
-    return _rows_by_y_from_words(words)
-
-
 def _rows_by_y_from_words(words: list) -> dict[float, list[tuple[float, str]]]:
     """Group numeric tokens from *words* by their rounded y-coordinate.
 
-    Factored out of ``_rows_by_y`` so the same logic can be used on a
-    bbox-clipped word list (per-region scoping for TR-2).
+    Works on a bbox-clipped word list too (per-region scoping for TR-2).
 
     Returns ``{y: [(x, word), ...]}``, sorted by x within each row.
     """
@@ -1144,11 +1113,6 @@ def _split_binding_unit_suffix(tok: str) -> tuple[str, str | None]:
     else:
         unit_key = "€"
     return m.group("num").strip(), unit_key
-
-
-def _strip_binding_unit_suffix(tok: str) -> str:
-    num, _unit = _split_binding_unit_suffix(tok)
-    return num
 
 
 def _canonical_binding_numeric(tok: str) -> tuple[str, bool]:

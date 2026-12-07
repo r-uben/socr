@@ -44,7 +44,6 @@ import re
 import statistics
 from collections import defaultdict
 
-from socr.core.born_digital import ALIGNED_RUN_GAP_MAX_WORD_SPACES
 from socr.core.box_clusters import cluster_box_indices
 from socr.core.table_grid import NUM_TOKEN_RE as _NUM_TOKEN_RE
 from socr.tables.column_gutter import (

@@ -1200,9 +1200,7 @@ def _candidate_header_depth(
     return depth
 
 
-def native_header_row(
-    grid: list[list[str]], words: list, *, require_spanning: bool = False
-) -> list[str] | None:
+def native_header_row(grid: list[list[str]], words: list) -> list[str] | None:
     """Derive the header row implied by native word geometry.
 
     Runs the SAME anchor -> lane -> header-band chain as
@@ -1218,12 +1216,6 @@ def native_header_row(
 
     Result[0] is the label cell (words left of the first data lane);
     result[1:] are the per-lane header cells, one per derived data column.
-
-    ``require_spanning`` (#696) narrows the result to the flattened form: with
-    it set, only a header the page really does typeset as a spanning band is
-    returned, and a single-level header abstains. A caller that rewrites a
-    header which is not otherwise broken needs that distinction; a caller
-    checking attribution does not.
     """
     geom = _table_geometry(grid, words)
     if geom is None:
@@ -1235,8 +1227,6 @@ def native_header_row(
     spanning = _spanning_header_bands(geom)
     if spanning is not None:
         return spanning[0]
-    if require_spanning:
-        return None
 
     hdr_ys = _header_ys(
         geom.rows_by_y,
@@ -1348,7 +1338,7 @@ def flatten_multiband_header(
 
     Deliberately narrow. It requires BOTH an emitted header of more than one
     band -- the first data row is not ``grid[1]`` -- AND native geometry that
-    really does typeset a spanning band (``require_spanning``). A table with a
+    really does typeset a spanning band (``_spanning_header_bands``). A table with a
     single header row is byte-identical to before, whatever its content.
     """
     if len(grid) < 3 or not words:
