@@ -250,10 +250,6 @@ class TableJudgeVerdict:
     def passed(self) -> bool:
         return self.verdict == "PASS"
 
-    @property
-    def is_confident_pass(self) -> bool:
-        return self.verdict == "PASS" and self.confidence == "high"
-
 
 def parse_table_verdict(text: str) -> TableJudgeVerdict:
     """Strict-parse one rung's raw output into a ``TableJudgeVerdict``.
@@ -848,22 +844,6 @@ CAUSE_WITNESS_PREPARATION_ERROR = "witness_preparation_error"
 CAUSE_MISSING_TABLE_TERMINAL = "missing_table_terminal"
 CAUSE_UNKNOWN = "unknown"
 
-TABLE_LADDER_UNVERIFIED_CAUSES: frozenset[str] = frozenset(
-    {
-        CAUSE_NO_WITNESS,
-        CAUSE_RUNG_UNAVAILABLE,
-        CAUSE_RUNG_NOT_ACCEPTED,
-        CAUSE_BINDING_CONTRADICTION,
-        CAUSE_GUARD_NOT_CLEARED,
-        CAUSE_GUARD_ERROR,
-        CAUSE_NO_RUNGS_CONFIGURED,
-        CAUSE_INSUFFICIENT_CORROBORATION,
-        CAUSE_WITNESS_PREPARATION_ERROR,
-        CAUSE_MISSING_TABLE_TERMINAL,
-        CAUSE_UNKNOWN,
-    }
-)
-
 #: GH-581 cold review round 4, finding 1: the FIXED phrase for each cause,
 #: used to build an UNVERIFIED event's ``detail``. Never interpolate raw
 #: provider/exception/guard text into ``detail`` -- an untrusted diagnostic
@@ -900,3 +880,7 @@ CAUSE_DETAIL_PHRASES: dict[str, str] = {
     ),
     CAUSE_UNKNOWN: "no rung produced an accepted verdict",
 }
+
+# Derived, not hand-listed: every UNVERIFIED cause has a fixed phrase, so the
+# closed set of causes is exactly the phrase table's keys (GH-581).
+TABLE_LADDER_UNVERIFIED_CAUSES: frozenset[str] = frozenset(CAUSE_DETAIL_PHRASES)
