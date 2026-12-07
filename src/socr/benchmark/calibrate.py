@@ -153,21 +153,15 @@ class RepairCalibrator:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _build_profile(engine_name: str, runs: list[EngineRun]) -> EngineProfile:
+    def _build_profile(
+        engine_name: str,
+        runs: list[EngineRun],
+        paper_categories: dict[str, str] | None = None,
+    ) -> EngineProfile:
         """Build an EngineProfile from a list of runs for one engine."""
-        # Group by category — we need the paper category from somewhere.
-        # Runs carry paper_name but not category. We infer category from
-        # score.paper_name if score exists, but we don't have category info
-        # in EngineRun. We'll use a placeholder approach: group by paper and
-        # track WER, then aggregate. Since the caller provides full results
-        # that include all engines x papers, we compute category_wer from
-        # the score data.
-        #
-        # Category information: we need an external mapping. For now, we'll
-        # use the failure_mode from EngineResult for failure_mode_recovery,
-        # and compute category_wer only when paper metadata is available.
-
-        # Category WER: collect from scores
+        # Runs carry paper_name but not category. When no external mapping is
+        # supplied, bucket all scored runs under "_all"; otherwise look up each
+        # paper's category (falling back to "_unknown").
         category_wers: dict[str, list[float]] = {}
         processing_times: list[float] = []
 
@@ -177,6 +171,11 @@ class RepairCalibrator:
 
         for run in runs:
             processing_times.append(run.result.processing_time)
+            category = (
+                "_all"
+                if paper_categories is None
+                else paper_categories.get(run.paper_name, "_unknown")
+            )
 
             # Track failure mode stats
             fm = run.result.failure_mode.value
@@ -187,20 +186,14 @@ class RepairCalibrator:
                     failure_successes[fm] = failure_successes.get(fm, 0) + 1
 
             if run.score is not None:
-                # We don't have category in EngineRun, so we use "_all" as a
-                # fallback. The caller can enrich this with paper metadata.
-                category_wers.setdefault("_all", []).append(run.score.overall_wer)
+                category_wers.setdefault(category, []).append(run.score.overall_wer)
 
-        # Compute averages
-        avg_category_wer: dict[str, float] = {}
-        for cat, wers in category_wers.items():
-            avg_category_wer[cat] = sum(wers) / len(wers) if wers else 1.0
-
-        # Failure mode recovery rates
-        recovery: dict[str, float] = {}
-        for fm, count in failure_counts.items():
-            recovery[fm] = failure_successes.get(fm, 0) / count
-
+        avg_category_wer = {
+            cat: sum(wers) / len(wers) if wers else 1.0 for cat, wers in category_wers.items()
+        }
+        recovery = {
+            fm: failure_successes.get(fm, 0) / count for fm, count in failure_counts.items()
+        }
         avg_time = sum(processing_times) / len(processing_times) if processing_times else 0.0
 
         return EngineProfile(
@@ -249,40 +242,7 @@ class RepairCalibrator:
         paper_categories: dict[str, str],
     ) -> EngineProfile:
         """Build profile with per-category WER from external category mapping."""
-        category_wers: dict[str, list[float]] = {}
-        processing_times: list[float] = []
-        failure_counts: dict[str, int] = {}
-        failure_successes: dict[str, int] = {}
-
-        for run in runs:
-            processing_times.append(run.result.processing_time)
-            category = paper_categories.get(run.paper_name, "_unknown")
-
-            fm = run.result.failure_mode.value
-            if fm != "none":
-                failure_counts[fm] = failure_counts.get(fm, 0) + 1
-                if run.score and run.score.overall_wer < 0.5:
-                    failure_successes[fm] = failure_successes.get(fm, 0) + 1
-
-            if run.score is not None:
-                category_wers.setdefault(category, []).append(run.score.overall_wer)
-
-        avg_category_wer: dict[str, float] = {}
-        for cat, wers in category_wers.items():
-            avg_category_wer[cat] = sum(wers) / len(wers) if wers else 1.0
-
-        recovery: dict[str, float] = {}
-        for fm, count in failure_counts.items():
-            recovery[fm] = failure_successes.get(fm, 0) / count
-
-        avg_time = sum(processing_times) / len(processing_times) if processing_times else 0.0
-
-        return EngineProfile(
-            engine=engine_name,
-            category_wer=avg_category_wer,
-            failure_mode_recovery=recovery,
-            avg_processing_time=avg_time,
-        )
+        return RepairCalibrator._build_profile(engine_name, runs, paper_categories)
 
     @staticmethod
     def _collect_categories(results: BenchmarkResults) -> set[str]:

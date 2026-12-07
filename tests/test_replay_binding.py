@@ -479,8 +479,22 @@ def test_labels_absent_entirely_reported_as_unavailable():
     records = discover_pages(FIXTURE_CORPUS)
     record = next(r for r in records if r.page_num == 1)
     rows = replay_page(record, labels=None)
-    assert "no --labels file" in rows[0].label_accuracy
-    assert "no --labels file" in rows[0].crop_coverage
+    assert "no labels mapping" in rows[0].label_accuracy
+    assert "no labels mapping" in rows[0].crop_coverage
+
+
+def test_run_binding_coverage_alias_deleted():
+    from socr.benchmark import binding_coverage
+
+    assert not hasattr(binding_coverage, "run_binding_coverage")
+
+
+def test_replay_binding_cli_rejects_labels_flag():
+    from socr.benchmark import replay_binding
+
+    with pytest.raises(SystemExit) as exc_info:
+        replay_binding.main(["corpus", "--labels", "labels.json"])
+    assert exc_info.value.code == 2
 
 
 @pytest.mark.parametrize("field", ["token", "verdict", "reason", "kind", "order", "missing"])
