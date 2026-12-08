@@ -35,10 +35,6 @@ from socr.core.ollama_utils import (
 logger = logging.getLogger(__name__)
 
 DEFAULT_OCRIA_MODEL = "llamaindex/ocria-1:bf16"
-#: Default local second reader paired with OCRia-1 for zero-cost two-reader crop verification.
-DEFAULT_OCRIA_SECOND_READER_MODEL = "glm-ocr"
-#: Compact table prompt tuned for GLM-OCR local table crops.
-GLM_TABLE_CROP_PROMPT = "Table Recognition:"
 #: Model-card maximum generation budget for OCRia-1 dense tables.
 DEFAULT_OCRIA_MAX_TOKENS = 24576
 #: Conservative per-call HTTP timeout for local Ollama / vLLM table crops.
@@ -50,7 +46,6 @@ DEFAULT_OCRIA_PROBE_TIMEOUT_SEC = 10.0
 #: ``http://h200-node:8000/v1``). When unset or blank, Ollama ``/api/chat`` is used.
 OCRIA_BASE_URL_ENV = "OCRIA_BASE_URL"
 OCRIA_API_KEY_ENV = "OCRIA_API_KEY"
-OCRIA_SECOND_READER_API_KEY_ENV = "OCRIA_SECOND_READER_API_KEY"
 OCRIA_MODEL_ENV = "OCRIA_MODEL"
 
 #: Table-focused transcription prompt that emits clean HTML ``<table>`` blocks

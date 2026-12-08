@@ -255,6 +255,14 @@ def test_watched_kinds_are_real_emitted_kinds():
         literals.update(re.findall(r'kind="([a-z0-9_]+)"', path.read_text(encoding="utf-8")))
 
     dynamic = {"dualpass_flagged"}
+    # GH-1468 / W5-01: retired Stage-1 inline D0 table-crop kinds are retained
+    # in TABLE_DISTRUST_KINDS so historical sidecars produced before W5-01
+    # still surface as untrusted on replay and Stage-2 refinalize.
+    retired_d0 = {
+        "dualpass_crop_timeout",
+        "dualpass_crop_failed",
+        "table_crop_repair_unverifiable",
+    }
     # GH-97 ships on its own branch. Listing it here is forward-compatible in both
     # directions: before that merge the kind is never emitted (and simply never
     # matches an event), after it the kind becomes a literal and drops out of
@@ -288,7 +296,7 @@ def test_watched_kinds_are_real_emitted_kinds():
         "native_cell_check_ambiguous",
         "native_cell_check_skipped",
     }
-    unknown = TABLE_DISTRUST_KINDS - literals - dynamic - pending
+    unknown = TABLE_DISTRUST_KINDS - literals - dynamic - retired_d0 - pending
 
     assert unknown == set(), f"watched kinds never emitted anywhere: {sorted(unknown)}"
 

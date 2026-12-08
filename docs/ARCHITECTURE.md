@@ -29,23 +29,15 @@ does not require an expensive model loop on every page.
 |-------|----------|------|
 | **Extract** | how do I get the element out? | a **single VLM pass** (local `qwen3-vl:30b-a3b-instruct` / cloud Gemini), or native text where the text layer is trustworthy |
 | **Verify** | how do I know it's right? | a **free** native cross-check — text-layer geometry + header column count — *before* any paid model |
-| **Escalate** | what to do when verify fails | agentic crop-reconcile / second VLM — **only on a fired signal** |
+| **Escalate** | what to do when verify fails | stronger-engine escalation — **only on a fired signal**; the table-judge ladder judges every emitted table when enabled |
 
 - **Single-pass is the default extract step.** Validated 2026-06-14 on a dense
   forecaster table (`qwen3-vl:30b-a3b-instruct`, one call): 120/120 summary cells
-  exact. Crop-reconcile is an opt-in escalation tool (`--dual-pass-tables`, default
-  off), never a trunk pass over all accepted table pages. When enabled, it fires
-  only after a table verifier/routing signal. It runs after `route_page` has
-  reached its verdict, so its reconciled text is a NEW CANDIDATE: it goes back
-  through the same judge before it can ship, and the previously accepted bytes
-  ship if the judge refuses it. An accepted re-judge promotes the page as a
-  first-time acceptance would -- clearing the verdict and exhaustion state the
-  refused ladder left -- so a crop can recover a page whose whole ladder was
-  refused. It cannot recover a page whose winning attempt was an OPERATIONAL
-  failure (an errored or truncated read): a crop repairs a table, not a read that
-  never finished, so that page is refused before a judge call is spent. The crop
-  still precedes the GH-96 escalation candidate and the table-judge terminal
-  verdict.
+  exact. The former Stage-1 inline crop-reconcile lane (`--dual-pass-tables`,
+  `--auto-patch-tables`, `--ocria-table-crops`) was retired fail-closed in
+  GH-1468 / W5-01; see `socr-refinalize-tables` for an offline Stage-2
+  table-re-extraction alternative. Inline table recovery runs through GH-96
+  stronger-engine escalation and the table-judge ladder below.
 - **Verify is free, not a second model.** On born-digital pages PyMuPDF knows the
   column x-positions and the header fixes the column count, so a value outside its
   lane is a zero-cost red flag. This deterministic check sits *ahead* of the VLM
@@ -105,7 +97,7 @@ document budget cannot cover it.
 - `cli.py`: Click commands — `process` (default, PDF-path shorthand), `batch`,
   `engines`, `replay`, `judge-benchmark`. Agentic routing controls:
   `--strict-local`, `--judge-backend`, `--judge-model`, `--max-cost-per-page`,
-  `--cost-budget`, `--write-manifest`, `--dual-pass-tables/--no-dual-pass-tables`,
+  `--cost-budget`, `--write-manifest`, `--no-table-judge-ladder`,
   `--recover-corrupt-math/--no-recover-corrupt-math` (default on since owner
   ruling 2026-09-04, recorded in `docs/log/2026-09-04_corrupt-math-lane-default-on.md`
   — corrupt math is the dominant NATIVE_FALLBACK trigger).

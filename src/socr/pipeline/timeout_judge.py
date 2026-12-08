@@ -99,17 +99,6 @@ def _probe_judge_candidate(model: str) -> tuple[bool, str]:
     return False, f"{model}: {candidate.unavailable_reason}"
 
 
-def _is_loopback_base_url(url: str) -> bool:
-    """True when *url* targets a loopback address (local server or SSH tunnel)."""
-    from urllib.parse import urlsplit
-
-    trimmed = (url or "").strip()
-    if not trimmed:
-        return False
-    parsed = urlsplit(trimmed if "://" in trimmed else f"http://{trimmed}")
-    return (parsed.hostname or "").lower() in {"localhost", "127.0.0.1", "::1"}
-
-
 def _judge_chain_has_leaf_deadline(judge) -> bool:
     cur = judge
     while cur is not None:

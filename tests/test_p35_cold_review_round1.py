@@ -45,7 +45,6 @@ from socr.core.result import PageOutput, PageStatus  # noqa: E402
 from socr.pipeline.agentic import NativeTableVerifierJudge  # noqa: E402
 from socr.pipeline.orchestrator import UnifiedPipeline  # noqa: E402
 from socr.tables import locate_tables as _real_locate_tables  # noqa: E402
-from socr.tables.extract import TableCropExtractor  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Fixture: the same real ruled 4x3 table used by tests/test_p5_reread_on_signal.py
@@ -104,20 +103,12 @@ def _run_pipeline(
     tmp_path: Path,
     *,
     candidate_text: str = _PERFECT,
-    dual_pass_tables: bool = False,
     available_profiles: list | None = None,
     escalate_ambiguous_tables: bool = False,
     is_native: bool = False,
     force_score_signal: bool | None = None,
-    crop_patch_text: str | None = None,
 ):
-    """Drive the real agentic pipeline once and report what it did.
-
-    ``crop_patch_text`` replaces ``_reread_page_tables`` with a stub that
-    performs exactly the post-accept mutation the real one performs
-    (``ps.best_output.text = <patched>``), which is the defect under test in
-    finding 1 -- without needing a live crop VLM.
-    """
+    """Drive the real agentic pipeline once and report what it did."""
     pdf_path = _build_fixture_pdf(tmp_path)
     out_dir = tmp_path / "out"
 
@@ -131,7 +122,6 @@ def _run_pipeline(
         save_figures=False,
         write_manifest=False,
         native_first=True,
-        dual_pass_tables=dual_pass_tables,
         escalate_ambiguous_tables=escalate_ambiguous_tables,
         table_judge_ladder=False,  # docs/log/2026-09-03_p1-prep-latch-and-audit.md
     )
@@ -184,16 +174,6 @@ def _run_pipeline(
             self, state, page_num, ps, bo, profile, run_provider, pdf, **kwargs
         )
 
-    reread_calls: list[int] = []
-    original_reread = UnifiedPipeline._reread_page_tables
-
-    def _stub_reread(self, state, page_num, raw_crops, extractor):
-        reread_calls.append(page_num)
-        if crop_patch_text is None:
-            return original_reread(self, state, page_num, raw_crops, extractor)
-        state.pages[page_num].best_output.text = crop_patch_text
-        return 1, 0
-
     phase_states: list = []
     original_assemble = UnifiedPipeline._phase_assemble
 
@@ -210,11 +190,11 @@ def _run_pipeline(
         patch.object(pipeline, "_resolve_judge_model", return_value=""),
         patch.object(pipeline, "_is_agentic_trusted_native", return_value=is_native),
         # Exact-pass native grids ship before route_page. These cases measure
-        # the judged whole-page candidate and the crop signal after it, so
+        # the judged whole-page candidate and the score signal after it, so
         # the native-first lane defers here.
         # #1267 round 5 (R2): the row-binding check judges every table row, the header included, and
         # this fixture's text layer does not print its column headings, so it would mark the page.
-        # This test pins the judged/crop bytes path, not row binding (tests/test_gh1267_*).
+        # This test pins the judged bytes path, not row binding (tests/test_gh1267_*).
         patch.object(pipeline, "_run_row_binding_check", return_value=False),
         patch.object(pipeline, "_plan_native_table_first", return_value=None),
         patch.object(pipeline, "_probe_backend_idle", return_value=True),
@@ -229,11 +209,7 @@ def _run_pipeline(
         patch.object(NativeTableVerifierJudge, "assess", _spy_assess),
         patch.object(UnifiedPipeline, "_surface_table_scoring", _spy_scoring),
         patch.object(UnifiedPipeline, "_escalate_table_page", _spy_escalate),
-        patch.object(UnifiedPipeline, "_reread_page_tables", _stub_reread),
         patch.object(UnifiedPipeline, "_phase_assemble", _spy_assemble),
-        patch.object(UnifiedPipeline, "_resolve_crop_vlm_model", lambda self: "qwen-test-crop"),
-        patch("socr.tables.extract.make_table_reader", MagicMock(return_value=MagicMock())),
-        patch.object(TableCropExtractor, "extract", MagicMock(return_value=[MagicMock()])),
         patch("socr.tables.locate_tables", MagicMock(side_effect=_real_locate_tables)),
     ):
         result = pipeline.process(pdf_path, out_dir)
@@ -244,7 +220,6 @@ def _run_pipeline(
         "accepted_text": accepted.get("text"),
         "scoring_pages": scoring_calls,
         "escalation_kwargs": escalation_calls,
-        "reread_pages": reread_calls,
         "events": phase_states[0].events if phase_states else [],
     }
 
@@ -272,68 +247,12 @@ def _fragment_page_one(out_dir: Path) -> str:
 
 class TestJudgedBytesOnTheSignalPath:
     def test_clean_path_ships_the_judge_accepted_text(self, tmp_path: Path) -> None:
-        """Control: no signal, no reread. Establishes the invariant's baseline
-        and that the fixture really does reach a judge acceptance."""
-        run = _run_pipeline(tmp_path, dual_pass_tables=False)
-        assert run["reread_pages"] == []
+        """Control: establishes the invariant's baseline and that the fixture
+        really does reach a judge acceptance."""
+        run = _run_pipeline(tmp_path)
         assert run["accepted_text"] is not None, "the judge never accepted page 1"
         assert _fragment_page_one(run["out_dir"]) == run["accepted_text"]
         assert _final_page_one(run["out_dir"]) == run["accepted_text"]
-
-    @pytest.mark.parametrize(
-        "patch_text", [_PATCH_REFUSED, _PATCH_ACCEPTED], ids=["refused", "accepted"]
-    )
-    def test_fired_signal_ships_the_judge_accepted_text(
-        self, tmp_path: Path, patch_text: str
-    ) -> None:
-        """The defect: the crop reread patches ``best_output.text`` after
-        ``route_page`` accepted, so the shipped bytes were never judged.
-
-        Whatever the judge LAST accepted for the page is what must reach the
-        fragment and the final markdown -- whether that is the patched
-        candidate (judge accepted it) or the pre-patch text (judge refused it).
-        """
-        run = _run_pipeline(
-            tmp_path,
-            dual_pass_tables=True,
-            force_score_signal=True,
-            crop_patch_text=patch_text,
-        )
-        assert run["reread_pages"] == [1], "the crop reread must have fired for this pin"
-        assert run["accepted_text"] is not None
-        assert _fragment_page_one(run["out_dir"]) == run["accepted_text"]
-        assert _final_page_one(run["out_dir"]) == run["accepted_text"]
-
-    def test_refused_patch_keeps_the_previously_accepted_bytes_and_says_so(
-        self, tmp_path: Path
-    ) -> None:
-        """A judge refusal of the patched candidate is not silent: the prior
-        bytes ship AND an audit event records the refusal."""
-        run = _run_pipeline(
-            tmp_path,
-            dual_pass_tables=True,
-            force_score_signal=True,
-            crop_patch_text=_PATCH_REFUSED,
-        )
-        assert _final_page_one(run["out_dir"]) != _PATCH_REFUSED
-        refusals = [
-            e
-            for e in run["events"]
-            if getattr(e, "kind", "") == "table_reread_rejudged"
-            and not (getattr(e, "data", None) or {}).get("accepted", True)
-        ]
-        assert refusals, "a refused crop patch must leave an audit event"
-
-    def test_accepted_patch_is_what_ships(self, tmp_path: Path) -> None:
-        """The converse: a patched candidate the judge accepts DOES ship, so
-        the fix is a re-judge, not a blanket revert of every reread."""
-        run = _run_pipeline(
-            tmp_path,
-            dual_pass_tables=True,
-            force_score_signal=True,
-            crop_patch_text=_PATCH_ACCEPTED,
-        )
-        assert _final_page_one(run["out_dir"]) == _PATCH_ACCEPTED
 
 
 # ---------------------------------------------------------------------------

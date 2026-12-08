@@ -77,7 +77,8 @@ pages, audits quality, and falls back. One control loop: the
   Conservative — reprocess on ANY doubt; never skip an unfinished page.
 - **Cascade-halt:** a wedged local VLM → flush done pages, mark `PARTIAL_SAVE_VLM_TIMEOUT`, stop
   (don't fire the next page into a stuck GPU). The halt latch is checked at the top of the loop.
-- **Tables** verified per-page (`_reread_page_tables`); **figures** embedded inline per page;
+- **Tables** verified per-page (native geometry / source-evidence / table-judge ladder; Stage-1
+  inline crop re-read retired in GH-1468 / W5-01); **figures** embedded inline per page;
   **chart pages** routed to image assets (`has_chart_marks` / `_is_chart_asset_page`); **equations**
   behind `--detect-equations` / `--recover-clean-equations` (default off).
 - **Offline re-finalizers (`src/socr/refinalize/`):** standalone CLI tools (`socr-refinalize-*`

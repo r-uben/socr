@@ -346,35 +346,6 @@ def test_injected_backend_probe_still_wins(monkeypatch) -> None:
     assert pipeline._probe_backend_idle() is True
 
 
-def test_probe_and_crop_reader_agree_on_which_server_to_ask(monkeypatch) -> None:
-    """They must not drift on the BACKEND FLAG: one predicate decides both.
-
-    The reader and the probe reading different config is how a run ends up
-    sending crops to one machine and asking a different one whether it is alive.
-
-    Scoped to an environment without ``VLLM_BASE_URL`` on purpose — see
-    ``test_auto_plus_vllm_base_url_is_a_known_documented_asymmetry`` for the one
-    case where they deliberately DO disagree, and why that is out of scope here.
-    """
-    from socr.tables.extract import (
-        OPENAI_COMPATIBLE_BACKENDS,
-        OllamaTableReader,
-        VllmTableReader,
-        make_table_reader,
-    )
-
-    monkeypatch.delenv("VLLM_BASE_URL", raising=False)
-
-    for backend in ("auto", "ollama", "vllm", "sglang", "openai", "api"):
-        reader = make_table_reader(backend=backend, model="m")
-        pipeline = _pipeline(qwen_backend=backend)
-        reader_is_openai = isinstance(reader, VllmTableReader)
-        assert reader_is_openai is (backend in OPENAI_COMPATIBLE_BACKENDS), backend
-        assert pipeline._local_backend_is_openai_compatible() is reader_is_openai, backend
-        if not reader_is_openai:
-            assert isinstance(reader, OllamaTableReader)
-
-
 # ----------------------------------------------------------------------
 # ``auto`` + VLLM_BASE_URL — the HPC deployment reached by one env var
 # ----------------------------------------------------------------------
@@ -430,35 +401,6 @@ def test_auto_without_the_env_var_is_still_ollama(recorded_urls, monkeypatch) ->
     UnifiedPipeline(PipelineConfig())._probe_backend_idle()
 
     assert recorded_urls == ["http://localhost:11434/api/tags"], recorded_urls
-
-
-def test_auto_plus_vllm_base_url_is_a_known_documented_asymmetry(monkeypatch) -> None:
-    """DELIBERATE, and pinned here so it is impossible to discover by accident.
-
-    With ``auto`` + ``VLLM_BASE_URL`` the cascade-halt probe now correctly asks
-    the vLLM server, but ``make_table_reader`` still returns an
-    ``OllamaTableReader`` — so dual-pass table crops on that deployment still go
-    to an Ollama daemon that HPC does not run.
-
-    That is a real latent bug and it is NOT fixed here. The cascade halt guards
-    the whole-page provider path, which is driven by the ``qwen-ocr`` CLI and
-    does serve via vLLM; the crop reader is a different consumer, changing it is
-    a behavioural change to the dual-pass lane, and #222 is about the probe.
-    It wants its own issue. This test exists so the asymmetry is a recorded
-    decision rather than a surprise, and so closing it later is a deliberate act
-    that has to come here and delete this test.
-    """
-    from socr.tables.extract import OllamaTableReader, make_table_reader
-
-    monkeypatch.setenv("VLLM_BASE_URL", "http://gpu-node.cluster:8000/v1")
-    config = PipelineConfig()
-
-    assert UnifiedPipeline(config)._local_backend_is_openai_compatible() is True
-    reader = make_table_reader(backend=config.qwen_backend, model="m")
-    assert isinstance(reader, OllamaTableReader), (
-        "if this now returns a VllmTableReader the asymmetry has been closed — "
-        "good, but delete this test and the PR-body note that describes it"
-    )
 
 
 # ----------------------------------------------------------------------

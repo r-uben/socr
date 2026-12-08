@@ -102,27 +102,6 @@ def test_route_page_abandoned_provider_does_not_block_exit():
     assert lifetime < _PROMPT, lifetime
 
 
-def test_crop_reader_abandoned_call_does_not_block_exit():
-    lifetime = _child_lifetime(f"""
-        import time
-        from pathlib import Path
-        from socr.tables.extract import TableCropExtractor, _CropTimeoutError
-
-        class R:
-            def read(self, p):
-                time.sleep({_HANG})
-
-        class Self:
-            _reader = R()
-
-        try:
-            TableCropExtractor._read_with_deadline(Self(), Path("x.png"), 0.2, 1)
-        except _CropTimeoutError:
-            pass
-        """)
-    assert lifetime < _PROMPT, lifetime
-
-
 @pytest.mark.parametrize(
     "rel", ["pipeline/orchestrator.py", "pipeline/agentic.py", "tables/extract.py"]
 )

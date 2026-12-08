@@ -40,7 +40,7 @@ from socr.core.audit_log import (
     VISUAL_VALUES_NOT_TRANSCRIBED_KIND,
 )
 from socr.core.born_digital import BornDigitalDetector, DocumentAssessment
-from socr.core.config import EngineType, PipelineConfig
+from socr.core.config import EngineType, PipelineConfig, retired_d0_table_crop_fields
 from socr.core.daemon_call import submit_daemon
 from socr.core.document import DocumentHandle
 from socr.core.native_numeric_defects import has_unresolved_native_numeric_defect
@@ -545,8 +545,20 @@ class UnifiedPipeline(
     _caption_engine_identity_cache: str | bool = False
     _final_records: dict[int, FinalizedPageRecord] | None = None
 
+    def _reject_retired_d0_config(self) -> None:
+        retired = retired_d0_table_crop_fields(self.config)
+        if retired:
+            names = ", ".join(retired)
+            raise ValueError(
+                f"Retired Stage-1 inline table-crop option(s) set on PipelineConfig "
+                f"({names}) — GH-1468 / W5-01 removed this lane. "
+                "See `socr-refinalize-tables` for an offline Stage-2 table-re-extraction "
+                "alternative."
+            )
+
     def __init__(self, config: PipelineConfig) -> None:
         self.config = config
+        self._reject_retired_d0_config()
         #: #1361: keyed by ``(id(state), page_num)`` so concurrent or sequential
         #: documents on one pipeline instance can never collide or leak undo state.
         self._paid_lane_undo: dict[tuple[int, int], dict] = {}
@@ -748,38 +760,6 @@ class UnifiedPipeline(
             if cfg.judge_backend == "heuristic"
             else (self._resolve_judge_model() or JUDGE_IDENTITY_HEURISTIC)
         )
-        _ocria_fp_model: str | None = None
-        _ocria_fp_base_url: str | None = None
-        _ocria_fp_second_model: str | None = None
-        _ocria_fp_second_prompt: str | None = None
-        _ocria_fp_second_base_url: str | None = None
-        _ocria_fp_ollama_host: str | None = None
-        if cfg.ocria_table_crops:
-            from socr.core.providers import zero_cap_pinned_forbids_cloud
-            from socr.engines.ocria import (
-                DEFAULT_OCRIA_MODEL,
-                DEFAULT_OCRIA_SECOND_READER_MODEL,
-                OCRIA_BASE_URL_ENV,
-                OCRIA_MODEL_ENV,
-            )
-
-            _ocria_forbid_remote = bool(cfg.strict_local or zero_cap_pinned_forbids_cloud(cfg))
-            _ocria_fp_model = (
-                cfg.ocria_model or os.environ.get(OCRIA_MODEL_ENV, "")
-            ).strip() or DEFAULT_OCRIA_MODEL
-            _ocria_fp_base_url = (
-                cfg.ocria_base_url.strip()
-                or ("" if _ocria_forbid_remote else os.environ.get(OCRIA_BASE_URL_ENV, "").strip())
-                or None
-            )
-            _ocria_fp_second_model = (
-                cfg.ocria_second_reader_model.strip() or DEFAULT_OCRIA_SECOND_READER_MODEL
-            )
-            _ocria_fp_second_prompt = (
-                "glm" if _ocria_fp_second_model.lower().startswith("glm") else "ocria"
-            )
-            _ocria_fp_second_base_url = cfg.ocria_second_reader_base_url.strip() or None
-            _ocria_fp_ollama_host = _resolve_ollama_host(cfg.ollama_host or None)
         extra: dict[str, object] = {
             # --- routing / engine selection (all contributing engines) ---
             "primary_engine": engine_type.value,
@@ -894,23 +874,6 @@ class UnifiedPipeline(
             # VLM judge runs -- the heuristic judge never reads the prompt.
             "page_judge_prompt_digest": (
                 None if judge_identity == JUDGE_IDENTITY_HEURISTIC else _page_judge_prompt_digest()
-            ),
-            "dual_pass_tables": cfg.dual_pass_tables,
-            "ocria_table_crops": cfg.ocria_table_crops,
-            "ocria_model": _ocria_fp_model,
-            "ocria_base_url": _ocria_fp_base_url,
-            "ocria_second_reader_model": _ocria_fp_second_model,
-            "ocria_second_reader_prompt": _ocria_fp_second_prompt,
-            "ocria_second_reader_base_url": _ocria_fp_second_base_url,
-            "ocria_ollama_host": _ocria_fp_ollama_host,
-            # #229: ``auto_patch_tables`` rewrites table cells in the saved page.
-            # Toggling it changed the .md without changing the fingerprint, so a
-            # resumed run mixed patched and unpatched pages under one document
-            # status. It is read only by the in-loop ``_reread_page_tables`` call,
-            # which is itself behind ``dual_pass_tables`` / ``ocria_table_crops``;
-            # recording it only when that lane is active avoids invalidation when off.
-            "auto_patch_tables": (
-                cfg.auto_patch_tables if (cfg.dual_pass_tables or cfg.ocria_table_crops) else None
             ),
             # --- GH-353: table judge ladder ---
             # Flag + both rung identities + the per-call timeout, all recorded
@@ -1138,6 +1101,7 @@ class UnifiedPipeline(
         the canon's basename-collision fix.
         """
         pdf_path = Path(pdf_path)
+        self._reject_retired_d0_config()
         # Cold review round 3, new finding 1: a public run starts a fresh
         # reachability epoch. A pipeline object outlives a run, and a cache
         # that never resets means a rung that came back between runs is never
@@ -1215,6 +1179,7 @@ class UnifiedPipeline(
         contract :class:`RunOutcome`); the CLI consults it so the batch exit
         code is nonzero when any file failed (the canon's uniform exit policy).
         """
+        self._reject_retired_d0_config()
         self._reset_table_judge_rung_probes()
         self._report_inert_config()
 
@@ -2115,10 +2080,6 @@ class UnifiedPipeline(
     # ------------------------------------------------------------------
     # GH-96: table escalation lane
     # ------------------------------------------------------------------
-
-    _route_page_table_escalation_signal = staticmethod(
-        _fragments._route_page_table_escalation_signal
-    )
 
     @staticmethod
     def _table_layer_is_evidence(ps) -> bool:
@@ -3837,8 +3798,8 @@ class UnifiedPipeline(
         lateness is never re-read from ``future.done()``. Peer deadline
         sites already discard an abandoned return value (they never share
         a live ``PageOutput``): ``route_page``'s provider
-        ``submit_daemon``, escalation ``submit_daemon``, crop
-        ``_read_with_deadline``, and ``killable.run`` (child process).
+        ``submit_daemon``, escalation ``submit_daemon``, and ``killable.run``
+        (child process).
         """
 
         def __init__(
@@ -3852,10 +3813,8 @@ class UnifiedPipeline(
             # the typed exception leaves; the circuit breaker's evidence probe.
             self._on_timeout = on_timeout
             self._timeout_sec = timeout_sec
-            # Round 3, finding 3: the worker runs on its own thread, so the
-            # pipeline's per-invocation event binding has to be carried across
-            # explicitly. ``None`` keeps the wrapper usable standalone (tests
-            # construct it directly); the pipeline always passes itself.
+            # Kept for signature compatibility with callers that pass ``owner=self``
+            # (abandoned-worker suppression now keys off ``_JUDGE_WORKER.token``).
             self._owner = owner
 
         @staticmethod
@@ -3872,8 +3831,6 @@ class UnifiedPipeline(
             if self._timeout_sec is None:
                 return self._inner.assess(output, provider)
 
-            owner = self._owner
-            binding = owner._current_judge_binding() if owner is not None else None
             probe = copy.deepcopy(output)
             token = {"abandoned": False}
 
@@ -3883,85 +3840,70 @@ class UnifiedPipeline(
                 # ``future.done()`` for that decision (#1128 r2).
                 _JUDGE_WORKER.token = token
                 try:
-                    if owner is not None:
-                        owner._bind_judge_events(binding)
-                        try:
-                            return ("ok", self._inner.assess(probe, provider))
-                        finally:
-                            owner._bind_judge_events(None)
                     return ("ok", self._inner.assess(probe, provider))
                 except Exception as exc:
                     return ("err", exc)
                 finally:
                     _JUDGE_WORKER.token = None
 
-            if owner is not None:
-                owner._enter_judge_call()
             future = submit_daemon(_run)  # GH-974: daemon, abandonable
             try:
-                try:
-                    kind, payload = future.result(timeout=self._timeout_sec)
-                except concurrent.futures.TimeoutError as exc:
-                    # Worker did not finish inside the deadline. A completion
-                    # that lands after this raise is late; do not ask done().
-                    future.cancel()
-                    note = "late page-judge result discarded"
-                    if note not in output.audit_notes:
-                        output.audit_notes.append(note)
-                    # #1251: from here this worker is abandoned. Its deadline row and the flag
-                    # are one atomic step against its own late record: a call that returns after
-                    # the deadline is NOT recorded (the deadline row says the call was given up
-                    # on, and its result is discarded by design above), so the side file and the
-                    # page's list never differ by a record that lands after a flush.
-                    with _JUDGE_CALLS_LOCK:
-                        token["abandoned"] = True
-                        if self._on_deadline is not None:
-                            try:
-                                self._on_deadline(output)
-                            except Exception as rec_exc:  # never mask the timeout itself
-                                logger.warning("judge deadline record failed: %s", rec_exc)
-                    if self._on_timeout is not None:
+                kind, payload = future.result(timeout=self._timeout_sec)
+            except concurrent.futures.TimeoutError as exc:
+                # Worker did not finish inside the deadline. A completion
+                # that lands after this raise is late; do not ask done().
+                future.cancel()
+                note = "late page-judge result discarded"
+                if note not in output.audit_notes:
+                    output.audit_notes.append(note)
+                # #1251: from here this worker is abandoned. Its deadline row and the flag
+                # are one atomic step against its own late record: a call that returns after
+                # the deadline is NOT recorded (the deadline row says the call was given up
+                # on, and its result is discarded by design above), so the side file and the
+                # page's list never differ by a record that lands after a flush.
+                with _JUDGE_CALLS_LOCK:
+                    token["abandoned"] = True
+                    if self._on_deadline is not None:
                         try:
-                            self._on_timeout(output.page_num)
-                        except Exception as probe_exc:  # never mask the timeout itself
-                            logger.warning("judge circuit-breaker probe failed: %s", probe_exc)
-                    logger.warning(
-                        "judge timed out on page %s (%.2fs) — no verdict",
-                        output.page_num,
-                        self._timeout_sec,
-                    )
-                    raise PageJudgeTimeoutError(
-                        f"page judge timeout after {self._timeout_sec:.2f}s"
-                    ) from exc
-                # Worker finished inside the deadline: adopt what it wrote,
-                # whether it returned or raised (#1128 r2).
-                self._adopt_judged_output(output, probe)
-                if kind == "ok":
-                    return payload
-                if isinstance(payload, PageJudgeCircuitOpenError):
-                    logger.info(
-                        "page judge circuit open on page %s — failing closed without waiting",
-                        output.page_num,
-                    )
-                    raise payload
-                if isinstance(payload, TimeoutError):
-                    if self._on_timeout is not None:
-                        try:
-                            self._on_timeout(output.page_num)
-                        except Exception as probe_exc:
-                            logger.warning("judge circuit-breaker probe failed: %s", probe_exc)
-                    logger.warning(
-                        "judge timed out on page %s (raised by the judge) — no verdict",
-                        output.page_num,
-                    )
-                    raise PageJudgeTimeoutError(f"page judge timeout: {payload}") from payload
+                            self._on_deadline(output)
+                        except Exception as rec_exc:  # never mask the timeout itself
+                            logger.warning("judge deadline record failed: %s", rec_exc)
+                if self._on_timeout is not None:
+                    try:
+                        self._on_timeout(output.page_num)
+                    except Exception as probe_exc:  # never mask the timeout itself
+                        logger.warning("judge circuit-breaker probe failed: %s", probe_exc)
+                logger.warning(
+                    "judge timed out on page %s (%.2fs) — no verdict",
+                    output.page_num,
+                    self._timeout_sec,
+                )
+                raise PageJudgeTimeoutError(
+                    f"page judge timeout after {self._timeout_sec:.2f}s"
+                ) from exc
+            # Worker finished inside the deadline: adopt what it wrote,
+            # whether it returned or raised (#1128 r2).
+            self._adopt_judged_output(output, probe)
+            if kind == "ok":
+                return payload
+            if isinstance(payload, PageJudgeCircuitOpenError):
+                logger.info(
+                    "page judge circuit open on page %s — failing closed without waiting",
+                    output.page_num,
+                )
                 raise payload
-            finally:
-                # Decremented in the CALLER exactly once, including on timeout:
-                # from here on nothing is waiting on that worker, so anything it
-                # still emits is late by definition.
-                if owner is not None:
-                    owner._leave_judge_call()
+            if isinstance(payload, TimeoutError):
+                if self._on_timeout is not None:
+                    try:
+                        self._on_timeout(output.page_num)
+                    except Exception as probe_exc:
+                        logger.warning("judge circuit-breaker probe failed: %s", probe_exc)
+                logger.warning(
+                    "judge timed out on page %s (raised by the judge) — no verdict",
+                    output.page_num,
+                )
+                raise PageJudgeTimeoutError(f"page judge timeout: {payload}") from payload
+            raise payload
 
     # ------------------------------------------------------------------
     # Agentic: cost-aware per-page routing
@@ -3982,7 +3924,7 @@ class UnifiedPipeline(
         Per-page lifecycle:
           0. Eligible corrupt-equation pages run the region-only crop guardrail;
              all other non-native pages enter ``route_page``.
-          1. ``_reread_page_tables`` (PP-3) — OCR pages with tables only.
+          1. Table scoring and GH-96 escalation (when enabled).
           2. Per-page equation detect+crop (GH-36a) — behind ``detect_equations``.
           3. Per-page equation LaTeX sidecar (GH-36b) — behind ``recover_clean_equations``.
           4. Per-page VLM placeholder cleanup (GH-86) — strip sentinel image
@@ -4001,12 +3943,6 @@ class UnifiedPipeline(
           - An AuditEvent of kind ``partial_save_vlm_timeout`` is appended and the
             final ``EngineResult`` carries ``error="PARTIAL_SAVE_VLM_TIMEOUT"`` so
             callers and tests can detect the HALT condition unambiguously.
-
-        Optional dual-pass table rereads run inside this fused loop, so each table
-        is handled before the page is flushed and assembled. The crop reread runs
-        AFTER ``route_page``'s verdict, so its patched text is a new candidate and
-        goes back through the same judge (``_rejudge_crop_patched_page``) before it
-        can ship.
 
         **Post-verdict content contract** (P3, scoped by the round-2 ruling).
         "Judged bytes are shipped bytes" means no post-verdict step may ADD or
@@ -4418,54 +4354,6 @@ class UnifiedPipeline(
             with clock.span("extract"):
                 return run_provider(profile, page_num)
 
-        # -- Lazy doc-scoped table extractor (P5) -------------------------------
-        # Crop rereads are an escalation tool, so resolving a model or probing a
-        # reader at document setup would make an otherwise clean document pay for
-        # unused work.  The initialized latch also memoizes fail-open outcomes:
-        # a missing model or construction error must not be retried on every page.
-        _table_extractor = None
-        _table_extractor_initialized = False
-        _dual_pass_tables_enabled = (
-            bool(self.config.dual_pass_tables or self.config.ocria_table_crops)
-            and not self.config.native_only
-        )
-
-        def _get_table_extractor():
-            nonlocal _table_extractor, _table_extractor_initialized
-            if _table_extractor_initialized:
-                return _table_extractor
-            _table_extractor_initialized = True
-            if not _dual_pass_tables_enabled or self.config.native_only:
-                return None
-            try:
-                if self.config.ocria_table_crops:
-                    _table_extractor = self._build_ocria_crop_extractor(state)
-                    return _table_extractor
-                from socr.tables.extract import TableCropExtractor, make_table_reader
-
-                _table_model = self._resolve_crop_vlm_model()
-                if not _table_model:
-                    return None
-                _qwen_family = ("qwen",)
-                _crop_timeout = (
-                    DEFAULT_PROVIDER_TIMEOUTS.get(EngineType.QWEN, 120.0)
-                    if any(_table_model.lower().startswith(p) for p in _qwen_family)
-                    else 120.0
-                )
-                _table_extractor = TableCropExtractor(
-                    make_table_reader(
-                        backend=self.config.qwen_backend,
-                        model=_table_model,
-                        timeout=_crop_timeout,
-                        vllm_url=self.config.qwen_vllm_url,
-                    )
-                )
-            except Exception as exc:
-                logger.warning(
-                    "agentic: table extractor unavailable (%s); skipping signal rereads", exc
-                )
-            return _table_extractor
-
         # -- Doc-scoped table judge ladder rungs (GH-353 TICKET-B1) -------------
         # Constructed once per document, injected into every page's gate call.
         # [] when the flag is off or strict_local forbids the (cloud-only)
@@ -4584,8 +4472,6 @@ class UnifiedPipeline(
         for page_num in _pages_in_order():
             ps = state.pages[page_num]
             is_native = self._is_agentic_trusted_native(page_num, ps)
-            _route_table_signal = False
-            _winning_profile: ProviderProfile | None = ladder[0] if ladder else None
 
             # Cascade halt guard (top-of-loop): once the backend has degraded
             # (previously timed out AND failed the health probe), halt for ALL
@@ -4872,9 +4758,6 @@ class UnifiedPipeline(
                                 sparse_signals=sparse_signals_from_page_assessment(_pa),
                                 audit_min_words=self.config.audit_min_words,
                             )
-                        _route_table_signal = self._route_page_table_escalation_signal(
-                            decision, ladder
-                        )
                         # #1048 / #1124 / #1125: a later accept lifts the floor
                         # only when it carries a table the check passed; else
                         # promote a marked earlier candidate the inner page
@@ -4902,15 +4785,6 @@ class UnifiedPipeline(
                                     data=decision.floor_lift,
                                 )
                             )
-                        # The profile whose reading won. Needed to re-judge a candidate
-                        # produced after routing (crop reread) through the same judge
-                        # with the same provider context.
-                        for _att in decision.attempts:
-                            if _att.output is decision.final_output:
-                                _winning_profile = (
-                                    profile_by_id(_att.provider_id) or _winning_profile
-                                )
-                                break
 
                         for att in decision.attempts:
                             att.output.cost_usd = att.cost_usd
@@ -5376,72 +5250,14 @@ class UnifiedPipeline(
                             self._surface_table_scoring(state, page_num, ps, bo)
                         )
 
-                # P5: the crop reread is an escalation tool fired by a signal, never a
-                # trunk pass over every accepted table page.  Route evidence (a native
-                # verifier rejection that forced another rung, or an exhausted ladder)
-                # joins the score HERE and only here: it is evidence that the page is
-                # worth a bounded second look, but it is not evidence that a paid
-                # provider re-read could be kept, which is what GH-96 below needs.
-                _crop_changed_text = False
                 with clock.span("tables"):
-                    if (
-                        _dual_pass_tables_enabled
-                        and (_score_table_signal or _route_table_signal)
-                        and not is_native
-                        and page_num not in native_table_plans
-                        and bo.text
-                        and bo.engine != "chart_asset"
-                        and self._page_has_tables(page_num, ps)
-                    ):
-                        # A failed/missing extractor is fail-open and memoized by the
-                        # document-scoped getter above.
-                        _table_extractor = _get_table_extractor()
-                        if _table_extractor is not None:
-                            _accepted_text = bo.text
-                            try:
-                                from socr.core.pdf import open_pdf
-                                from socr.tables import locate_tables
-
-                                with open_pdf(state.handle.path) as _doc:
-                                    _boxes = locate_tables(_doc[page_num - 1])
-                                if _boxes:
-                                    _raw_crops = _table_extractor.extract(
-                                        state.handle.path,
-                                        page_num,
-                                        _boxes,
-                                        cascade_probe=True,
-                                    )
-                                    self._reread_page_tables(
-                                        state, page_num, _raw_crops, _table_extractor
-                                    )
-                            except Exception as exc:
-                                logger.warning(
-                                    "agentic signal table re-read errored on p%d (%s); keeping text",
-                                    page_num,
-                                    exc,
-                                )
-                            bo = ps.best_output or bo
-                            # P3 / ruling step 4: the reread's patched text is a NEW
-                            # CANDIDATE, not shipped bytes. Run it back through the same
-                            # judge before it can replace what the judge already accepted.
-                            # Outside the try/except above on purpose: _reread_page_tables
-                            # patches bo.text outside its own guard, so a raise there must
-                            # still not leave unjudged bytes on the page.
-                            bo = self._rejudge_crop_patched_page(
-                                state, page_num, ps, bo, _accepted_text, judge, _winning_profile
-                            )
-                            _crop_changed_text = (bo.text or "") != _accepted_text
-
                     # GH-96: escalate a table page whose output disagrees with its own
                     # native text layer, keeping the candidate only if exactness measurably
                     # improves. Driven by the SCORE, not by route evidence: an earlier rung
                     # being rejected says nothing about whether `decide_escalation` could
                     # keep a new candidate, and when the incumbent already scores 100% it
                     # provably cannot. Passing the score prevents a second scoring pass and
-                    # its duplicate table_not_scorable / table_unexplained_lanes events --
-                    # except when the crop reread changed the shipped bytes, where the
-                    # stale score describes text that no longer ships and the page is
-                    # re-scored on what does.
+                    # its duplicate table_not_scorable / table_unexplained_lanes events.
                     if (
                         _lane_live
                         and bo.text
@@ -5451,13 +5267,9 @@ class UnifiedPipeline(
                         # A page this lane already settled must not be handed
                         # back to a whole-page escalation rung. The cell read,
                         # when there was one, already happened.
-                        _needs_escalation: bool | None
-                        if page_num in native_table_plans:
-                            _needs_escalation = False
-                        elif _crop_changed_text:
-                            _needs_escalation = None
-                        else:
-                            _needs_escalation = _score_table_signal
+                        _needs_escalation: bool | None = (
+                            False if page_num in native_table_plans else _score_table_signal
+                        )
                         _, bo = self._escalate_table_page(
                             state,
                             page_num,
@@ -6371,36 +6183,6 @@ class UnifiedPipeline(
     _JUDGE_MODEL_CANDIDATES = [JUDGE_MODEL_DEFAULT, "minicpm-v:8b"]
 
     _probe_judge_candidate = staticmethod(_timeout_judge._probe_judge_candidate)
-
-    _is_loopback_base_url = staticmethod(_timeout_judge._is_loopback_base_url)
-
-    # -- Judge-side audit events: per-invocation ownership --------------------
-    #
-    # Round 2, finding 3. The composed page judge closes over ``state.events``
-    # through ``record_event``, so anything it emits lands on the document the
-    # instant it is emitted -- including while judging a candidate that is about
-    # to be REFUSED and never ship. ``native_table_verifier_hard_fail`` is in
-    # ``TABLE_DISTRUST_KINDS``, so one refused crop candidate was enough to mark
-    # the shipped bytes untrusted in ``tables_trust.json``.
-    #
-    # Round 3, finding 3. A temporarily swapped instance-global list does not
-    # close that: ``_TimeoutJudge`` abandons its worker (raising past it) while
-    # that worker keeps
-    # running, so a LATE event arrived after the swap was restored and reached
-    # the document anyway -- or, worse, landed in the scratch list of a LATER
-    # re-judge. Ownership therefore has to be per invocation, not per instance:
-    #
-    #   * every ``_judge_events_to`` block mints a token and binds (token, sink)
-    #     to the calling thread; ``_TimeoutJudge`` carries that binding into its
-    #     worker thread, so the emitter always knows whose call it is on;
-    #   * the token is RETIRED when the block exits, and an event arriving on a
-    #     retired token is dropped -- its candidate has already been disposed of;
-    #   * a worker whose wrapper could not carry a binding (a ``_TimeoutJudge``
-    #     built without an owner) is still recognised as late: it is not the
-    #     thread that drives the page loop, and no judge call is in flight.
-    _judge_event_binding: tuple | None = None
-    _judge_calls_in_flight: int = 0
-    _judge_scratch_blocks: int = 0
 
     _add_page_cost = staticmethod(add_page_cost)
 
@@ -8110,16 +7892,12 @@ class UnifiedPipeline(
         ends the run.
 
         Which server is asked follows ``qwen_backend`` through
-        ``OPENAI_COMPATIBLE_BACKENDS`` — the SAME predicate ``make_table_reader``
-        uses to decide which server to send crops to, so the probe and the reader
-        can never end up asking about different machines.  A vLLM/SGLang backend
+        ``OPENAI_COMPATIBLE_BACKENDS``.  A vLLM/SGLang backend
         is probed at ``qwen_vllm_url``; anything else is an Ollama daemon, whose
         host is RESOLVED (explicit config, then ``OLLAMA_HOST``, then the
         localhost default) rather than assumed.  ``auto`` resolves to a local
         Ollama daemon everywhere else in this codebase, so it probes Ollama here
-        too; deriving "vLLM" from a non-default ``qwen_vllm_url`` alone would
-        make the probe disagree with the crop reader, which is the class of bug
-        this is fixing.
+        too.
 
         ``backend_probe`` remains as an override seam for a backend socr does not
         model, but the default path no longer depends on a caller knowing to

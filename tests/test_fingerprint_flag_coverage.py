@@ -4,10 +4,12 @@
 resumed run. Four knobs changed the saved ``.md`` without moving the fingerprint, so
 flipping one silently reused output produced under the *other* setting:
 
-* ``auto_patch_tables``      (#229) rewrites table cells
 * ``clean_equation_model``   (#230) produces the LaTeX sidecars
 * ``figures_engine`` model   (#232) produces figure captions
 * ``recover_corrupt_math`` / ``math_model`` (#233) rewrite equation text
+
+(``auto_patch_tables`` / ``dual_pass_tables`` / ``ocria_table_crops`` were
+retired in GH-1468 / W5-01 and dropped from ``_run_fingerprint``.)
 
 Hermetic: no engine, no provider, no ollama. The source digest is pinned so it cannot
 mask a missing knob by changing for an unrelated reason.
@@ -93,92 +95,21 @@ def _fingerprint_extra(**overrides: object) -> dict[str, object]:
     return captured
 
 
-def test_auto_patch_tables_invalidates() -> None:
-    """#229: table patching rewrites cells, so the two states are different runs.
-
-    ``dual_pass_tables`` must be on: the flag is read only inside
-    ``_reread_page_tables``, and both of its callers sit behind that gate.
-    """
-    assert _fingerprint(dual_pass_tables=True, auto_patch_tables=False) != _fingerprint(
-        dual_pass_tables=True, auto_patch_tables=True
-    )
-
-
-def test_auto_patch_tables_is_ignored_without_dual_pass() -> None:
-    """Converse: with dual-pass off the flag is never read, so it must not invalidate."""
-    assert _fingerprint(dual_pass_tables=False, auto_patch_tables=False) == _fingerprint(
-        dual_pass_tables=False, auto_patch_tables=True
-    )
-
-
-def test_ocria_table_crops_and_subknobs_invalidate_fingerprint(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Enabling OCRia table crops or changing its resolved reader models/URLs/host/prompt
-    moves the fingerprint, while subknobs are ignored when ``ocria_table_crops`` is False."""
-    from socr.engines.ocria import (
-        DEFAULT_OCRIA_MODEL,
-        DEFAULT_OCRIA_SECOND_READER_MODEL,
-        OCRIA_BASE_URL_ENV,
-        OCRIA_MODEL_ENV,
-    )
-
-    monkeypatch.delenv(OCRIA_MODEL_ENV, raising=False)
-    monkeypatch.delenv(OCRIA_BASE_URL_ENV, raising=False)
-    monkeypatch.delenv("OLLAMA_HOST", raising=False)
-
-    assert _fingerprint(ocria_table_crops=False) != _fingerprint(ocria_table_crops=True)
-    # Resolved defaults: blank config matches explicit default tag and records prompt choice.
-    extra_default = _fingerprint_extra(ocria_table_crops=True)
-    assert extra_default["ocria_model"] == DEFAULT_OCRIA_MODEL
-    assert extra_default["ocria_second_reader_model"] == DEFAULT_OCRIA_SECOND_READER_MODEL
-    assert extra_default["ocria_second_reader_prompt"] == "glm"
-    assert _fingerprint(ocria_table_crops=True) == _fingerprint(
-        ocria_table_crops=True,
-        ocria_model=DEFAULT_OCRIA_MODEL,
-        ocria_second_reader_model=DEFAULT_OCRIA_SECOND_READER_MODEL,
-    )
-    extra_non_glm = _fingerprint_extra(
-        ocria_table_crops=True, ocria_second_reader_model="lighton-ocr-2"
-    )
-    assert extra_non_glm["ocria_second_reader_prompt"] == "ocria"
-
-    assert _fingerprint(ocria_table_crops=True, ocria_model="model-a") != _fingerprint(
-        ocria_table_crops=True, ocria_model="model-b"
-    )
-    assert _fingerprint(
-        ocria_table_crops=True, ocria_base_url="http://node-a:8000/v1"
-    ) != _fingerprint(ocria_table_crops=True, ocria_base_url="http://node-b:8000/v1")
-    assert _fingerprint(
-        ocria_table_crops=True, ocria_second_reader_model="glm-ocr"
-    ) != _fingerprint(ocria_table_crops=True, ocria_second_reader_model="lighton-ocr-2")
-    assert _fingerprint(
-        ocria_table_crops=True, ocria_second_reader_base_url="http://node-a:8001/v1"
-    ) != _fingerprint(ocria_table_crops=True, ocria_second_reader_base_url="http://node-b:8001/v1")
-    assert _fingerprint(
-        ocria_table_crops=True, ollama_host="http://ollama-a:11434"
-    ) != _fingerprint(ocria_table_crops=True, ollama_host="http://ollama-b:11434")
-
-    # OLLAMA_HOST env var (with cfg.ollama_host=None) must move the fingerprint too.
-    fp_local_env = _fingerprint(ocria_table_crops=True)
-    monkeypatch.setenv("OLLAMA_HOST", "http://remote-ollama:11434")
-    fp_remote_env = _fingerprint(ocria_table_crops=True)
-    assert fp_local_env != fp_remote_env
-    monkeypatch.delenv("OLLAMA_HOST", raising=False)
-
-    # Ambient OCRIA_BASE_URL is ignored under strict_local so it must not move fingerprint.
-    fp_strict_clean = _fingerprint(ocria_table_crops=True, strict_local=True)
-    monkeypatch.setenv(OCRIA_BASE_URL_ENV, "http://ambient-remote:8000/v1")
-    fp_strict_with_env = _fingerprint(ocria_table_crops=True, strict_local=True)
-    assert fp_strict_clean == fp_strict_with_env
-    monkeypatch.delenv(OCRIA_BASE_URL_ENV, raising=False)
-
-    assert _fingerprint(ocria_table_crops=False, ocria_model="model-a") == _fingerprint(
-        ocria_table_crops=False, ocria_model="model-b"
-    )
-    assert _fingerprint(
-        ocria_table_crops=False, ocria_base_url="http://node-a:8000/v1"
-    ) == _fingerprint(ocria_table_crops=False, ocria_base_url="http://node-b:8000/v1")
+def test_retired_d0_fields_absent_from_fingerprint() -> None:
+    """GH-1468 / W5-01: retired D0 table-crop keys are removed from the fingerprint."""
+    extra = _fingerprint_extra()
+    for key in (
+        "dual_pass_tables",
+        "auto_patch_tables",
+        "ocria_table_crops",
+        "ocria_model",
+        "ocria_base_url",
+        "ocria_second_reader_model",
+        "ocria_second_reader_prompt",
+        "ocria_second_reader_base_url",
+        "ocria_ollama_host",
+    ):
+        assert key not in extra, f"retired D0 key {key!r} still hashed into _run_fingerprint"
 
 
 def test_recover_corrupt_math_invalidates() -> None:

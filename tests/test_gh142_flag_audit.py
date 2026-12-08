@@ -137,30 +137,6 @@ CLASSIFIED: dict[str, tuple[str, str]] = {
     "no_native_first": (AGENTIC, "native_first, read in _phase_agentic"),
     "detect_equations": (AGENTIC, "read in _phase_agentic"),
     "recover_clean_equations": (AGENTIC, "read in _phase_agentic"),
-    # P5 replaced the one-way --no-dual-pass-tables with a paired
-    # --dual-pass-tables/--no-dual-pass-tables option (default None, so a
-    # config file or profile still wins when the flag is not given).
-    "dual_pass_tables": (AGENTIC, "read in _phase_agentic; gates the crop reread"),
-    "ocria_table_crops": (
-        AGENTIC,
-        "read in _phase_agentic and _build_ocria_crop_extractor; enables OCRia two-reader table crops",
-    ),
-    "ocria_model": (
-        AGENTIC,
-        "read by _build_ocria_crop_extractor; primary OCRia table-crop reader model",
-    ),
-    "ocria_base_url": (
-        AGENTIC,
-        "read by _build_ocria_crop_extractor; OpenAI/vLLM base URL for primary OCRia reader",
-    ),
-    "ocria_second_reader_model": (
-        AGENTIC,
-        "read by _build_ocria_crop_extractor; second independent table-crop reader model",
-    ),
-    "ocria_second_reader_base_url": (
-        AGENTIC,
-        "read by _build_ocria_crop_extractor; OpenAI/vLLM base URL for second table-crop reader",
-    ),
     "qwen_backend": (AGENTIC, "read in _phase_agentic"),
     "qwen_vllm_url": (AGENTIC, "read in _phase_agentic"),
     "judge_backend": (AGENTIC, "read by _build_page_judge"),
@@ -174,7 +150,6 @@ CLASSIFIED: dict[str, tuple[str, str]] = {
         "read by _resolve_judge_model and _build_page_judge; the served model id that pair resolves to",
     ),
     "table_judge_ladder": (AGENTIC, "read by the table judge ladder"),
-    "auto_patch_tables": (AGENTIC, "read by _reread_page_tables"),
     "timeout": (AGENTIC, "provider/judge/crop deadlines"),
     "dpi": (AGENTIC, "render_dpi; page rasterisation and the fingerprint"),
     "save_figures": (AGENTIC, "gates the figure phase in _phase_assemble"),
@@ -215,6 +190,22 @@ CLASSIFIED: dict[str, tuple[str, str]] = {
         "native_cell_gating; gates _apply_native_cell_check_demotion on the agentic loop",
     ),
     # -- rejected outright
+    "no_dual_pass_tables": (
+        PLUMBING,
+        "GH-1468 / W5-01: explicit-off compatibility no-op; positive --dual-pass-tables is REJECTED",
+    ),
+    "no_ocria_table_crops": (
+        PLUMBING,
+        "GH-1468 / W5-01: explicit-off compatibility no-op; positive --ocria-table-crops is REJECTED",
+    ),
+    "auto_patch_tables": (
+        REJECTED,
+        "GH-1468 / W5-01: Stage-1 inline table-crop lane retired; raises UsageError",
+    ),
+    "dual_pass_tables": (
+        REJECTED,
+        "GH-1468 / W5-01: Stage-1 inline table-crop lane retired; raises UsageError",
+    ),
     "fallback": (REJECTED, "GH-142: no execution reader; raises UsageError"),
     "hpc_sequential": (
         REJECTED,
@@ -222,6 +213,26 @@ CLASSIFIED: dict[str, tuple[str, str]] = {
     ),
     "no_audit": (REJECTED, "GH-139: no consumer in any mode; raises UsageError"),
     "no_judge_hard_pages": (REJECTED, "GH-142: gates nothing; raises UsageError"),
+    "ocria_base_url": (
+        REJECTED,
+        "GH-1468 / W5-01: Stage-1 inline table-crop lane retired; raises UsageError",
+    ),
+    "ocria_model": (
+        REJECTED,
+        "GH-1468 / W5-01: Stage-1 inline table-crop lane retired; raises UsageError",
+    ),
+    "ocria_second_reader_base_url": (
+        REJECTED,
+        "GH-1468 / W5-01: Stage-1 inline table-crop lane retired; raises UsageError",
+    ),
+    "ocria_second_reader_model": (
+        REJECTED,
+        "GH-1468 / W5-01: Stage-1 inline table-crop lane retired; raises UsageError",
+    ),
+    "ocria_table_crops": (
+        REJECTED,
+        "GH-1468 / W5-01: Stage-1 inline table-crop lane retired; raises UsageError",
+    ),
 }
 
 _PROCESS_OPTIONS = sorted(

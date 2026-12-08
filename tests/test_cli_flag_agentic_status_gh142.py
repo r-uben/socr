@@ -49,10 +49,6 @@ _LIVE = {
     "audit_min_words",
     "cost_budget",
     "detect_equations",
-    "dual_pass_tables",
-    # Read unconditionally beside dual_pass_tables in _phase_agentic to decide
-    # whether the dual-pass table-crop lane is enabled.
-    "ocria_table_crops",
     # P4-R: read for every page by `_is_equation_region_lane_page`, which
     # `_is_agentic_trusted_native` consults before the free native bypass.
     "equation_region_lane",
@@ -133,6 +129,21 @@ _INERT_AND_UNFINGERPRINTED = {
     "judge_hard_pages",
 }
 
+#: GH-1468 / W5-01: retired Stage-1 inline table-crop (D0) fields.
+#: Kept default-off on PipelineConfig for backwards compatibility with callers
+#: passing dual_pass_tables=False; actively read by UnifiedPipeline.__init__ and
+#: process() to fail closed (ValueError) if enabled, and absent from the run
+#: fingerprint.
+_RETIRED_FAIL_CLOSED = {
+    "dual_pass_tables",
+    "auto_patch_tables",
+    "ocria_table_crops",
+    "ocria_model",
+    "ocria_base_url",
+    "ocria_second_reader_model",
+    "ocria_second_reader_base_url",
+}
+
 #: NOT a deadness claim. Consumers are stubbed or unreached by this fixture:
 #: engine-internal settings, the escalation lane (needs a second ladder rung),
 #: and HPC routing. Verified by reading the source, not by this run.
@@ -174,17 +185,6 @@ _UNEXERCISED = {
     # explicitly given; this fixture leaves max_paid_pages at None (unlimited).
     "max_paid_pages_pinned",
     "judge_backend",  # read by _build_page_judge, stubbed here
-    # Read only inside the table-extractor block, which is gated on
-    # _resolve_crop_vlm_model() finding a live vision model. Pinned to None in
-    # the fixture so this classification does not depend on whether the machine
-    # running the tests happens to have one pulled.
-    "auto_patch_tables",
-    # Read and conditionally fingerprinted only when ocria_table_crops is True
-    # (inside _build_ocria_crop_extractor and _run_fingerprint's ternary).
-    "ocria_model",
-    "ocria_base_url",
-    "ocria_second_reader_model",
-    "ocria_second_reader_base_url",
     "qwen_vllm_url",
     # GH-222: read by `_probe_backend_idle`, which the cascade-halt guard calls
     # only after an attempt times out. This fixture produces no timeout, so the
@@ -440,7 +440,13 @@ def test_every_config_field_is_classified():
     This is the assertion that stops recurrence: adding a field without deciding
     whether it does anything on the default path now fails CI.
     """
-    known = _LIVE | _INERT_BUT_FINGERPRINTED | _INERT_AND_UNFINGERPRINTED | _UNEXERCISED
+    known = (
+        _LIVE
+        | _RETIRED_FAIL_CLOSED
+        | _INERT_BUT_FINGERPRINTED
+        | _INERT_AND_UNFINGERPRINTED
+        | _UNEXERCISED
+    )
     actual = {f.name for f in dataclasses.fields(PipelineConfig)}
 
     assert actual - known == set(), (
@@ -481,7 +487,6 @@ def test_known_live_flags_really_are_live(readers):
     must_be_live = {
         "agentic",
         "native_first",
-        "dual_pass_tables",
         "detect_equations",
         "max_cost_per_page",
         "strict_local",
@@ -553,7 +558,16 @@ def test_reads_outside_bookkeeping_keep_their_real_caller():
     assert calls["strict_local"] == {"_phase_agentic"}
 
 
-@pytest.mark.parametrize("field", sorted(_INERT_AND_UNFINGERPRINTED))
+@pytest.mark.parametrize("field", sorted(_RETIRED_FAIL_CLOSED))
+def test_retired_fail_closed_fields_are_enforced(field, readers):
+    """GH-1468 / W5-01: retired D0 fields must be checked by the fail-closed gate."""
+    assert field in _acted_on(readers), (
+        f"{field} is classified _RETIRED_FAIL_CLOSED but was not checked during "
+        "UnifiedPipeline.__init__/process()"
+    )
+
+
+@pytest.mark.parametrize("field", sorted(_INERT_AND_UNFINGERPRINTED | _RETIRED_FAIL_CLOSED))
 def test_unfingerprinted_fields_really_are_absent_from_the_fingerprint(field):
     """The set's NAME, asserted (GH-530).
 

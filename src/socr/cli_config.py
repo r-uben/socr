@@ -53,42 +53,65 @@ def common_options(f):
         ),
     )(f)
     f = click.option(
-        "--dual-pass-tables/--no-dual-pass-tables",
-        default=None,
+        "--dual-pass-tables",
+        is_flag=True,
+        default=False,
         help=(
-            "Enable/disable signal-triggered dual-pass table extraction "
-            "(crop + re-read on fired table-verification/routing signals; default: off)"
+            "REMOVED — rejected with an error (GH-1468 / W5-01). "
+            "See `socr-refinalize-tables` for an offline Stage-2 table-re-extraction alternative."
+        ),
+    )(f)
+    f = click.option(
+        "--no-dual-pass-tables",
+        is_flag=True,
+        default=False,
+        help=(
+            "Compatibility no-op: Stage-1 inline dual-pass table crops are retired "
+            "(GH-1468 / W5-01). Cannot mask --dual-pass-tables or YAML dual_pass_tables: true."
         ),
     )(f)
     f = click.option(
         "--auto-patch-tables",
         is_flag=True,
         help=(
-            "Allow cell mutations only within an enabled, signal-triggered dual-pass "
-            "reread (default: flag-only, never edits)"
+            "REMOVED — rejected with an error (GH-1468 / W5-01). "
+            "See `socr-refinalize-tables` for an offline Stage-2 table-re-extraction alternative."
         ),
     )(f)
     f = click.option(
-        "--ocria-table-crops/--no-ocria-table-crops",
-        default=None,
+        "--ocria-table-crops",
+        is_flag=True,
+        default=False,
         help=(
-            "Use two-reader OCRia-1 + second-reader crop verification in the dual-pass "
-            "table-crop lane (default: off)"
+            "REMOVED — rejected with an error (GH-1468 / W5-01). "
+            "See `socr-refinalize-tables` for an offline Stage-2 table-re-extraction alternative."
+        ),
+    )(f)
+    f = click.option(
+        "--no-ocria-table-crops",
+        is_flag=True,
+        default=False,
+        help=(
+            "Compatibility no-op: Stage-1 inline OCRia table crops are retired "
+            "(GH-1468 / W5-01). Cannot mask --ocria-table-crops or YAML ocria_table_crops: true."
         ),
     )(f)
     f = click.option(
         "--ocria-model",
         type=str,
         default=None,
-        help="OCRia-1 model tag for table crops (default: llamaindex/ocria-1:bf16)",
+        help=(
+            "REMOVED — rejected with an error (GH-1468 / W5-01). "
+            "See `socr-refinalize-tables` for an offline Stage-2 table-re-extraction alternative."
+        ),
     )(f)
     f = click.option(
         "--ocria-base-url",
         type=str,
         default=None,
         help=(
-            "OpenAI-compatible vLLM base URL for OCRia-1 "
-            "(non-loopback URLs refused under --strict-local)"
+            "REMOVED — rejected with an error (GH-1468 / W5-01). "
+            "See `socr-refinalize-tables` for an offline Stage-2 table-re-extraction alternative."
         ),
     )(f)
     f = click.option(
@@ -96,7 +119,8 @@ def common_options(f):
         type=str,
         default=None,
         help=(
-            "Second independent vision model paired with OCRia-1 on table crops (default: glm-ocr)"
+            "REMOVED — rejected with an error (GH-1468 / W5-01). "
+            "See `socr-refinalize-tables` for an offline Stage-2 table-re-extraction alternative."
         ),
     )(f)
     f = click.option(
@@ -104,8 +128,8 @@ def common_options(f):
         type=str,
         default=None,
         help=(
-            "OpenAI-compatible vLLM base URL for the second table-crop reader "
-            "(non-loopback URLs refused under --strict-local)"
+            "REMOVED — rejected with an error (GH-1468 / W5-01). "
+            "See `socr-refinalize-tables` for an offline Stage-2 table-re-extraction alternative."
         ),
     )(f)
     f = click.option(

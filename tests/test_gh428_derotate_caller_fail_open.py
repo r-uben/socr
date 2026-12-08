@@ -119,35 +119,6 @@ def test_the_guard_is_what_swallows_it(tmp_path: Path, monkeypatch: pytest.Monke
         doc.close()
 
 
-class TestCropExtract:
-    def test_extract_does_not_raise_on_a_malformed_direction(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """``TableCropExtractor.extract`` is documented "Never raises".
-
-        The derotation call sits before ``_render_crop``'s own ``try``, so a
-        raise there escapes that boundary and breaks the contract the dual-pass
-        table path is built on. Driven through the public method, not the
-        private renderer, because the contract is on the public one.
-        """
-        from socr.tables.extract import TableCropExtractor
-        from socr.tables.locate import TableBox
-
-        class _StubReader:
-            timeout = 5.0
-
-            def read(self, *_args, **_kwargs):
-                return "| a | b |\n| --- | --- |\n| 1 | 2 |"
-
-        _patch_malformed_dirs(monkeypatch)
-
-        pdf = _page_pdf(tmp_path / "crop")
-        box = TableBox(bbox=(60.0, 90.0, 400.0, 260.0), source="ruled")
-        out = TableCropExtractor(_StubReader()).extract(pdf, 1, [box], cascade_probe=False)
-
-        assert out, "extract returned nothing, so the crop never rendered"
-
-
 class TestProcessPages:
     def test_the_ocr_render_loop_still_emits_a_page(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

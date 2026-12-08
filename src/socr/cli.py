@@ -21,7 +21,12 @@ from socr.cli_config import (  # noqa: F401 (re-exports)
 from socr.cli_replay import cascade_replay, judge_benchmark, replay  # noqa: F401
 from socr.cli_review import review  # noqa: F401
 from socr.core.cli_diagnostics import format_timings_summary_line as format_timings_summary_line
-from socr.core.config import DEFAULT_GEMINI_MODEL, EngineType, PipelineConfig
+from socr.core.config import (
+    DEFAULT_GEMINI_MODEL,
+    EngineType,
+    PipelineConfig,
+    retired_d0_table_crop_fields,
+)
 from socr.preflight import CHECK_NAMES
 
 
@@ -113,6 +118,9 @@ def build_config(
     write_manifest: bool = False,
     retry_failed_pages: bool = False,
     table_judge_ladder: bool | None = None,
+    *,
+    no_dual_pass_tables: bool = False,
+    no_ocria_table_crops: bool = False,
 ) -> PipelineConfig:
     """Build PipelineConfig from CLI options."""
     if config_path or profile:
@@ -234,42 +242,39 @@ def build_config(
             "calls), or --strict-local / --max-cost-per-page / --cost-budget to "
             "bound model spend overall."
         )
-    if dual_pass_tables is not None and _explicitly_given("dual_pass_tables"):
-        config.dual_pass_tables = dual_pass_tables
+    # Check the loaded config and separate positive/negative flags so
+    # `--no-dual-pass-tables` / `--no-ocria-table-crops` can never mask either
+    # a YAML/profile file or a positive CLI flag in either order.
+    _retired_d0_cfg = retired_d0_table_crop_fields(config)
+    _retired_d0_cli: list[str] = []
+    if dual_pass_tables is True:
+        _retired_d0_cli.append("--dual-pass-tables")
     if auto_patch_tables:
-        config.auto_patch_tables = True
-    if ocria_table_crops is not None and _explicitly_given("ocria_table_crops"):
-        if ocria_table_crops and _explicitly_given("dual_pass_tables") and not dual_pass_tables:
-            raise click.UsageError(
-                "--ocria-table-crops cannot be combined with --no-dual-pass-tables "
-                "(OCRia table-crop verification runs inside the dual-pass crop lane)."
-            )
-        config.ocria_table_crops = ocria_table_crops
-        if ocria_table_crops and not _explicitly_given("dual_pass_tables"):
-            config.dual_pass_tables = True
-    if ocria_model is not None:
-        config.ocria_model = ocria_model
-    if ocria_base_url is not None:
-        config.ocria_base_url = ocria_base_url
-    if ocria_second_reader_model is not None:
-        config.ocria_second_reader_model = ocria_second_reader_model
-    if ocria_second_reader_base_url is not None:
-        config.ocria_second_reader_base_url = ocria_second_reader_base_url
-    _given_ocria_subflags = [
-        flag
-        for name, flag in (
-            ("ocria_model", "--ocria-model"),
-            ("ocria_base_url", "--ocria-base-url"),
-            ("ocria_second_reader_model", "--ocria-second-reader-model"),
-            ("ocria_second_reader_base_url", "--ocria-second-reader-base-url"),
-        )
-        if _explicitly_given(name)
-    ]
-    if _given_ocria_subflags and not config.ocria_table_crops:
-        console.print(
-            "[yellow]Warning:[/yellow] "
-            + ", ".join(_given_ocria_subflags)
-            + " ignored without --ocria-table-crops."
+        _retired_d0_cli.append("--auto-patch-tables")
+    if ocria_table_crops is True:
+        _retired_d0_cli.append("--ocria-table-crops")
+    del no_dual_pass_tables, no_ocria_table_crops  # accepted compat no-ops on clean configs
+    for _name, _flag, _val in (
+        ("ocria_model", "--ocria-model", ocria_model),
+        ("ocria_base_url", "--ocria-base-url", ocria_base_url),
+        ("ocria_second_reader_model", "--ocria-second-reader-model", ocria_second_reader_model),
+        (
+            "ocria_second_reader_base_url",
+            "--ocria-second-reader-base-url",
+            ocria_second_reader_base_url,
+        ),
+    ):
+        if _val is not None and _explicitly_given(_name):
+            _retired_d0_cli.append(_flag)
+    if _retired_d0_cli or _retired_d0_cfg:
+        _bad = ", ".join(dict.fromkeys([*_retired_d0_cli, *_retired_d0_cfg]))
+        raise click.UsageError(
+            f"{_bad} was retired and is rejected rather than silently ignored "
+            "(GH-1468 / W5-01).\n"
+            "\n"
+            "The Stage-1 inline dual-pass / OCRia table-crop lane has been removed.\n"
+            "As an offline Stage-2 alternative on finished document outputs, see "
+            "`socr-refinalize-tables`."
         )
     if no_native_first:
         config.native_first = False

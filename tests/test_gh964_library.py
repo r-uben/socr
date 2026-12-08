@@ -439,7 +439,6 @@ def hermetic(monkeypatch):
         lambda self: [providers.PROFILE_QWEN_LOCAL],
     )
     monkeypatch.setattr(UnifiedPipeline, "_resolve_judge_model", lambda self: "")
-    monkeypatch.setattr(UnifiedPipeline, "_resolve_crop_vlm_model", lambda self: None)
     monkeypatch.setattr(
         UnifiedPipeline,
         "_run_engine_on_pages",

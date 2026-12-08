@@ -104,13 +104,14 @@ The thinking build never terminates — the timeout guard is its only defence.
 ### 3. Tables (markdown grids)
 - **Values come from native text — native is ground truth.** A VLM is *never* the
   authority for a cell value (silent corruption of a research number is the worst
-  failure mode). `auto_patch_tables` stays **off** by default.
-- **Layout only:** the dual-pass crop reader uses the resolved judge model
-  (`qwen3.8:27b` first, since GH-903) to restore row×column *structure*, reconciled
-  against the native values.
-- Crop-read VLMs vary in reliability on dense tables (`qwen3-vl:8b` times out,
-  `minicpm-v:8b` collapses sub-columns). `qwen3.5:cloud` is no longer in this
-  ladder at all — Ollama Cloud retired it 2026-09-25 (GH-903). Gemini is the edge
+  failure mode).
+- **Stage-1 inline table-crop patching is retired (GH-1468 / W5-01).** Inline
+  table verification runs through native geometry, source-evidence checks, GH-96
+  stronger-engine escalation, and the table-judge ladder; `socr-refinalize-tables`
+  is available as an offline Stage-2 alternative.
+- Small local VLMs vary in reliability on dense tables (`qwen3-vl:8b` times out,
+  `minicpm-v:8b` collapses sub-columns). `qwen3.5:cloud` is no longer in the judge
+  ladder — Ollama Cloud retired it 2026-09-25 (GH-903). Gemini is the edge
   fallback for dense *scanned* tables.
 
 ### Judge (quality gate / escalation decider)

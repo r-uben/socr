@@ -494,9 +494,9 @@ This list is the kinds present at the time of writing; the code is the authority
 
 ### Re-reads, escalation and judge ladder (`pipeline/orchestrator.py`, `judge/table_verdict.py`)
 
-- `dualpass_patched`, `dualpass_flagged`: a dual-pass reread changed cells, or only flagged a disagreement.
-- `dualpass_crop_timeout`, `dualpass_crop_failed`: the crop reread did not complete; the table stays unverified.
-- `table_reread_rejudged`: a reread patch was judged; accepted, or refused and the earlier bytes kept.
+- `dualpass_patched`, `dualpass_flagged` *(historical, pre-GH-1468 / W5-01)*: a retired Stage-1 inline dual-pass reread changed cells or flagged a disagreement; `dualpass_flagged` remains replayed for pre-W5-01 outputs, while `dualpass_patched` is retained only as historical sidecar data.
+- `dualpass_crop_timeout`, `dualpass_crop_failed`, `table_crop_repair_unverifiable` *(historical, pre-GH-1468 / W5-01)*: a retired Stage-1 crop reread did not complete or could not verify; retained in replay/distrust allowlists for pre-W5-01 outputs.
+- `table_reread_rejudged` *(historical, pre-GH-1468 / W5-01)*: a retired Stage-1 reread patch was judged; accepted, or refused and the earlier bytes kept.
 - `paid_reading_lifted_floor`: a paid reading taken after the image check disputed an earlier table, which the page judge accepted and which contains no table, lifted the scanned-table floor because it kept every numeric token of that table and every confirmed label (#1359). The page ships WARNING under the `reading_dispute` mark, which says the earlier reading's table is absent. `data.earlier_tables` counts the tokens checked per earlier table.
 - `table_escalation_accepted`, `table_escalation_rejected`, `table_escalation_refused`, `table_escalation_timeout`, `table_escalation_withheld`: outcome of the stronger-engine retry for a table.
 - `table_escalation_recovered_fail_closed`: an accepted escalation cleared a fail-closed state.

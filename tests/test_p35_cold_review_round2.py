@@ -46,7 +46,6 @@ from socr.core.providers import PROFILE_GEMINI, PROFILE_QWEN_LOCAL  # noqa: E402
 from socr.core.result import PageOutput, PageStatus  # noqa: E402
 from socr.pipeline.orchestrator import UnifiedPipeline  # noqa: E402
 from socr.tables import locate_tables as _real_locate_tables  # noqa: E402
-from socr.tables.extract import TableCropExtractor  # noqa: E402
 
 _ROWS = [
     ("Total effect of decisions", ["42.8", "30.5", "2.6"]),
@@ -98,17 +97,10 @@ def _run_pipeline(
     tmp_path: Path,
     *,
     candidate_text: str = _PERFECT,
-    dual_pass_tables: bool = False,
     force_score_signal: bool | None = None,
-    crop_patch_text: str | None = None,
     escalate_ambiguous_tables: bool = False,
 ):
-    """One real agentic run over a one-page table document.
-
-    ``crop_patch_text`` stubs ``_reread_page_tables`` with exactly the mutation
-    the real one performs (``ps.best_output.text = <patched>``), so the crop
-    lane is exercised without a live crop VLM.
-    """
+    """One real agentic run over a one-page table document."""
     pdf_path = _build_fixture_pdf(tmp_path)
     out_dir = tmp_path / "out"
 
@@ -122,7 +114,6 @@ def _run_pipeline(
         save_figures=False,
         write_manifest=False,
         native_first=True,
-        dual_pass_tables=dual_pass_tables,
         escalate_ambiguous_tables=escalate_ambiguous_tables,
         table_judge_ladder=False,  # docs/log/2026-09-03_p1-prep-latch-and-audit.md
     )
@@ -153,14 +144,6 @@ def _run_pipeline(
         real = original_scoring(self, state, page_num, ps, bo)
         return real if force_score_signal is None else force_score_signal
 
-    original_reread = UnifiedPipeline._reread_page_tables
-
-    def _stub_reread(self, state, page_num, raw_crops, extractor):
-        if crop_patch_text is None:
-            return original_reread(self, state, page_num, raw_crops, extractor)
-        state.pages[page_num].best_output.text = crop_patch_text
-        return 1, 0
-
     phase_states: list = []
     original_assemble = UnifiedPipeline._phase_assemble
 
@@ -176,12 +159,10 @@ def _run_pipeline(
         ),
         patch.object(pipeline, "_resolve_judge_model", return_value=""),
         patch.object(pipeline, "_is_agentic_trusted_native", return_value=False),
-        # Exact-pass native grids ship before route_page. These cases measure
-        # the judged whole-page candidate and the crop signal after it, so
-        # the native-first lane defers here.
+        # Exact-pass native grids ship before route_page.
         # #1267 round 5 (R2): the row-binding check judges every table row, the header included, and
         # this fixture's text layer does not print its column headings, so it would mark the page.
-        # This test pins the judged/crop bytes path, not row binding (tests/test_gh1267_*).
+        # This test pins the judged bytes path, not row binding (tests/test_gh1267_*).
         patch.object(pipeline, "_run_row_binding_check", return_value=False),
         patch.object(pipeline, "_plan_native_table_first", return_value=None),
         patch.object(pipeline, "_probe_backend_idle", return_value=True),
@@ -194,11 +175,7 @@ def _run_pipeline(
             side_effect=lambda self, *a, **k: _stub_run_engine_on_pages(*a, **k),
         ),
         patch.object(UnifiedPipeline, "_surface_table_scoring", _spy_scoring),
-        patch.object(UnifiedPipeline, "_reread_page_tables", _stub_reread),
         patch.object(UnifiedPipeline, "_phase_assemble", _spy_assemble),
-        patch.object(UnifiedPipeline, "_resolve_crop_vlm_model", lambda self: "qwen-test-crop"),
-        patch("socr.tables.extract.make_table_reader", MagicMock(return_value=MagicMock())),
-        patch.object(TableCropExtractor, "extract", MagicMock(return_value=[MagicMock()])),
         patch("socr.tables.locate_tables", MagicMock(side_effect=_real_locate_tables)),
     ):
         result = pipeline.process(pdf_path, out_dir)
@@ -239,36 +216,6 @@ def _page_shape(ps) -> tuple:
 
 def _page_event_kinds(state) -> list[str]:
     return [e.kind for e in state.events if getattr(e, "page_num", None) == 1]
-
-
-# ---------------------------------------------------------------------------
-# Finding 1 — an accepting re-judge must promote like a first-time acceptance
-# ---------------------------------------------------------------------------
-
-
-class TestAcceptedRejudgeIsPromoted:
-    def test_exhausted_ladder_recovered_by_the_crop_matches_a_direct_acceptance(
-        self, tmp_path: Path
-    ) -> None:
-        """Both rungs are CERTAIN_FAIL-rejected, the ladder exhausts, the crop
-        repairs the grid and the same judge accepts the repaired candidate.
-
-        The page must then ship exactly what a direct acceptance of those bytes
-        ships, in exactly the same state -- otherwise the fail-closed floor
-        wins and the recovery is invisible."""
-        recovered = _run_pipeline(
-            tmp_path / "recovered",
-            candidate_text=_CERTAIN_FAIL,
-            dual_pass_tables=True,
-            crop_patch_text=_PERFECT,
-        )
-        direct = _run_pipeline(tmp_path / "direct", candidate_text=_PERFECT)
-
-        assert _final_page_one(direct["out_dir"]) == _PERFECT, (
-            "control: a direct acceptance of these bytes must ship them"
-        )
-        assert _final_page_one(recovered["out_dir"]) == _PERFECT
-        assert _page_shape(recovered["ps"]) == _page_shape(direct["ps"])
 
 
 # ---------------------------------------------------------------------------
@@ -335,107 +282,6 @@ class TestPostVerdictHelpersAreSubtractive:
 # ``region_presence_verdict`` run: see
 # ``tests/test_p35_cold_review_round3.py::TestEquationGuardsAreMainsGuards``.
 # The coverage moved and got stronger; it was not dropped.
-
-
-# ---------------------------------------------------------------------------
-# Finding 3 — a refused re-judge must not change the trust of shipped bytes
-# ---------------------------------------------------------------------------
-
-
-class TestRefusedRejudgeLeavesNoTrace:
-    def test_refused_rejudge_events_match_the_no_crop_run(self, tmp_path: Path) -> None:
-        """Rung 1 is accepted cleanly; the crop then patches in a digit the
-        value guard proves wrong. The re-judge emits a hard-fail and refuses.
-        The clean accepted bytes ship -- so the page's audit trail must be the
-        no-crop trail plus exactly one `table_reread_rejudged`."""
-        refused = _run_pipeline(
-            tmp_path / "refused",
-            dual_pass_tables=True,
-            force_score_signal=True,
-            crop_patch_text=_CERTAIN_FAIL,
-        )
-        baseline = _run_pipeline(
-            tmp_path / "baseline",
-            dual_pass_tables=False,
-            force_score_signal=True,
-        )
-
-        assert _final_page_one(refused["out_dir"]) == _final_page_one(baseline["out_dir"])
-
-        refused_kinds = _page_event_kinds(refused["state"])
-        baseline_kinds = _page_event_kinds(baseline["state"])
-        assert refused_kinds.count("table_reread_rejudged") == 1
-        assert [k for k in refused_kinds if k != "table_reread_rejudged"] == baseline_kinds, (
-            "a refused candidate's judge-side events describe bytes that never "
-            "ship; they must not be appended to the page's audit trail"
-        )
-
-    def test_refused_rejudge_does_not_change_the_trust_result(self, tmp_path: Path) -> None:
-        refused = _run_pipeline(
-            tmp_path / "refused",
-            dual_pass_tables=True,
-            force_score_signal=True,
-            crop_patch_text=_CERTAIN_FAIL,
-        )
-        baseline = _run_pipeline(
-            tmp_path / "baseline",
-            dual_pass_tables=False,
-            force_score_signal=True,
-        )
-
-        def _trust(out_dir: Path):
-            found = list(out_dir.rglob("tables_trust.json"))
-            return json.loads(found[0].read_text(encoding="utf-8")) if found else None
-
-        assert _trust(refused["out_dir"]) == _trust(baseline["out_dir"]), (
-            "the trust result of the shipped bytes must not depend on whether a "
-            "refused crop candidate was judged along the way"
-        )
-
-
-# ---------------------------------------------------------------------------
-# Finding 4 — the extra judge call is metered
-# ---------------------------------------------------------------------------
-
-
-class TestRejudgeIsMetered:
-    def test_rejudge_adds_one_attributed_engine_run(self, tmp_path: Path) -> None:
-        rejudged = _run_pipeline(
-            tmp_path / "rejudged",
-            dual_pass_tables=True,
-            force_score_signal=True,
-            crop_patch_text=_CERTAIN_FAIL,
-        )
-        baseline = _run_pipeline(
-            tmp_path / "baseline",
-            dual_pass_tables=False,
-            force_score_signal=True,
-        )
-
-        extra = len(rejudged["state"].engine_runs) - len(baseline["state"].engine_runs)
-        assert extra == 1, "a second judge call must appear exactly once in the run journal"
-
-        # Round 3 corrected the attribution: the extra call is a JUDGE call, so
-        # it is priced by the judge that ran it, not by the OCR rung that won
-        # the page. This run judges heuristically, which costs a known 0.00.
-        new_run = rejudged["state"].engine_runs[-1]
-        assert new_run.engine == (rejudged["state"].agentic_judge_model or "heuristic")
-        assert new_run.cost == 0.0
-        assert new_run.engine != PROFILE_QWEN_LOCAL.engine.value, (
-            "a judge call must not be journalled as the OCR engine that won the page"
-        )
-
-    def test_rejudge_event_names_the_judge_not_the_ocr_engine(self, tmp_path: Path) -> None:
-        rejudged = _run_pipeline(
-            tmp_path / "rejudged",
-            dual_pass_tables=True,
-            force_score_signal=True,
-            crop_patch_text=_CERTAIN_FAIL,
-        )
-        events = [
-            e for e in rejudged["state"].events if getattr(e, "kind", "") == "table_reread_rejudged"
-        ]
-        assert events
-        assert (events[0].data or {}).get("judge_model"), (
-            "the event must name the judge that incurred the extra call"
-        )
+#
+# (Findings 1, 3, and 4 tested the Stage-1 inline crop re-judge lane retired in
+# GH-1468 / W5-01.)

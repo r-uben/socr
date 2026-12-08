@@ -121,13 +121,10 @@ class TestMultiRungSpendSurvivesTwoResumes:
             enabled_engines=[EngineType.QWEN],
         )
         pipeline = UnifiedPipeline(config)
-        pipeline._rejudge_crop_patched_page(state, 1, ps, bo, "old", _Accept(), PROFILE_MISTRAL)
         live_cost = state.total_cost
         assert live_cost == pytest.approx(
-            PROFILE_GEMINI.cost_per_page_usd
-            + PROFILE_MISTRAL.cost_per_page_usd
-            + PROFILE_GEMINI.cost_per_page_usd
-        ), "control: two rungs plus a priced judge"
+            PROFILE_GEMINI.cost_per_page_usd + PROFILE_MISTRAL.cost_per_page_usd
+        ), "control: two paid rungs recorded"
 
         out_dir = tmp_path / "out"
         with patch.object(pipeline, "_resolve_judge_model", return_value=None):
@@ -158,24 +155,6 @@ class TestMultiRungSpendSurvivesTwoResumes:
             "the second resume regained the rejected rung's budget: the first "
             "resumed run rewrote the sidecar from its collapsed attempt list"
         )
-
-    def test_live_total_does_not_double_count_the_folded_judge_cost(self, tmp_path: Path) -> None:
-        """Round-3 control, kept: the judge cost folded onto the page must not
-        inflate the live total, which sums ``engine_runs`` alone."""
-        state, ps, bo = _multi_rung_state(tmp_path / "nodouble")
-        route_cost = PROFILE_GEMINI.cost_per_page_usd + PROFILE_MISTRAL.cost_per_page_usd
-        pipeline = UnifiedPipeline(
-            PipelineConfig(
-                quiet=True,
-                reprocess=True,
-                table_judge_ladder=False,  # docs/log/2026-09-03_p1-prep-latch-and-audit.md
-                primary_engine=EngineType.QWEN,
-                local_engine=EngineType.QWEN,
-                enabled_engines=[EngineType.QWEN],
-            )
-        )
-        pipeline._rejudge_crop_patched_page(state, 1, ps, bo, "old", _Accept(), PROFILE_MISTRAL)
-        assert state.total_cost == route_cost + PROFILE_GEMINI.cost_per_page_usd
 
 
 # ---------------------------------------------------------------------------
@@ -295,38 +274,3 @@ class TestOldSidecarUpgradesToAFact:
             assert loaded3 is not None
             third_pipe._restore_terminal_page_state(third, 1, loaded3, out_dir)
         assert third.total_cost == bo.cost_usd
-
-
-# ---------------------------------------------------------------------------
-# 4 — the real recovery path, end to end, through two resumes
-# ---------------------------------------------------------------------------
-
-
-class TestRealRecoveryPathSpendIsStable:
-    def test_two_resumes_of_the_real_exhausted_ladder_page(self, tmp_path: Path) -> None:
-        recovered = _run_pipeline(
-            tmp_path / "real",
-            candidate_text=_CERTAIN_FAIL,
-            dual_pass_tables=True,
-            crop_patch_text=_PERFECT,
-        )
-        state = recovered["state"]
-        live_cost = state.total_cost
-        assert recovered["ps"].best_output.audit_passed is True, "control: the crop promoted"
-
-        out_dir = recovered["out_dir"]
-        assert _sidecar(out_dir)["page_cost_usd"] == live_cost
-
-        config = recovered["config"]
-        totals = []
-        for _ in range(2):
-            resumed = DocumentState(DocumentHandle(recovered["pdf_path"]))
-            pipe = UnifiedPipeline(config)
-            with patch.object(pipe, "_resolve_judge_model", return_value=""):
-                loaded = pipe._load_terminal_page(resumed, 1, out_dir)
-                if loaded is None:
-                    pytest.skip("the live run left no resumable terminal page for this fixture")
-                pipe._restore_terminal_page_state(resumed, 1, loaded, out_dir)
-                totals.append(resumed.total_cost)
-                pipe._flush_page_sidecar(resumed, 1, out_dir, terminal=True)
-        assert totals == [live_cost, live_cost]

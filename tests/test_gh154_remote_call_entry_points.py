@@ -142,34 +142,6 @@ def test_unpinned_zero_still_builds_the_adjudicator_by_default():
 # ---------------------------------------------------------------------------
 
 
-# 5 — table crop reread's vision-model resolver -----------------------------
-
-
-def test_pinned_zero_blocks_crop_reader_cloud_model():
-    pipe = _pipeline(
-        max_cost_per_page=0, max_cost_per_page_pinned=True, judge_model="qwen3.5:cloud"
-    )
-    assert "cloud" not in (pipe._resolve_crop_vlm_model() or "")
-
-
-def test_unpinned_zero_still_allows_crop_reader_cloud_model_by_default():
-    pipe = _pipeline(max_cost_per_page=0.0, judge_model="qwen3.5:cloud")
-    assert pipe._resolve_crop_vlm_model() == "qwen3.5:cloud"
-
-
-def test_pinned_zero_leaves_hpc_server_backend_alone():
-    # Control (review: "do not equate every server URL with paid cloud"): a
-    # configured vLLM/HPC inference server is not cloud egress, so the policy
-    # must not touch it even when pinned.
-    pipe = _pipeline(
-        max_cost_per_page=0,
-        max_cost_per_page_pinned=True,
-        qwen_backend="vllm",
-        qwen_vllm_model="Qwen/Qwen3-VL-30B-A3B-Instruct",
-    )
-    assert pipe._resolve_crop_vlm_model() == "Qwen/Qwen3-VL-30B-A3B-Instruct"
-
-
 # 6 — cell disproof transcriber ----------------------------------------------
 
 
