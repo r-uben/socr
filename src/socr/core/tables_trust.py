@@ -19,6 +19,7 @@ decision.
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -453,14 +454,18 @@ class PageTrust:
     reasons: list[str] = field(default_factory=list)
     details: list[str] = field(default_factory=list)
     patch_eligible: bool = False
+    row_corroboration_failed: bool = False
 
     def to_dict(self) -> dict:
-        return {
+        out = {
             "flagged": True,
             "reasons": sorted(set(self.reasons)),
             "patch_eligible": self.patch_eligible,
             "details": self.details,
         }
+        if self.row_corroboration_failed:
+            out["row_corroboration_failed"] = True
+        return out
 
 
 @dataclass
@@ -513,6 +518,11 @@ class TablesTrust:
             ),
             "pages": {str(num): self.pages[num].to_dict() for num in self.untrusted_pages},
         }
+        corrob_failed_pages = sorted(
+            num for num, page in self.pages.items() if page.row_corroboration_failed
+        )
+        if corrob_failed_pages:
+            payload["row_corroboration_failed_pages"] = corrob_failed_pages
         if self.advisory_native_cell_pages:
             payload["native_cell_advisory"] = {
                 "note": (
@@ -551,12 +561,44 @@ class TablesTrust:
         return line
 
 
+def is_active_table_resolver(event) -> tuple[bool, bool]:
+    """Classify an audit event's active table-trust resolution scope.
+
+    Returns ``(resolves_whole_page, resolves_table)`` matching
+    :func:`build_tables_trust`'s exact resolution semantics:
+    - ``table_two_reader_verified`` with ``data["dissenting_readers"]`` resolves nothing.
+    - An event in ``RESOLVING_KINDS`` with ``data["table_id"] is not None`` resolves
+      that table only.
+    - An event in ``WHOLE_PAGE_RESOLVING_KINDS`` with ``table_id is None`` resolves
+      the whole page.
+    """
+    kind = getattr(event, "kind", "")
+    if kind not in RESOLVING_KINDS:
+        return (False, False)
+    data = getattr(event, "data", None) or {}
+    if kind == TABLE_TWO_READER_VERIFIED_KIND and data.get("dissenting_readers"):
+        return (False, False)
+    if data.get("table_id") is not None:
+        return (False, True)
+    return (kind in WHOLE_PAGE_RESOLVING_KINDS, False)
+
+
+def row_corroborated_pages_from_records(records) -> frozenset[int]:
+    """Pages whose finalized guarded output still carries ``table_corroboration``."""
+    return frozenset(
+        rec.output.page_num
+        for rec in records
+        if getattr(rec.output, "table_corroboration", None) is not None
+    )
+
+
 def build_tables_trust(
     pdf_filename: str,
     events: list,
     *,
     label_unverified_pages: frozenset[int] | None = None,
     ditto_unresolved_pages: frozenset[int] | None = None,
+    row_corroborated_pages: Mapping[int, bool] | frozenset[int] | None = None,
     native_cell_advisory: bool = True,
 ) -> TablesTrust:
     """Derive the trust index from a run's audit events.
@@ -617,21 +659,28 @@ def build_tables_trust(
     resolved_page_last_idx: dict[int, int] = {}
     resolved_table_last_idx: dict[tuple[int, str], int] = {}
     for idx, event in enumerate(events):
-        kind = getattr(event, "kind", "")
-        if kind not in RESOLVING_KINDS:
+        resolves_page, resolves_table = is_active_table_resolver(event)
+        if not (resolves_page or resolves_table):
             continue
         page_num = getattr(event, "page_num", 0)
-        data = getattr(event, "data", None) or {}
-        if kind == TABLE_TWO_READER_VERIFIED_KIND and data.get("dissenting_readers"):
-            continue
-        table_id = data.get("table_id")
-        if table_id is not None:
-            resolved_table_last_idx[(page_num, str(table_id))] = idx
-        elif kind in WHOLE_PAGE_RESOLVING_KINDS:
+        if resolves_table:
+            data = getattr(event, "data", None) or {}
+            resolved_table_last_idx[(page_num, str(data["table_id"]))] = idx
+        elif resolves_page:
             resolved_page_last_idx[page_num] = idx
-        # else: a resolving kind with neither a table_id nor whole-page
-        # opt-in resolves nothing -- see the module comment above.
     trust.resolved_pages = sorted(resolved_page_last_idx)
+
+    # Latest post-resolver ``structure_class_row_corroborated`` observation per
+    # page so genuine A -> B transitions keep their history in ``audit_log.json``
+    # while ``tables_trust.json`` counts only the latest active corroboration
+    # once and never re-enables a pre-resolver corroboration event.
+    last_active_row_corrob_idx: dict[int, int] = {}
+    for idx, event in enumerate(events):
+        if getattr(event, "kind", "") != "structure_class_row_corroborated":
+            continue
+        page_num = getattr(event, "page_num", 0)
+        if idx >= resolved_page_last_idx.get(page_num, -1):
+            last_active_row_corrob_idx[page_num] = idx
 
     # GH-609 round 4: word-keyed clearance for NON_RESOLVABLE_DISTRUST_KINDS
     # members, computed once up front -- see ``_boundary_fully_resolved_tables``.
@@ -683,6 +732,22 @@ def build_tables_trust(
             # through to the generic history-only ``else`` branch.
             if page_num not in ditto_unresolved_pages:
                 continue
+        elif kind == "structure_class_row_corroborated":
+            if isinstance(row_corroborated_pages, Mapping):
+                # Known pages reconcile against final guarded winner (``False``
+                # retires floor/verified winners while keeping floor distrust);
+                # unknown/missing-sidecar pages fall back to history. Every
+                # branch enforces chronological post-resolver order so a stale
+                # sidecar never re-enables a pre-resolver corroboration event.
+                if page_num in row_corroborated_pages and not row_corroborated_pages[page_num]:
+                    continue
+            elif row_corroborated_pages is not None:
+                if page_num not in row_corroborated_pages:
+                    continue
+            if idx < resolved_page_last_idx.get(page_num, -1):
+                continue
+            if idx != last_active_row_corrob_idx.get(page_num, -1):
+                continue
         else:
             if idx < resolved_page_last_idx.get(page_num, -1):
                 continue
@@ -706,6 +771,8 @@ def build_tables_trust(
 
         if data.get("note") == PATCH_ELIGIBLE_NOTE and not advisory_only:
             page.patch_eligible = True
+        if kind == "structure_class_row_corroborated" and data.get("clears") is False:
+            page.row_corroboration_failed = True
 
     return trust
 

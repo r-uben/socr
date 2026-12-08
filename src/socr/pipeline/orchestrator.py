@@ -11786,7 +11786,42 @@ class UnifiedPipeline(
 
         # Durable per-run audit log of notable events (RECITATION escalations,
         # judge rejections, dual-pass patches). Always written; never fatal.
-        audit_ok = self._write_audit_log(state, doc_dir, records=final_records) is not False
+        # When ``has_text`` is True and final-body validation failed
+        # (``final_records is None``), pass ``None`` instead of ``pre_records``
+        # so trust falls back to chronological audit history and retains
+        # distrust fail-closed until a rerun produces validated final records.
+        _audit_records = final_records if has_text else pre_records
+        audit_ok = self._write_audit_log(state, doc_dir, records=_audit_records) is not False
+        # Re-sync metadata's trust note with the exact post-audit trust result
+        # (including late final-body emission failures and derived distrust such
+        # as ``structure_floor_overrode_ladder``) before ``_write_metadata``.
+        _final_trust_note = self._tables_trust_note(state, _audit_records)
+        if _final_trust_note != _trust_note:
+            from socr.core.tables_trust import TRUST_NOTE_PREFIX
+
+            _parts = [part for part in (final_result.error or "").split("; ") if part]
+            _replaced = False
+            if _trust_note:
+                for _idx, _part in enumerate(_parts):
+                    if _part == _trust_note:
+                        if _final_trust_note:
+                            _parts[_idx] = _final_trust_note
+                        else:
+                            _parts.pop(_idx)
+                        _replaced = True
+                        break
+            if not _replaced:
+                for _idx, _part in enumerate(_parts):
+                    if _part.startswith(f"{TRUST_NOTE_PREFIX} on "):
+                        if _final_trust_note:
+                            _parts[_idx] = _final_trust_note
+                        else:
+                            _parts.pop(_idx)
+                        _replaced = True
+                        break
+            if not _replaced and _final_trust_note:
+                _parts.append(_final_trust_note)
+            final_result.error = "; ".join(_parts) or None
 
         # Publish the authoritative doc + root metadata LAST, after the final body,
         # authoritative fragments, terminal sidecars, manifest, audit log, and
@@ -11846,9 +11881,14 @@ class UnifiedPipeline(
         history-only behaviour.
         """
         try:
-            from socr.core.tables_trust import build_tables_trust, trust_note
+            from socr.core.audit_log import build_run_audit
+            from socr.core.tables_trust import (
+                build_tables_trust,
+                row_corroborated_pages_from_records,
+                trust_note,
+            )
 
-            events = list(getattr(state, "events", []))
+            events = build_run_audit(state).events
             filename = getattr(getattr(state, "handle", None), "filename", "")
             label_pages = (
                 frozenset(UnifiedPipeline._label_unverified_pages(records))
@@ -11860,12 +11900,16 @@ class UnifiedPipeline(
                 if records is not None
                 else None
             )
+            row_corrob_pages = (
+                row_corroborated_pages_from_records(records) if records is not None else None
+            )
             return trust_note(
                 build_tables_trust(
                     filename,
                     events,
                     label_unverified_pages=label_pages,
                     ditto_unresolved_pages=ditto_pages,
+                    row_corroborated_pages=row_corrob_pages,
                     native_cell_advisory=not self.config.native_cell_gating,
                 )
             )

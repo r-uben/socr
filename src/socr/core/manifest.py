@@ -158,8 +158,11 @@ from socr.core.structure_selection import (
     RowShapeOutcome,
     _COVERAGE_IMAGE_REF_RE,
     _COVERAGE_PAGE_MARK_RE,
+    _append_row_corroboration_event_if_changed,
     _apply_row_corroboration_disclosure,
     _collapsed,
+    _corroborated_table_block_digests,
+    _corroborated_tables_digest,
     _coverage_parts,
     _coverage_parts_to_carry,
     _credential_sha256_text,
@@ -169,6 +172,8 @@ from socr.core.structure_selection import (
     _invisible_text_suspect,
     _model_attempt_ran,
     _native_text_with_appends,
+    _per_block_corroboration_evidence,
+    _reconcile_saved_body_corroboration,
     _row_corroborated_grid_winner,
     _row_corroboration_scan,
     _row_shape_reconciliation,
@@ -438,6 +443,34 @@ def _reaches_structure_class_branch(p) -> bool:
     return any(not (a.engine or "").startswith("native") for a in p.attempts)
 
 
+def _structure_class_truncated_candidates(p) -> tuple[tuple[str, str], ...]:
+    """TICKET-A2 (#645): ``(engine, candidate_id)`` pairs dropped as truncated
+    for this page's S1 branch, in candidate order.
+
+    Each dropped candidate gets a stable ``candidate_id`` (attempt slot plus
+    content digest) so two distinct same-engine attempts that both truncate
+    keep separate drop events while repeated ``_select_page_output_tagged``
+    calls deduplicate cleanly.
+    """
+    if not _reaches_structure_class_branch(p):
+        return ()
+    truncated_ids = _truncated_grid_reading_ids(p)
+    if not truncated_ids:
+        return ()
+    attempt_slots = {id(att): f"attempt:{idx}" for idx, att in enumerate(p.attempts)}
+    seen: set[int] = set()
+    dropped: list[tuple[str, str]] = []
+    for out in [p.best_output, *p.attempts]:
+        if out is None or id(out) in seen or not _grid_reading_attempt(out):
+            continue
+        seen.add(id(out))
+        if id(out) in truncated_ids:
+            slot = attempt_slots.get(id(out), "best_output")
+            digest = hashlib.sha256((out.text or "").encode("utf-8")).hexdigest()[:16]
+            dropped.append((out.engine or "", f"{slot}:{digest}"))
+    return tuple(dropped)
+
+
 def structure_class_truncated_engines(p) -> tuple[str, ...]:
     """TICKET-A2 (#645): engines dropped as truncated for this page's S1
     branch, in candidate order, for the caller's ``candidate_truncated``
@@ -449,20 +482,7 @@ def structure_class_truncated_engines(p) -> tuple[str, ...]:
     "every candidate truncates" case, where TICKET-A2 says nothing is dropped
     by design.
     """
-    if not _reaches_structure_class_branch(p):
-        return ()
-    truncated_ids = _truncated_grid_reading_ids(p)
-    if not truncated_ids:
-        return ()
-    seen: set[int] = set()
-    engines: list[str] = []
-    for out in [p.best_output, *p.attempts]:
-        if out is None or id(out) in seen or not _grid_reading_attempt(out):
-            continue
-        seen.add(id(out))
-        if id(out) in truncated_ids:
-            engines.append(out.engine or "")
-    return tuple(engines)
+    return tuple(engine for engine, _ in _structure_class_truncated_candidates(p))
 
 
 def structure_class_grid_corroboration(p):
@@ -2012,9 +2032,13 @@ def _select_page_output_tagged(
         # without any external rung ever having run, so their presence alone
         # must not trip this branch either.
         if _reaches_structure_class_branch(p):
-            truncated_engines = structure_class_truncated_engines(p)
-            if truncated_engines:
-                state.events.extend(_truncated_candidate_events(page_num, truncated_engines))
+            truncated_candidates = _structure_class_truncated_candidates(p)
+            if truncated_candidates:
+                state.events.extend(
+                    _truncated_candidate_events(
+                        page_num, truncated_candidates, existing_events=state.events
+                    )
+                )
             grid_winner = structure_class_grid_winner(p)
             if grid_winner is not None:
                 # TICKET-A1b (#634) case (i)-b: this winner came from the
@@ -2028,7 +2052,13 @@ def _select_page_output_tagged(
                 if corroboration_detail is not None:
                     corroboration, region_kind, coverage_share = corroboration_detail
                     grid_winner = _apply_row_corroboration_disclosure(
-                        state, page_num, grid_winner, corroboration, region_kind, coverage_share
+                        state,
+                        page_num,
+                        grid_winner,
+                        corroboration,
+                        region_kind,
+                        coverage_share,
+                        emit_event=not text_will_be_overridden,
                     )
                     # TICKET-A1c (#641): a corroboration-fallback winner never
                     # cleared the strict grid-authored pool, so nothing ever
@@ -2070,6 +2100,19 @@ def _select_page_output_tagged(
                             "corroboration_region": region_kind,
                             "coverage_share": coverage_share,
                             "header_text": header_text,
+                            "tables_sha256": _corroborated_tables_digest(grid_winner.text or ""),
+                            "table_block_sha256s": list(
+                                _corroborated_table_block_digests(grid_winner.text or "")
+                            ),
+                            **(
+                                {"per_block_evidence": _per_block}
+                                if (
+                                    _per_block := _per_block_corroboration_evidence(
+                                        state, page_num, grid_winner.text or "", region_kind
+                                    )
+                                )
+                                else {}
+                            ),
                         },
                     ), SelectionProvenance.STRUCTURE_CLASS_GRID_CORROBORATED
                 # (i) a grid-authoring model attempt from ``p.attempts``, body
@@ -2585,6 +2628,7 @@ def _apply_ladder_disposition_guard(output: PageOutput, page_num: int, p) -> Pag
                 status=PageStatus.ERROR,
                 audit_passed=False,
                 failure_mode=disposition,
+                table_corroboration=None,
             )
         floor_text = withheld_table_floor_text(p, page_num)
         # Recorded the way the two #1266 endings record it, from the banner in what ships.
@@ -2600,6 +2644,7 @@ def _apply_ladder_disposition_guard(output: PageOutput, page_num: int, p) -> Pag
             failure_mode=disposition,
             audit_notes=notes,
             scanned_prose_recovered=prose_recovered,
+            table_corroboration=None,
             # #1266: typed provenance for the TABLE_WITHHELD guard's keep-as-is shortcut.
             table_floor_body=True,
             table_floor_digest=table_floor_digest_of(floor_text),
@@ -2949,6 +2994,9 @@ def _select_and_finalize_page(
         else:
             output = replace(output, text=saved_text)
             output = _recovery_facts_of_saved_body(output, saved_text, page_num)
+            output = _reconcile_saved_body_corroboration(
+                state, page_num, output, _selected_text, saved_text
+            )
         # #1269: the abstention must describe the bytes that ship. A saved body keeps
         # an existing record only when it is still the bare floor body (see
         # ``_is_bare_floor_body``) and the chart floor did not replace the page in the

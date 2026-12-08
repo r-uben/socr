@@ -187,31 +187,35 @@ def build_run_audit(state) -> RunAudit:
     Merges events appended at the source (``state.events``) with escalations
     recomputed from each page's attempt list, then orders by page then phase.
     """
-    events: list[AuditEvent] = list(getattr(state, "events", []))
-    events.extend(_derive_escalations(state))
-    events.extend(_derive_structure_floor_overrides(state))
+    from socr.core.tables_trust import is_active_table_resolver
 
-    # Stable order: by page, then a coarse phase rank so a page's story reads
-    # top-to-bottom (engine escalation -> judge -> dual-pass -> TR-3 detection
-    # -> D3 floor).
-    #
-    # The two TR-3 kinds are deliberately separate, and the distinction is what
-    # a consumer of ``tables_trust.json`` reads to tell detection from
-    # disposition:
-    #   - ``table_region_geometry_hard_fail`` (GH-205) is emitted at ANALYZE
-    #     time on every page whose native table region hard-failed per-region
-    #     geometry verification. It records the detection and nothing else: no
-    #     page status, no document status and no routing is keyed on it, so the
-    #     page's native text may still ship as the winner.
-    #   - ``table_region_unverifiable`` is the D3 fail-closed DISPOSITION: the
-    #     same geometry hard-fail, but the OCR ladder also failed, so the region
-    #     was routed to the image-asset lane (failed-table marker + PNG ref)
-    #     rather than shipping a plausible-but-wrong collapsed or ragged table.
-    # A D3 page therefore carries both, in that order, and the pair reads as
-    # "detected here, acted on there" rather than as one kind counted twice.
     rank = _EVENT_RANK
-    events.sort(key=lambda e: (e.page_num, rank.get(e.kind, 9)))
-    return RunAudit(pdf_filename=state.handle.filename, events=events)
+    source_events: list[AuditEvent] = list(getattr(state, "events", []))
+    page_epoch: dict[int, int] = {}
+    tagged: list[tuple[tuple[int, int, int, int], AuditEvent]] = []
+    # Preserve per-page chronology across active table-trust resolvers (both
+    # whole-page and per-table, since a per-table distrust event emitted after a
+    # per-table resolver must stay ordered after it, while page-scoped dedup
+    # only resets on whole-page resolvers): events before a resolver sort by
+    # phase rank within that epoch, the resolver closes the epoch, and events
+    # after it land in the next epoch so a lower rank (e.g. rank 6) emitted
+    # AFTER a rank-9 resolver is never sorted before it and falsely cleared.
+    for ev in source_events:
+        ep = page_epoch.get(ev.page_num, 0)
+        resolves_page, resolves_table = is_active_table_resolver(ev)
+        if resolves_page or resolves_table:
+            tagged.append(((ev.page_num, ep, 1, rank.get(ev.kind, 9)), ev))
+            page_epoch[ev.page_num] = ep + 1
+        else:
+            tagged.append(((ev.page_num, ep, 0, rank.get(ev.kind, 9)), ev))
+
+    for ev in _derive_escalations(state):
+        tagged.append(((ev.page_num, 0, 0, rank.get(ev.kind, 9)), ev))
+    for ev in _derive_structure_floor_overrides(state):
+        tagged.append(((ev.page_num, page_epoch.get(ev.page_num, 0), 0, rank.get(ev.kind, 9)), ev))
+
+    tagged.sort(key=lambda item: item[0])
+    return RunAudit(pdf_filename=state.handle.filename, events=[ev for _, ev in tagged])
 
 
 def _derive_escalations(state) -> list[AuditEvent]:
@@ -222,8 +226,9 @@ def _derive_escalations(state) -> list[AuditEvent]:
     it is trivially greppable across a batch.
     """
     out: list[AuditEvent] = []
-    for page_num in sorted(state.pages):
-        attempts = state.pages[page_num].attempts
+    pages = getattr(state, "pages", None) or {}
+    for page_num in sorted(pages):
+        attempts = pages[page_num].attempts
         for i, a in enumerate(attempts):
             if a.failure_mode not in _ESCALATION_MODES:
                 continue
@@ -283,8 +288,9 @@ def _derive_structure_floor_overrides(state) -> list[AuditEvent]:
         if getattr(e, "kind", "") == TABLE_LADDER_ACCEPTED_KIND
     }
     out: list[AuditEvent] = []
+    pages = getattr(state, "pages", None) or {}
     for page_num in sorted(accepted_pages):
-        p = state.pages.get(page_num)
+        p = pages.get(page_num)
         if p is None or not structure_class_floor_applies(p):
             continue
         out.append(

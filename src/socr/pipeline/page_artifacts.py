@@ -1884,7 +1884,10 @@ class PageArtifactsMixin:
         off the final winning candidate instead of raw event history.
         """
         try:
-            from socr.core.tables_trust import build_tables_trust
+            from socr.core.tables_trust import (
+                build_tables_trust,
+                row_corroborated_pages_from_records,
+            )
 
             label_pages = (
                 frozenset(self._label_unverified_pages(records)) if records is not None else None
@@ -1892,11 +1895,15 @@ class PageArtifactsMixin:
             ditto_pages = (
                 frozenset(self._ditto_unresolved_pages(records)) if records is not None else None
             )
+            row_corrob_pages = (
+                row_corroborated_pages_from_records(records) if records is not None else None
+            )
             trust = build_tables_trust(
                 state.handle.filename,
                 audit.events,
                 label_unverified_pages=label_pages,
                 ditto_unresolved_pages=ditto_pages,
+                row_corroborated_pages=row_corrob_pages,
                 native_cell_advisory=not self.config.native_cell_gating,
             )
             trust_path = doc_dir / "tables_trust.json"

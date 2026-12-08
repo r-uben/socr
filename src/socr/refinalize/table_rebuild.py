@@ -256,6 +256,14 @@ def _rebuild_page(
         table_disputed="",
         table_unverifiable="",
         table_disputed_values=(),
+        # Preserve corroboration evidence ONLY when the existing corroborated
+        # grid itself is retained under reader dissent (never when a reader pair
+        # spliced replacement table blocks into the old prose).
+        table_corroboration=(
+            base_output.table_corroboration
+            if (match.winner_source == "existing" and match.dissenting_readers)
+            else None
+        ),
         # Value-only two-reader comparison never compares table labels; preserve any
         # existing label doubt untouched.
         table_label_unverified=base_output.table_label_unverified,

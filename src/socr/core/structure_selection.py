@@ -5,6 +5,7 @@ Split out of ``socr.core.manifest`` (W3-02), which re-exports every name here.
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 from dataclasses import replace
@@ -15,6 +16,7 @@ from socr.core.result import (
     REJECTION_AMBIGUOUS_DEFERRED,
     REJECTION_JUDGE_ONLY,
     WITNESS_REJECT_MODES,
+    FailureMode,
     PageOutput,
     PageStatus,
 )
@@ -695,35 +697,74 @@ def _truncated_grid_reading_ids(p) -> frozenset[int]:
     return frozenset(oid for oid, truncated in flags.items() if truncated)
 
 
-def _truncated_candidate_events(page_num: int, truncated_engines: tuple[str, ...]) -> list:
+def _truncated_candidate_events(
+    page_num: int,
+    truncated_engines: tuple[str, ...] | tuple[tuple[str, str], ...],
+    existing_events: list | None = None,
+) -> list:
     """TICKET-A2 (#645): one ``candidate_truncated`` ``AuditEvent`` per
-    dropped engine.
+    dropped candidate, deduplicated across repeated finalization calls.
 
-    Pulled out of ``_select_page_output_tagged`` as a comprehension-built
-    list rather than an in-place ``for`` loop: R7 (test_r7_winner_kind_tags.py)
-    asserts that cascade function's body is loop-free by AST inspection, since
-    a loop there could break the "exactly one ending per page" guarantee the
+    Accepts either ``(engine, candidate_id)`` pairs (from
+    ``_structure_class_truncated_candidates``, distinguishing two same-engine
+    attempts that both truncate while suppressing duplicates across repeated
+    ``_select_page_output_tagged`` evaluations) or plain engine strings for
+    direct callers. Dedup scans ``existing_events`` only back to the last
+    active whole-page resolver for ``page_num`` so a post-resolver drop is
+    never silenced by a pre-resolver one.
+
+    Pulled out of ``_select_page_output_tagged`` as a helper rather than an
+    in-place ``for`` loop: R7 (test_r7_winner_kind_tags.py) asserts that
+    cascade function's body is loop-free by AST inspection, since a loop there
+    could break the "exactly one ending per page" guarantee the
     ``SelectionProvenance`` tag depends on. This helper's own loop is outside
     that function entirely, so the guarantee is untouched.
     """
     from socr.core.audit_log import AuditEvent
+    from socr.core.tables_trust import is_active_table_resolver
 
-    return [
-        AuditEvent(
-            page_num=page_num,
-            kind="candidate_truncated",
-            engine=truncated_engine,
-            detail=(
-                "TICKET-A2 (#645): dropped as a grid-winner "
-                "candidate -- ends mid-emission (a final row "
-                "breaking the block's own style, or a numeric "
-                "row-count shortfall past A1b's own row-count "
-                "allowance) and another candidate on this page "
-                "is not truncated"
-            ),
+    seen_in_epoch: set[tuple[str, str]] = set()
+    if existing_events:
+        for ev in reversed(existing_events):
+            if getattr(ev, "page_num", None) != page_num:
+                continue
+            if is_active_table_resolver(ev)[0]:
+                break
+            if getattr(ev, "kind", "") == "candidate_truncated":
+                cid = (getattr(ev, "data", None) or {}).get("candidate_id")
+                if cid is not None:
+                    seen_in_epoch.add((getattr(ev, "engine", "") or "", str(cid)))
+
+    detail = (
+        "TICKET-A2 (#645): dropped as a grid-winner "
+        "candidate -- ends mid-emission (a final row "
+        "breaking the block's own style, or a numeric "
+        "row-count shortfall past A1b's own row-count "
+        "allowance) and another candidate on this page "
+        "is not truncated"
+    )
+    out: list[AuditEvent] = []
+    for item in truncated_engines:
+        if isinstance(item, tuple):
+            truncated_engine, candidate_id = item
+            key = (truncated_engine, candidate_id)
+            if key in seen_in_epoch:
+                continue
+            seen_in_epoch.add(key)
+            data = {"candidate_id": candidate_id}
+        else:
+            truncated_engine = item
+            data = {}
+        out.append(
+            AuditEvent(
+                page_num=page_num,
+                kind="candidate_truncated",
+                engine=truncated_engine,
+                detail=detail,
+                data=data,
+            )
         )
-        for truncated_engine in truncated_engines
-    ]
+    return out
 
 
 def _strict_grid_authored_pool(p) -> list[PageOutput]:
@@ -1219,8 +1260,1050 @@ def _splice_unverified_row_markers(markdown: str, unbound_rows: tuple[tuple[int,
     return "\n".join(lines)
 
 
+def _corroborated_table_block_digests(text: str) -> tuple[str, ...]:
+    """Per-table-block SHA-256 digests for the markdown table blocks in *text*.
+
+    Strips trailing ``<!-- row unverified -->`` markers before hashing so
+    pre-splice and post-splice copies of the same table block share one
+    identity, while binding per block so adding another table cannot erase an
+    earlier block's corroboration warning.
+    """
+    from socr.core.tables_trust import is_active_table_resolver
+    from socr.tables.reconcile import find_table_blocks
+
+    raw = text or ""
+    blocks = find_table_blocks(raw)
+    if not blocks:
+        return ()
+    lines = raw.splitlines()
+    digests: list[str] = []
+    for block in blocks:
+        normalized = "\n".join(
+            line.replace("<!-- row unverified -->", "").rstrip()
+            for line in lines[block.start : block.end + 1]
+        )
+        digests.append(hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:24])
+    return tuple(digests)
+
+
+def _corroborated_tables_digest(text: str) -> str:
+    """Whole-page SHA-256 over the normalized table blocks in *text*, or ``""``."""
+    block_digests = _corroborated_table_block_digests(text)
+    if not block_digests:
+        return ""
+    return hashlib.sha256("\n".join(block_digests).encode("utf-8")).hexdigest()[:24]
+
+
+def _per_block_corroboration_evidence(
+    state,
+    page_num: int,
+    text: str,
+    region_kind: str,
+) -> dict[str, dict]:
+    """Capture per-block corroboration evidence for multi-table candidates while
+    the original admissible ``native_words`` are present.
+
+    Returns ``{}`` for single-table readings (already exact at source level) or
+    when the page has no admissible text layer.
+    """
+    from socr.core.tables_trust import is_active_table_resolver
+    from socr.tables.reconcile import find_table_blocks
+
+    raw = text or ""
+    blocks = find_table_blocks(raw)
+    if len(blocks) <= 1:
+        return {}
+    page = (getattr(state, "pages", None) or {}).get(page_num)
+    if page is None or not layer_is_admissible_evidence(page):
+        return {}
+    native_words = getattr(page, "native_words", None)
+    if not native_words:
+        return {}
+
+    from socr.tables.row_corroboration import corroborate_rows
+
+    bboxes = getattr(page, "detected_table_bboxes", None) or ()
+    region = _union_bbox(bboxes) if (region_kind == "bbox_union" and bboxes) else None
+    lines = raw.splitlines()
+    out: dict[str, dict] = {}
+    for blk in blocks:
+        blk_md = "\n".join(
+            line.replace("<!-- row unverified -->", "").rstrip()
+            for line in lines[blk.start : blk.end + 1]
+        )
+        blk_sha = hashlib.sha256(blk_md.encode("utf-8")).hexdigest()[:24]
+        if blk_sha in out:
+            continue
+        rc = corroborate_rows(native_words, blk_md, region)
+        blk_headers = [
+            line for layout in _table_block_layout(blk_md) for line in layout["header_lines"]
+        ]
+        out[blk_sha] = {
+            "bound": rc.bound,
+            "total": rc.total,
+            "extra_numbers": list(rc.extra_numbers),
+            "skipped_native_rows": rc.skipped_native_rows,
+            "unbound_rows": list(rc.unbound_rows[0]) if rc.unbound_rows else [],
+            "header_lines": blk_headers,
+        }
+    return out
+
+
+def _append_row_corroboration_event_if_changed(
+    state,
+    page_num: int,
+    *,
+    engine: str,
+    detail: str,
+    data: dict,
+) -> None:
+    """Append ``structure_class_row_corroborated`` unless the latest observation
+    for *page_num* in the current post-resolver epoch already matches verbatim."""
+    from socr.core.audit_log import AuditEvent
+    from socr.core.tables_trust import is_active_table_resolver
+
+    events = getattr(state, "events", None)
+    if events is None:
+        return
+    already_latest = False
+    for ev in reversed(events):
+        if getattr(ev, "page_num", None) != page_num:
+            continue
+        if is_active_table_resolver(ev)[0]:
+            break
+        if getattr(ev, "kind", "") == "structure_class_row_corroborated":
+            already_latest = (
+                getattr(ev, "engine", "") == engine
+                and getattr(ev, "detail", "") == detail
+                and (getattr(ev, "data", None) or {}) == data
+            )
+            break
+    if not already_latest:
+        events.append(
+            AuditEvent(
+                page_num=page_num,
+                kind="structure_class_row_corroborated",
+                engine=engine,
+                detail=detail,
+                data=data,
+            )
+        )
+
+
+def _reconcile_saved_body_corroboration(
+    state,
+    page_num: int,
+    output: PageOutput,
+    selected_text: str,
+    saved_text: str,
+) -> PageOutput:
+    """Bind ``output.table_corroboration``, row markers, and audit event to EVERY
+    corroborated table block actually present in *saved_text*.
+
+    Because ``_select_page_output_tagged`` defers emitting
+    ``structure_class_row_corroborated`` when ``text_will_be_overridden=True``,
+    this function is the single emission seam for saved-body finalizations,
+    eliminating event oscillation across repeated identical calls while keeping
+    per-block markers, subset measurements, ``extra_numbers``, and provider
+    attribution consistent.
+    """
+    from socr.core.tables_trust import is_active_table_resolver
+    from socr.tables.reconcile import find_table_blocks
+
+    saved_raw = saved_text or ""
+    saved_lines = saved_raw.splitlines()
+    saved_block_texts = tuple(
+        "\n".join(
+            line.replace("<!-- row unverified -->", "").rstrip()
+            for line in saved_lines[blk.start : blk.end + 1]
+        )
+        for blk in find_table_blocks(saved_raw)
+    )
+    saved_blocks = tuple(
+        hashlib.sha256(txt.encode("utf-8")).hexdigest()[:24] for txt in saved_block_texts
+    )
+    selected_blocks = _corroborated_table_block_digests(selected_text)
+    saved_digest = (
+        hashlib.sha256("\n".join(saved_blocks).encode("utf-8")).hexdigest()[:24]
+        if saved_blocks
+        else ""
+    )
+
+    def _event_blocks(ev_data: dict) -> tuple[str, ...]:
+        raw_blocks = ev_data.get("table_block_sha256s")
+        if isinstance(raw_blocks, (list, tuple)) and raw_blocks:
+            return tuple(str(d) for d in raw_blocks if d)
+        whole = str(ev_data.get("tables_sha256") or "")
+        return (whole,) if whole else ()
+
+    def _build_detail(bound: int, total: int, share: float | None, region_kind: str) -> str:
+        return (
+            f"row corroboration kept this candidate over the structure-class floor: "
+            f"{bound}/{total} rows bound"
+            + (f" (share {share:.3f})" if share is not None else "")
+            + f" [corroboration_region={region_kind}]"
+        )
+
+    def _atomic_snapshot(src: dict) -> dict:
+        snap = {
+            "engine": src["engine"],
+            "bound": src["bound"],
+            "total": src["total"],
+            "extra_numbers": list(src["extra_numbers"]),
+            "skipped_native_rows": src["skipped_native_rows"],
+            "unbound_rows": [list(r) for r in src["unbound_rows"]],
+            "header_lines": list(src["header_lines"]),
+            "corroboration_region": src["corroboration_region"],
+            "region_coverage_share": src["coverage_share"],
+            "tables_sha256": src["tables_sha256"],
+            "table_block_sha256s": list(src["blocks"]),
+            "detail": src["detail"],
+        }
+        if src.get("per_block_evidence"):
+            snap["per_block_evidence"] = dict(src["per_block_evidence"])
+        if src.get("has_provider_meta"):
+            snap["provider_id"] = src["provider_id"]
+            snap["provider_model"] = src["provider_model"]
+            snap["provider_backend"] = src["provider_backend"]
+        return snap
+
+    def _source_from_selected(tc: dict) -> dict:
+        blocks = tuple(str(d) for d in (tc.get("table_block_sha256s") or ()) if d)
+        unbound_rows = [list(r) for r in (tc.get("unbound_rows") or [])]
+        by_digest = {
+            blocks[i]: tuple(unbound_rows[i]) for i in range(min(len(blocks), len(unbound_rows)))
+        }
+        bound = int(tc.get("bound") or 0)
+        total = int(tc.get("total") or 0)
+        share = tc.get("share")
+        region_kind = str(tc.get("corroboration_region") or "")
+        header_text = str(tc.get("header_text") or "")
+        header_lines = header_text.splitlines() if header_text else []
+        engine = str(tc.get("engine") or output.engine or "")
+        detail = _build_detail(bound, total, share, region_kind)
+        per_block = dict(tc.get("per_block_evidence") or {})
+        provider_id = getattr(output, "provider_id", "") or ""
+        provider_model = getattr(output, "provider_model", "") or ""
+        provider_backend = getattr(output, "provider_backend", "") or ""
+        ev_data = {
+            "bound": bound,
+            "total": total,
+            "extra_numbers": list(tc.get("extra_numbers") or []),
+            "skipped_native_rows": int(tc.get("skipped_native_rows") or 0),
+            "unbound_rows": unbound_rows,
+            "header_lines": header_lines,
+            "corroboration_region": region_kind,
+            "region_coverage_share": tc.get("coverage_share"),
+            "tables_sha256": str(tc.get("tables_sha256") or ""),
+            "table_block_sha256s": list(blocks),
+            "provider_id": provider_id,
+            "provider_model": provider_model,
+            "provider_backend": provider_backend,
+        }
+        if per_block:
+            ev_data["per_block_evidence"] = per_block
+        return {
+            "key": ("selected", engine, blocks, detail),
+            "is_selected": True,
+            "subsetted": False,
+            "engine": engine,
+            "has_provider_meta": True,
+            "provider_id": provider_id,
+            "provider_model": provider_model,
+            "provider_backend": provider_backend,
+            "per_block_evidence": per_block,
+            "blocks": blocks,
+            "block_set": set(blocks),
+            "tables_sha256": str(tc.get("tables_sha256") or ""),
+            "bound": bound,
+            "total": total,
+            "share": share,
+            "extra_numbers": list(tc.get("extra_numbers") or []),
+            "skipped_native_rows": int(tc.get("skipped_native_rows") or 0),
+            "unbound_rows": unbound_rows,
+            "unbound_by_digest": by_digest,
+            "corroboration_region": region_kind,
+            "coverage_share": tc.get("coverage_share"),
+            "header_lines": header_lines,
+            "detail": detail,
+            "event_data": ev_data,
+        }
+
+    def _source_from_snapshot(ev_data: dict, engine: str, detail: str) -> dict:
+        blocks = _event_blocks(ev_data)
+        unbound_rows = [list(r) for r in (ev_data.get("unbound_rows") or [])]
+        by_digest = {
+            blocks[i]: tuple(unbound_rows[i]) for i in range(min(len(blocks), len(unbound_rows)))
+        }
+        bound = int(ev_data.get("bound") or 0)
+        total = int(ev_data.get("total") or 0)
+        share = (bound / total) if total else None
+        region_kind = str(ev_data.get("corroboration_region") or "")
+        header_lines = [str(ln) for ln in (ev_data.get("header_lines") or [])]
+        per_block = dict(ev_data.get("per_block_evidence") or {})
+        has_provider_meta = any(
+            k in ev_data for k in ("provider_id", "provider_model", "provider_backend")
+        )
+        provider_id = str(ev_data.get("provider_id") or "")
+        provider_model = str(ev_data.get("provider_model") or "")
+        provider_backend = str(ev_data.get("provider_backend") or "")
+        clean_data = {
+            "bound": bound,
+            "total": total,
+            "extra_numbers": list(ev_data.get("extra_numbers") or []),
+            "skipped_native_rows": int(ev_data.get("skipped_native_rows") or 0),
+            "unbound_rows": unbound_rows,
+            "header_lines": header_lines,
+            "corroboration_region": region_kind,
+            "region_coverage_share": ev_data.get("region_coverage_share"),
+            "tables_sha256": str(ev_data.get("tables_sha256") or ""),
+            "table_block_sha256s": list(blocks),
+        }
+        if per_block:
+            clean_data["per_block_evidence"] = per_block
+        if has_provider_meta:
+            clean_data["provider_id"] = provider_id
+            clean_data["provider_model"] = provider_model
+            clean_data["provider_backend"] = provider_backend
+        for opt_key in ("clears", "edited_saved_body", "joint_measured"):
+            if opt_key in ev_data:
+                clean_data[opt_key] = ev_data[opt_key]
+        resolved_detail = detail or _build_detail(bound, total, share, region_kind)
+        return {
+            "key": ("event", engine, blocks, resolved_detail),
+            "is_selected": False,
+            "subsetted": False,
+            "engine": engine,
+            "has_provider_meta": has_provider_meta,
+            "provider_id": provider_id,
+            "provider_model": provider_model,
+            "provider_backend": provider_backend,
+            "per_block_evidence": per_block,
+            "blocks": blocks,
+            "block_set": set(blocks),
+            "tables_sha256": str(ev_data.get("tables_sha256") or ""),
+            "bound": bound,
+            "total": total,
+            "share": share,
+            "extra_numbers": list(ev_data.get("extra_numbers") or []),
+            "skipped_native_rows": int(ev_data.get("skipped_native_rows") or 0),
+            "unbound_rows": unbound_rows,
+            "unbound_by_digest": by_digest,
+            "corroboration_region": region_kind,
+            "coverage_share": ev_data.get("region_coverage_share"),
+            "header_lines": header_lines,
+            "detail": resolved_detail,
+            "event_data": clean_data,
+            "clears": ev_data.get("clears"),
+            "edited_saved_body": bool(ev_data.get("edited_saved_body", False)),
+            "joint_measured": ev_data.get("joint_measured"),
+        }
+
+    def _find_event_for_block(blk_digest: str) -> dict | None:
+        for ev in reversed(getattr(state, "events", None) or ()):
+            if getattr(ev, "page_num", None) != page_num:
+                continue
+            if is_active_table_resolver(ev)[0]:
+                break
+            if getattr(ev, "kind", "") != "structure_class_row_corroborated":
+                continue
+            ev_data = getattr(ev, "data", None) or {}
+            if ev_data.get("combined"):
+                for sub in reversed(ev_data.get("contributing_sources") or ()):
+                    if not isinstance(sub, dict):
+                        continue
+                    sub_blocks = _event_blocks(sub)
+                    if blk_digest in sub_blocks:
+                        return _source_from_snapshot(
+                            sub,
+                            str(sub.get("engine") or ""),
+                            str(sub.get("detail") or ""),
+                        )
+                continue
+            ev_blocks = _event_blocks(ev_data)
+            if blk_digest in ev_blocks or (
+                saved_digest and ev_data.get("tables_sha256") == saved_digest
+            ):
+                return _source_from_snapshot(
+                    ev_data,
+                    str(getattr(ev, "engine", "") or ""),
+                    str(getattr(ev, "detail", "") or ""),
+                )
+        return None
+
+    def _latest_epoch_corrob_event() -> dict | None:
+        for ev in reversed(getattr(state, "events", None) or ()):
+            if getattr(ev, "page_num", None) != page_num:
+                continue
+            if is_active_table_resolver(ev)[0]:
+                break
+            if getattr(ev, "kind", "") != "structure_class_row_corroborated":
+                continue
+            ev_data = getattr(ev, "data", None) or {}
+            return _source_from_snapshot(
+                ev_data,
+                str(getattr(ev, "engine", "") or ""),
+                str(getattr(ev, "detail", "") or ""),
+            )
+        return None
+
+    def _remeasure_subset(src: dict, matched_indices: list[int]) -> dict:
+        """Recompute evidence for the shipped subset of a multi-table source.
+
+        Prefers original per-block measurements captured at disclosure time
+        (works even if ``native_words`` is later unavailable or the layer
+        becomes inadmissible), then admissible ``native_words`` re-scoring,
+        and otherwise reports subset counts unavailable rather than copying
+        stale whole-source counts from removed tables.
+        """
+        subset_digests = tuple(saved_blocks[i] for i in matched_indices)
+        subset_md = "\n\n".join(saved_block_texts[i] for i in matched_indices)
+        subset_sha = (
+            hashlib.sha256("\n".join(subset_digests).encode("utf-8")).hexdigest()[:24]
+            if subset_digests
+            else ""
+        )
+        from collections import Counter
+
+        per_block = src.get("per_block_evidence") or {}
+        page = (getattr(state, "pages", None) or {}).get(page_num)
+        admissible_words = (
+            getattr(page, "native_words", None)
+            if (page is not None and layer_is_admissible_evidence(page))
+            else None
+        )
+        same_block_multiset = Counter(subset_digests) == Counter(src["blocks"])
+        src_ev_data = src.get("event_data") or {}
+        subset_clears = src_ev_data.get("clears")
+        subset_joint_measured = src_ev_data.get("joint_measured")
+        if len(subset_digests) == 1 and subset_digests[0] in per_block:
+            entry = per_block[subset_digests[0]]
+            bound = int(entry.get("bound") or 0)
+            total = int(entry.get("total") or 0)
+            share = (bound / total) if total else None
+            extra_numbers = list(entry.get("extra_numbers") or ())
+            skipped_native_rows = int(entry.get("skipped_native_rows") or 0)
+            unbound_rows = [list(entry.get("unbound_rows") or ())]
+        elif admissible_words:
+            from socr.tables.row_corroboration import corroborate_rows
+
+            bboxes = getattr(page, "detected_table_bboxes", None) or ()
+            region = (
+                _union_bbox(bboxes)
+                if (src["corroboration_region"] == "bbox_union" and bboxes)
+                else None
+            )
+            rc = corroborate_rows(admissible_words, subset_md, region)
+            unbound_rows = [list(r) for r in rc.unbound_rows]
+            bound = rc.bound
+            total = rc.total
+            share = rc.share
+            extra_numbers = list(rc.extra_numbers)
+            skipped_native_rows = rc.skipped_native_rows
+            subset_clears = rc.clears
+            subset_joint_measured = True
+        elif same_block_multiset:
+            unbound_rows = [
+                list(src["unbound_by_digest"].get(saved_blocks[i], ())) for i in matched_indices
+            ]
+            bound = src["bound"]
+            total = src["total"]
+            share = src["share"]
+            extra_numbers = list(src["extra_numbers"])
+            skipped_native_rows = src["skipped_native_rows"]
+        else:
+            unbound_rows = [
+                list(src["unbound_by_digest"].get(saved_blocks[i], ())) for i in matched_indices
+            ]
+            bound = 0
+            total = 0
+            share = None
+            extra_numbers = [
+                num
+                for d in subset_digests
+                if d in per_block
+                for num in (per_block[d].get("extra_numbers") or ())
+            ]
+            skipped_native_rows = 0
+            if "joint_measured" in src_ev_data:
+                subset_joint_measured = False
+
+        header_lines = [
+            line for layout in _table_block_layout(subset_md) for line in layout["header_lines"]
+        ]
+        by_digest = {
+            subset_digests[j]: tuple(unbound_rows[j])
+            for j in range(min(len(subset_digests), len(unbound_rows)))
+        }
+        detail = _build_detail(bound, total, share, src["corroboration_region"])
+        subset_per_block = {d: per_block[d] for d in subset_digests if d in per_block}
+        ev_data = {
+            "bound": bound,
+            "total": total,
+            "extra_numbers": extra_numbers,
+            "skipped_native_rows": skipped_native_rows,
+            "unbound_rows": unbound_rows,
+            "header_lines": header_lines,
+            "corroboration_region": src["corroboration_region"],
+            "region_coverage_share": src["coverage_share"],
+            "tables_sha256": subset_sha,
+            "table_block_sha256s": list(subset_digests),
+        }
+        if subset_per_block:
+            ev_data["per_block_evidence"] = subset_per_block
+        if src.get("has_provider_meta"):
+            ev_data["provider_id"] = src["provider_id"]
+            ev_data["provider_model"] = src["provider_model"]
+            ev_data["provider_backend"] = src["provider_backend"]
+        if "clears" in src_ev_data:
+            ev_data["clears"] = subset_clears
+        if "edited_saved_body" in src_ev_data:
+            ev_data["edited_saved_body"] = src_ev_data["edited_saved_body"]
+        if "joint_measured" in src_ev_data:
+            ev_data["joint_measured"] = subset_joint_measured
+        return {
+            **src,
+            "subsetted": True,
+            "per_block_evidence": subset_per_block,
+            "blocks": subset_digests,
+            "block_set": set(subset_digests),
+            "tables_sha256": subset_sha,
+            "bound": bound,
+            "total": total,
+            "share": share,
+            "extra_numbers": extra_numbers,
+            "skipped_native_rows": skipped_native_rows,
+            "unbound_rows": unbound_rows,
+            "unbound_by_digest": by_digest,
+            "header_lines": header_lines,
+            "detail": detail,
+            "event_data": ev_data,
+            "clears": subset_clears,
+            "joint_measured": subset_joint_measured,
+        }
+
+    def _restore_attribution(src: dict, target_blocks: set[str]) -> dict:
+        shipped_engine = src["engine"]
+        if not shipped_engine:
+            return {}
+        if src.get("has_provider_meta"):
+            return {
+                "engine": shipped_engine,
+                "provider_id": src["provider_id"],
+                "provider_model": src["provider_model"],
+                "provider_backend": src["provider_backend"],
+            }
+        page = (getattr(state, "pages", None) or {}).get(page_num)
+        matches: set[tuple[str, str, str]] = set()
+        for att in getattr(page, "attempts", None) or ():
+            if (getattr(att, "engine", "") or "") != shipped_engine:
+                continue
+            att_blocks = set(_corroborated_table_block_digests(getattr(att, "text", "") or ""))
+            if target_blocks and target_blocks <= att_blocks:
+                matches.add(
+                    (
+                        getattr(att, "provider_id", "") or "",
+                        getattr(att, "provider_model", "") or "",
+                        getattr(att, "provider_backend", "") or "",
+                    )
+                )
+        if len(matches) == 1:
+            pid, pmodel, pbackend = next(iter(matches))
+            return {
+                "engine": shipped_engine,
+                "provider_id": pid,
+                "provider_model": pmodel,
+                "provider_backend": pbackend,
+            }
+        return {
+            "engine": shipped_engine,
+            "provider_id": "",
+            "provider_model": "",
+            "provider_backend": "",
+        }
+
+    selected_src = (
+        _source_from_selected(output.table_corroboration)
+        if output.table_corroboration is not None
+        else None
+    )
+    page_obj = (getattr(state, "pages", None) or {}).get(page_num)
+    clean_selected_blocks = set(selected_blocks) if selected_src is None else set()
+    clean_candidate_blocks = set(clean_selected_blocks)
+    for att in getattr(page_obj, "attempts", None) or ():
+        if (
+            getattr(att, "audit_passed", False)
+            and getattr(att, "table_corroboration", None) is None
+        ):
+            clean_candidate_blocks.update(
+                _corroborated_table_block_digests(getattr(att, "text", "") or "")
+            )
+
+    block_matches: list[dict | None] = []
+    unique_sources: list[dict] = []
+    seen_source_keys: set[tuple] = set()
+
+    for blk_digest in saved_blocks:
+        if blk_digest in clean_selected_blocks:
+            block_matches.append(None)
+            continue
+        matched: dict | None = None
+        if selected_src is not None and (
+            blk_digest in selected_src["block_set"]
+            or (
+                not selected_src["blocks"]
+                and (
+                    (
+                        bool(selected_src["tables_sha256"])
+                        and selected_src["tables_sha256"] == saved_digest
+                    )
+                    or (not selected_src["tables_sha256"] and blk_digest in selected_blocks)
+                )
+            )
+        ):
+            matched = selected_src
+        else:
+            matched = _find_event_for_block(blk_digest)
+        block_matches.append(matched)
+        if matched is not None and matched["key"] not in seen_source_keys:
+            seen_source_keys.add(matched["key"])
+            unique_sources.append(matched)
+
+    if not unique_sources:
+        # Clear corroboration ONLY when no table blocks ship or every shipped
+        # table matches an audited clean candidate. Do not infer resolution from
+        # an earlier whole-page resolver event in state.events: on the saved-body
+        # path the selected attempt's own corroboration event is suppressed, so
+        # an earlier resolver can predate a later corroborated retry. When an
+        # edited corroborated table misses exact digests (e.g. 1 cell edited by
+        # point repair or re-padded pipes), fail closed by re-measuring against
+        # admissible native_words or retaining unmeasured distrust — conservatively
+        # keeping WARNING + trust even if re-measurement reports clears=True,
+        # because the edited table was never judge-audited.
+        if not saved_blocks or all(d in clean_candidate_blocks for d in saved_blocks):
+            if output.table_corroboration is not None:
+                return replace(output, table_corroboration=None)
+            return output
+        fallback_src = selected_src if selected_src is not None else _latest_epoch_corrob_event()
+        if fallback_src is None:
+            return output
+
+        admissible_words = (
+            getattr(page_obj, "native_words", None)
+            if (page_obj is not None and layer_is_admissible_evidence(page_obj))
+            else None
+        )
+        edited_region = fallback_src["corroboration_region"] or "page"
+        edited_md = "\n\n".join(saved_block_texts)
+        edited_headers = [
+            line for layout in _table_block_layout(edited_md) for line in layout["header_lines"]
+        ]
+        edited_clears: bool | None = None
+        edited_measured = False
+        if admissible_words:
+            from socr.tables.row_corroboration import corroborate_rows
+
+            bboxes = getattr(page_obj, "detected_table_bboxes", None) or ()
+            region = _union_bbox(bboxes) if (edited_region == "bbox_union" and bboxes) else None
+            edited_region = "bbox_union" if region is not None else "page"
+            rc = corroborate_rows(admissible_words, edited_md, region)
+            edited_bound = rc.bound
+            edited_total = rc.total
+            edited_share = rc.share
+            edited_extra = list(rc.extra_numbers)
+            edited_skipped = rc.skipped_native_rows
+            edited_clears = rc.clears
+            edited_measured = True
+            edited_unbound_tuples = tuple(
+                tuple(rc.unbound_rows[i]) if i < len(rc.unbound_rows) else ()
+                for i in range(len(saved_blocks))
+            )
+        else:
+            edited_bound = 0
+            edited_total = 0
+            edited_share = None
+            edited_extra = list(fallback_src["extra_numbers"])
+            edited_skipped = 0
+            edited_unbound_tuples = tuple(() for _ in saved_blocks)
+
+        edited_unbound = [list(u) for u in edited_unbound_tuples]
+        spliced_edited = _splice_unverified_row_markers(output.text or "", edited_unbound_tuples)
+        edited_engine = fallback_src["engine"] or (
+            output.engine if fallback_src["is_selected"] else "unknown"
+        )
+        edited_detail = _build_detail(edited_bound, edited_total, edited_share, edited_region)
+        if edited_measured and edited_clears is False:
+            edited_detail += (
+                f" [edited_saved_body; clears=False; {len(edited_extra)} extra numbers]"
+            )
+        elif edited_measured:
+            edited_detail += " [edited_saved_body]"
+        else:
+            edited_detail += " [edited_saved_body; joint_unmeasured]"
+        edited_ev_data = {
+            "bound": edited_bound,
+            "total": edited_total,
+            "extra_numbers": edited_extra,
+            "skipped_native_rows": edited_skipped,
+            "unbound_rows": edited_unbound,
+            "header_lines": edited_headers,
+            "corroboration_region": edited_region,
+            "region_coverage_share": None,
+            "tables_sha256": saved_digest,
+            "table_block_sha256s": list(saved_blocks),
+            "edited_saved_body": True,
+            "joint_measured": edited_measured,
+            "clears": edited_clears,
+        }
+        _append_row_corroboration_event_if_changed(
+            state,
+            page_num,
+            engine=edited_engine,
+            detail=edited_detail,
+            data=edited_ev_data,
+        )
+        edited_corrob = {
+            "engine": edited_engine,
+            "bound": edited_bound,
+            "total": edited_total,
+            "share": edited_share,
+            "extra_numbers": edited_extra,
+            "skipped_native_rows": edited_skipped,
+            "unbound_rows": edited_unbound,
+            "corroboration_region": edited_region,
+            "coverage_share": None,
+            "header_text": "\n".join(edited_headers),
+            "tables_sha256": saved_digest,
+            "table_block_sha256s": list(saved_blocks),
+            "edited_saved_body": True,
+            "joint_measured": edited_measured,
+            "clears": edited_clears,
+        }
+        keep_provider = bool(fallback_src["is_selected"])
+        return replace(
+            output,
+            text=spliced_edited,
+            status=PageStatus.WARNING if output.status is PageStatus.SUCCESS else output.status,
+            audit_passed=False,
+            failure_mode=(
+                FailureMode.HEADER_BINDING_UNVERIFIED
+                if output.failure_mode is FailureMode.NONE
+                else output.failure_mode
+            ),
+            table_corroboration=edited_corrob,
+            engine=edited_engine,
+            provider_id=output.provider_id if keep_provider else "",
+            provider_model=output.provider_model if keep_provider else "",
+            provider_backend=output.provider_backend if keep_provider else "",
+        )
+
+    # Re-measure any multi-table source when only a subset of its blocks shipped.
+    remapped_by_key: dict[tuple, dict] = {}
+    for src in unique_sources:
+        matched_indices = [
+            i for i, m in enumerate(block_matches) if m is not None and m["key"] == src["key"]
+        ]
+        matched_digests = tuple(saved_blocks[i] for i in matched_indices)
+        if src["blocks"] and matched_digests != src["blocks"]:
+            remapped_by_key[src["key"]] = _remeasure_subset(src, matched_indices)
+        else:
+            remapped_by_key[src["key"]] = src
+
+    unique_sources = [remapped_by_key[s["key"]] for s in unique_sources]
+    block_matches = [remapped_by_key[m["key"]] if m is not None else None for m in block_matches]
+
+    aligned_unbound: list[tuple[int, ...]] = []
+    for idx, (blk_digest, matched) in enumerate(zip(saved_blocks, block_matches)):
+        if matched is None:
+            aligned_unbound.append(())
+        elif blk_digest in matched["unbound_by_digest"]:
+            aligned_unbound.append(matched["unbound_by_digest"][blk_digest])
+        elif idx < len(matched["unbound_rows"]):
+            aligned_unbound.append(tuple(matched["unbound_rows"][idx]))
+        else:
+            aligned_unbound.append(())
+
+    has_selected_clean_block = any(
+        m is None and d in clean_selected_blocks for d, m in zip(saved_blocks, block_matches)
+    )
+    has_unmatched_block = any(
+        m is None and d not in clean_selected_blocks for d, m in zip(saved_blocks, block_matches)
+    )
+
+    def _resolve_shipped_attribution() -> tuple[str, str, str, str]:
+        """Compute ``(engine, provider_id, provider_model, provider_backend)``
+        for the table blocks actually shipping in ``saved_text``.
+
+        Never credits an unshipped selected candidate; preserves known
+        contributors and marks any unmatched block's author as ``unknown``
+        while clearing single-provider fields on composite/partial-unknown
+        outputs.
+        """
+        if len(unique_sources) == 1 and not has_selected_clean_block and not has_unmatched_block:
+            src0 = unique_sources[0]
+            if src0["is_selected"]:
+                return (
+                    output.engine,
+                    output.provider_id,
+                    output.provider_model,
+                    output.provider_backend,
+                )
+            restored = _restore_attribution(src0, set(saved_blocks))
+            if restored:
+                return (
+                    restored["engine"],
+                    restored["provider_id"],
+                    restored["provider_model"],
+                    restored["provider_backend"],
+                )
+            return ("unknown", "", "", "")
+
+        contributors: list[str] = []
+        for s in unique_sources:
+            eng = s["engine"]
+            if eng and eng not in contributors:
+                contributors.append(eng)
+        if has_selected_clean_block:
+            sel_eng = output.engine or ""
+            if sel_eng and sel_eng not in contributors:
+                contributors.append(sel_eng)
+        if has_unmatched_block:
+            contributors.append("unknown")
+        comp_engine = "+".join(contributors)
+        if comp_engine:
+            return (comp_engine, "", "", "")
+        return ("unknown", "", "", "")
+
+    ship_engine, ship_pid, ship_pmodel, ship_pbackend = _resolve_shipped_attribution()
+
+    if len(unique_sources) == 1:
+        spliced_text = _splice_unverified_row_markers(output.text or "", tuple(aligned_unbound))
+        src = unique_sources[0]
+        _append_row_corroboration_event_if_changed(
+            state,
+            page_num,
+            engine=src["engine"],
+            detail=src["detail"],
+            data=dict(src["event_data"]),
+        )
+        aligned_list = [list(u) for u in aligned_unbound]
+        attr_unchanged = (
+            ship_engine == output.engine
+            and ship_pid == output.provider_id
+            and ship_pmodel == output.provider_model
+            and ship_pbackend == output.provider_backend
+        )
+        if src["is_selected"] and not src["subsetted"]:
+            updated_tc = (
+                {**output.table_corroboration, "unbound_rows": aligned_list}
+                if output.table_corroboration is not None
+                and output.table_corroboration.get("unbound_rows") != aligned_list
+                else output.table_corroboration
+            )
+            if (
+                spliced_text == (output.text or "")
+                and updated_tc is output.table_corroboration
+                and attr_unchanged
+            ):
+                return output
+            return replace(
+                output,
+                text=spliced_text,
+                table_corroboration=updated_tc,
+                engine=ship_engine,
+                provider_id=ship_pid,
+                provider_model=ship_pmodel,
+                provider_backend=ship_pbackend,
+            )
+        corrob = {
+            "engine": src["engine"] or ship_engine,
+            "bound": src["bound"],
+            "total": src["total"],
+            "share": src["share"],
+            "extra_numbers": list(src["extra_numbers"]),
+            "skipped_native_rows": src["skipped_native_rows"],
+            "unbound_rows": aligned_list,
+            "corroboration_region": src["corroboration_region"],
+            "coverage_share": src["coverage_share"],
+            "header_text": "\n".join(src["header_lines"]),
+            "tables_sha256": src["tables_sha256"] or saved_digest,
+            "table_block_sha256s": list(src["blocks"]),
+        }
+        if src.get("edited_saved_body"):
+            corrob["edited_saved_body"] = True
+        if src.get("joint_measured") is not None:
+            corrob["joint_measured"] = src["joint_measured"]
+        if "clears" in src["event_data"]:
+            corrob["clears"] = src["event_data"]["clears"]
+        return replace(
+            output,
+            text=spliced_text,
+            status=PageStatus.WARNING if output.status is PageStatus.SUCCESS else output.status,
+            audit_passed=False,
+            failure_mode=(
+                FailureMode.HEADER_BINDING_UNVERIFIED
+                if output.failure_mode is FailureMode.NONE
+                else output.failure_mode
+            ),
+            table_corroboration=corrob,
+            engine=ship_engine,
+            provider_id=ship_pid,
+            provider_model=ship_pmodel,
+            provider_backend=ship_pbackend,
+        )
+
+    # Multiple separately corroborated sources present in the same saved page:
+    # keep each contributing source's observation, and measure the shipped
+    # corroborated tables JOINTLY against the admissible native layer so two
+    # readers cannot double-spend the same native numeric occurrences.
+    from collections import Counter
+
+    combined_engine = "+".join(dict.fromkeys(s["engine"] for s in unique_sources if s["engine"]))
+    combined_headers = [ln for s in unique_sources for ln in s["header_lines"]]
+    combined_region = (
+        "page"
+        if any(s["corroboration_region"] == "page" for s in unique_sources)
+        else unique_sources[0]["corroboration_region"]
+    )
+    matched_indices = [i for i, m in enumerate(block_matches) if m is not None]
+    matched_blocks = [saved_blocks[i] for i in matched_indices]
+
+    page = (getattr(state, "pages", None) or {}).get(page_num)
+    admissible_words = (
+        getattr(page, "native_words", None)
+        if (page is not None and layer_is_admissible_evidence(page))
+        else None
+    )
+
+    joint_measured = False
+    combined_clears: bool | None = None
+    if admissible_words:
+        from socr.tables.row_corroboration import corroborate_rows
+
+        bboxes = getattr(page, "detected_table_bboxes", None) or ()
+        region = _union_bbox(bboxes) if (combined_region == "bbox_union" and bboxes) else None
+        combined_region = "bbox_union" if region is not None else "page"
+        joint_md = "\n\n".join(saved_block_texts[i] for i in matched_indices)
+        rc = corroborate_rows(admissible_words, joint_md, region)
+        combined_bound = rc.bound
+        combined_total = rc.total
+        combined_share = rc.share
+        combined_extra = list(rc.extra_numbers)
+        combined_skipped = rc.skipped_native_rows
+        combined_clears = rc.clears
+        joint_measured = True
+        for pos, blk_idx in enumerate(matched_indices):
+            if pos < len(rc.unbound_rows):
+                aligned_unbound[blk_idx] = tuple(rc.unbound_rows[pos])
+    else:
+        prior_joint: dict | None = None
+        target_counter = Counter(matched_blocks)
+        for ev in reversed(getattr(state, "events", None) or ()):
+            if getattr(ev, "page_num", None) != page_num:
+                continue
+            if is_active_table_resolver(ev)[0]:
+                break
+            if getattr(ev, "kind", "") != "structure_class_row_corroborated":
+                continue
+            ev_data = getattr(ev, "data", None) or {}
+            if not (ev_data.get("combined") and ev_data.get("joint_measured")):
+                continue
+            if Counter(_event_blocks(ev_data)) == target_counter:
+                prior_joint = ev_data
+                break
+        if prior_joint is not None:
+            combined_bound = int(prior_joint.get("bound") or 0)
+            combined_total = int(prior_joint.get("total") or 0)
+            combined_share = (combined_bound / combined_total) if combined_total else None
+            combined_extra = list(prior_joint.get("extra_numbers") or ())
+            combined_skipped = int(prior_joint.get("skipped_native_rows") or 0)
+            combined_clears = prior_joint.get("clears")
+            combined_region = str(prior_joint.get("corroboration_region") or combined_region)
+            joint_measured = True
+        else:
+            # No admissible native layer and no prior joint measurement: never
+            # fabricate a summed joint row-bound count; preserve each source's
+            # observed excess numbers as a lower bound and mark joint unmeasured.
+            combined_bound = 0
+            combined_total = 0
+            combined_share = None
+            combined_extra = [num for s in unique_sources for num in s["extra_numbers"]]
+            combined_skipped = 0
+            combined_clears = None
+
+    spliced_text = _splice_unverified_row_markers(output.text or "", tuple(aligned_unbound))
+    combined_unbound = [list(u) for u in aligned_unbound]
+    combined_detail = _build_detail(combined_bound, combined_total, combined_share, combined_region)
+    if joint_measured and combined_clears is False:
+        combined_detail += f" [joint_clears=False; {len(combined_extra)} extra numbers]"
+    elif not joint_measured:
+        combined_detail += " [joint_unmeasured]"
+    combined_event_data = {
+        "bound": combined_bound,
+        "total": combined_total,
+        "extra_numbers": combined_extra,
+        "skipped_native_rows": combined_skipped,
+        "unbound_rows": combined_unbound,
+        "header_lines": combined_headers,
+        "corroboration_region": combined_region,
+        "region_coverage_share": None,
+        "tables_sha256": saved_digest,
+        "table_block_sha256s": matched_blocks,
+        "combined": True,
+        "joint_measured": joint_measured,
+        "clears": combined_clears,
+        "contributing_sources": [_atomic_snapshot(s) for s in unique_sources],
+    }
+    _append_row_corroboration_event_if_changed(
+        state,
+        page_num,
+        engine=combined_engine,
+        detail=combined_detail,
+        data=combined_event_data,
+    )
+    combined_corrob = {
+        "engine": combined_engine or ship_engine,
+        "bound": combined_bound,
+        "total": combined_total,
+        "share": combined_share,
+        "extra_numbers": combined_extra,
+        "skipped_native_rows": combined_skipped,
+        "unbound_rows": combined_unbound,
+        "corroboration_region": combined_region,
+        "coverage_share": None,
+        "header_text": "\n".join(combined_headers),
+        "tables_sha256": saved_digest,
+        "table_block_sha256s": matched_blocks,
+        "joint_measured": joint_measured,
+        "clears": combined_clears,
+    }
+    return replace(
+        output,
+        text=spliced_text,
+        status=PageStatus.WARNING if output.status is PageStatus.SUCCESS else output.status,
+        audit_passed=False,
+        failure_mode=(
+            FailureMode.HEADER_BINDING_UNVERIFIED
+            if output.failure_mode is FailureMode.NONE
+            else output.failure_mode
+        ),
+        table_corroboration=combined_corrob,
+        engine=ship_engine,
+        provider_id=ship_pid,
+        provider_model=ship_pmodel,
+        provider_backend=ship_pbackend,
+    )
+
+
 def _apply_row_corroboration_disclosure(
-    state, page_num: int, grid_winner, corroboration, region_kind: str, coverage_share: float | None
+    state,
+    page_num: int,
+    grid_winner,
+    corroboration,
+    region_kind: str,
+    coverage_share: float | None,
+    *,
+    emit_event: bool = True,
 ):
     """TICKET-A1b (#634): the visible half of the row-corroboration fallback.
 
@@ -1238,34 +2321,44 @@ def _apply_row_corroboration_disclosure(
     coverage ratio, recorded so a partial detected bbox that forced a
     page-wide fallback is visible in the sidecar, never silent.
     """
-    from socr.core.audit_log import AuditEvent
-
     text = grid_winner.text or ""
     spliced = _splice_unverified_row_markers(text, corroboration.unbound_rows)
     header_lines = [line for layout in _table_block_layout(text) for line in layout["header_lines"]]
     share = corroboration.share
+    engine = grid_winner.engine or ""
     detail = (
         f"row corroboration kept this candidate over the structure-class floor: "
         f"{corroboration.bound}/{corroboration.total} rows bound"
         + (f" (share {share:.3f})" if share is not None else "")
         + f" [corroboration_region={region_kind}]"
     )
-    state.events.append(
-        AuditEvent(
-            page_num=page_num,
-            kind="structure_class_row_corroborated",
-            engine=grid_winner.engine or "",
+    block_digests = _corroborated_table_block_digests(text)
+    per_block = _per_block_corroboration_evidence(state, page_num, text, region_kind)
+    data = {
+        "bound": corroboration.bound,
+        "total": corroboration.total,
+        "extra_numbers": list(corroboration.extra_numbers),
+        "skipped_native_rows": corroboration.skipped_native_rows,
+        "unbound_rows": [list(idxs) for idxs in corroboration.unbound_rows],
+        "header_lines": header_lines,
+        "corroboration_region": region_kind,
+        "region_coverage_share": coverage_share,
+        "tables_sha256": _corroborated_tables_digest(text),
+        "table_block_sha256s": list(block_digests),
+        "provider_id": getattr(grid_winner, "provider_id", "") or "",
+        "provider_model": getattr(grid_winner, "provider_model", "") or "",
+        "provider_backend": getattr(grid_winner, "provider_backend", "") or "",
+    }
+    if per_block:
+        data["per_block_evidence"] = per_block
+    if emit_event:
+        _append_row_corroboration_event_if_changed(
+            state,
+            page_num,
+            engine=engine,
             detail=detail,
-            data={
-                "bound": corroboration.bound,
-                "total": corroboration.total,
-                "unbound_rows": [list(idxs) for idxs in corroboration.unbound_rows],
-                "header_lines": header_lines,
-                "corroboration_region": region_kind,
-                "region_coverage_share": coverage_share,
-            },
+            data=data,
         )
-    )
     if spliced == text:
         return grid_winner
     return replace(grid_winner, text=spliced)
