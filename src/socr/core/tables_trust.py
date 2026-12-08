@@ -454,14 +454,18 @@ class PageTrust:
     reasons: list[str] = field(default_factory=list)
     details: list[str] = field(default_factory=list)
     patch_eligible: bool = False
+    row_corroboration_failed: bool = False
 
     def to_dict(self) -> dict:
-        return {
+        out = {
             "flagged": True,
             "reasons": sorted(set(self.reasons)),
             "patch_eligible": self.patch_eligible,
             "details": self.details,
         }
+        if self.row_corroboration_failed:
+            out["row_corroboration_failed"] = True
+        return out
 
 
 @dataclass
@@ -514,6 +518,11 @@ class TablesTrust:
             ),
             "pages": {str(num): self.pages[num].to_dict() for num in self.untrusted_pages},
         }
+        corrob_failed_pages = sorted(
+            num for num, page in self.pages.items() if page.row_corroboration_failed
+        )
+        if corrob_failed_pages:
+            payload["row_corroboration_failed_pages"] = corrob_failed_pages
         if self.advisory_native_cell_pages:
             payload["native_cell_advisory"] = {
                 "note": (
@@ -661,17 +670,15 @@ def build_tables_trust(
             resolved_page_last_idx[page_num] = idx
     trust.resolved_pages = sorted(resolved_page_last_idx)
 
-    # Latest ``structure_class_row_corroborated`` observation per page (overall
-    # and within the post-resolver epoch) so genuine A -> B transitions keep
-    # their history in ``audit_log.json`` while ``tables_trust.json`` counts
-    # only the latest active corroboration once.
-    last_row_corrob_idx: dict[int, int] = {}
+    # Latest post-resolver ``structure_class_row_corroborated`` observation per
+    # page so genuine A -> B transitions keep their history in ``audit_log.json``
+    # while ``tables_trust.json`` counts only the latest active corroboration
+    # once and never re-enables a pre-resolver corroboration event.
     last_active_row_corrob_idx: dict[int, int] = {}
     for idx, event in enumerate(events):
         if getattr(event, "kind", "") != "structure_class_row_corroborated":
             continue
         page_num = getattr(event, "page_num", 0)
-        last_row_corrob_idx[page_num] = idx
         if idx >= resolved_page_last_idx.get(page_num, -1):
             last_active_row_corrob_idx[page_num] = idx
 
@@ -727,33 +734,20 @@ def build_tables_trust(
                 continue
         elif kind == "structure_class_row_corroborated":
             if isinstance(row_corroborated_pages, Mapping):
-                if page_num in row_corroborated_pages:
-                    if not row_corroborated_pages[page_num]:
-                        continue
-                    if idx != last_row_corrob_idx.get(page_num, -1):
-                        continue
-                else:
-                    # Winner unavailable (e.g. missing sidecar on offline
-                    # refinalize): fall back to chronological history.
-                    if idx < resolved_page_last_idx.get(page_num, -1):
-                        continue
-                    if idx != last_active_row_corrob_idx.get(page_num, -1):
-                        continue
+                # Known pages reconcile against final guarded winner (``False``
+                # retires floor/verified winners while keeping floor distrust);
+                # unknown/missing-sidecar pages fall back to history. Every
+                # branch enforces chronological post-resolver order so a stale
+                # sidecar never re-enables a pre-resolver corroboration event.
+                if page_num in row_corroborated_pages and not row_corroborated_pages[page_num]:
+                    continue
             elif row_corroborated_pages is not None:
-                # Reconcile against the final guarded winner: a page later
-                # replaced by a fail-closed floor (e.g. TABLE_WITHHELD or
-                # TABLE_EMISSION_INVALID) keeps its floor's own distrust reason
-                # rather than claiming a corroborated table, while a page that
-                # still ships corroborated counts only its latest observation.
                 if page_num not in row_corroborated_pages:
                     continue
-                if idx != last_row_corrob_idx.get(page_num, -1):
-                    continue
-            else:
-                if idx < resolved_page_last_idx.get(page_num, -1):
-                    continue
-                if idx != last_active_row_corrob_idx.get(page_num, -1):
-                    continue
+            if idx < resolved_page_last_idx.get(page_num, -1):
+                continue
+            if idx != last_active_row_corrob_idx.get(page_num, -1):
+                continue
         else:
             if idx < resolved_page_last_idx.get(page_num, -1):
                 continue
@@ -777,6 +771,8 @@ def build_tables_trust(
 
         if data.get("note") == PATCH_ELIGIBLE_NOTE and not advisory_only:
             page.patch_eligible = True
+        if kind == "structure_class_row_corroborated" and data.get("clears") is False:
+            page.row_corroboration_failed = True
 
     return trust
 

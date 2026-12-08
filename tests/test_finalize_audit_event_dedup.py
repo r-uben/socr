@@ -658,8 +658,18 @@ def test_saved_body_override_preserves_corroboration_for_a_and_clears_for_unrela
     assert 1 in trust_1.pages
     assert trust_1.counts_by_kind().get("structure_class_row_corroborated") == 1
 
-    # Direction 2: selection picks corroborated A -> saved_body substitutes unrelated B.
+    # Direction 2: selection picks corroborated A -> saved_body substitutes
+    # clean grid B backed by an audited clean attempt (or whole-page resolver).
     state2 = _row_corroborated_state(tmp_path, text=RAGGED_GOOD_MD)
+    clean_b2 = PageOutput(
+        page_num=1,
+        text=COMPLETE_MD,
+        status=PageStatus.SUCCESS,
+        engine="gemini",
+        audit_passed=True,
+        confidence=0.95,
+    )
+    state2.pages[1].attempts.append(clean_b2)
     recs_b_over_a = finalized_page_records(state2, saved_body=f"## Page 1\n\n{COMPLETE_MD}")
     assert recs_b_over_a[0].output.table_corroboration is None
 
@@ -1462,6 +1472,14 @@ def test_saved_body_with_two_separately_corroborated_tables_keeps_both_warnings(
     assert rec_both_c.output.provider_id == ""
     assert rec_both_c.output.provider_model == ""
     assert rec_both_c.output.provider_backend == ""
+    # Failed joint corroboration surfaces distinctly in tables_trust.json.
+    trust_both = build_tables_trust(
+        "doc.pdf",
+        state.events,
+        row_corroborated_pages={1: True},
+    ).to_dict()
+    assert trust_both["row_corroboration_failed_pages"] == [1]
+    assert trust_both["pages"]["1"]["row_corroboration_failed"] is True
 
 
 def test_saved_body_reattachment_keeps_provider_attribution_consistent(
@@ -2118,3 +2136,188 @@ def test_two_of_three_table_subset_without_native_words_keeps_per_block_extras(
     assert tc_one["bound"] == 19
     assert tc_one["total"] == 20
     assert tc_one["extra_numbers"] == ["999.9"]
+
+
+def test_edited_saved_body_corroborated_table_fails_closed_and_stays_in_trust(
+    tmp_path: Path,
+) -> None:
+    """PR #1471 review (blocking P0): editing even ONE numeric cell of a
+    corroborated table in ``saved_body`` (point repair, patch, re-padded pipes)
+    misses exact block sha256 digests and MUST NOT clear ``table_corroboration``
+    or drop the page out of ``tables_trust.json``."""
+    from socr.core.tables_trust import row_corroborated_pages_from_records
+
+    state = _row_corroborated_state(tmp_path, text=RAGGED_GOOD_MD)
+    edited_md = RAGGED_GOOD_MD.replace("| 2019 | 110.0 | 210.0 |", "| 2019 |  111.0  | 210.0 |")
+    saved_edited = f"## Page 1\n\n{edited_md}"
+
+    # (a) With admissible native_words: re-measures edited grid, marks unbound
+    # row, records extra_numbers=['111.0'] and clears=False, keeps page in trust
+    # with row_corroboration_failed=True, and stays idempotent on repeat calls.
+    recs1 = finalized_page_records(state, saved_body=saved_edited)
+    recs2 = finalized_page_records(state, saved_body=saved_edited)
+    out = recs1[0].output
+    assert out.table_corroboration is not None
+    assert out.table_corroboration["edited_saved_body"] is True
+    assert out.table_corroboration["clears"] is False
+    assert "111.0" in out.table_corroboration["extra_numbers"]
+    assert any(
+        "111.0" in ln and "<!-- row unverified -->" in ln for ln in (out.text or "").splitlines()
+    )
+    assert out.audit_passed is False
+    assert out.status is PageStatus.WARNING
+    assert out.failure_mode is FailureMode.HEADER_BINDING_UNVERIFIED
+    evs = [ev for ev in state.events if ev.kind == "structure_class_row_corroborated"]
+    assert len(evs) == 1
+    assert recs2[0].output.table_corroboration == out.table_corroboration
+
+    trust = build_tables_trust(
+        "doc.pdf",
+        state.events,
+        row_corroborated_pages=row_corroborated_pages_from_records(recs1),
+    )
+    assert 1 in trust.pages
+    assert trust.counts_by_kind().get("structure_class_row_corroborated") == 1
+    trust_dict = trust.to_dict()
+    assert trust_dict["row_corroboration_failed_pages"] == [1]
+    assert trust_dict["pages"]["1"]["row_corroboration_failed"] is True
+
+    # (b) Even when native_words is absent (resume) and a clean candidate B won
+    # selection while corroborated A is active in the epoch, shipping edited A'
+    # fails closed and never credits Clean B.
+    state_no_words = _row_corroborated_state(tmp_path, text=RAGGED_GOOD_MD)
+    finalized_page_record(state_no_words, 1)
+    clean_b = PageOutput(
+        page_num=1,
+        text=COMPLETE_MD,
+        status=PageStatus.SUCCESS,
+        engine="gemini",
+        provider_id="gemini-pro",
+        provider_model="gemini-2.5-pro",
+        provider_backend="gemini-api",
+        audit_passed=True,
+    )
+    state_no_words.pages[1].attempts.append(clean_b)
+    state_no_words.pages[1].best_output = clean_b
+    state_no_words.pages[1].native_words = []
+    recs_nw = finalized_page_records(state_no_words, saved_body=saved_edited)
+    out_nw = recs_nw[0].output
+    assert out_nw.table_corroboration is not None
+    assert out_nw.table_corroboration["edited_saved_body"] is True
+    assert out_nw.table_corroboration["joint_measured"] is False
+    assert out_nw.engine == "qwen"
+    assert out_nw.provider_id == ""
+    trust_nw = build_tables_trust(
+        "doc.pdf",
+        state_no_words.events,
+        row_corroborated_pages=row_corroborated_pages_from_records(recs_nw),
+    )
+    assert 1 in trust_nw.pages
+
+
+def test_legacy_empty_fingerprint_corroboration_and_pre_resolver_guards(
+    tmp_path: Path,
+) -> None:
+    """PR #1471 review (cubic P1/P2 + gitty medium):
+    1. Legacy empty-fingerprint ``table_corroboration`` does NOT wildcard onto
+       a clean replacement table in ``saved_body``.
+    2. ``_find_event_for_block`` stops at the latest active whole-page resolver
+       and never resurrects pre-resolver corroboration.
+    3. ``build_tables_trust`` with ``Mapping[int, bool]`` enforces post-resolver
+       chronology so a stale ``{1: True}`` sidecar cannot re-enable a
+       pre-resolver corroboration event.
+    4. Passing corroboration omits ``row_corroboration_failed_pages`` from
+       ``tables_trust.json``; failed joint corroboration surfaces it."""
+    from socr.core.tables_trust import TABLE_TWO_READER_VERIFIED_KIND
+
+    # (1) Legacy empty-fingerprint table_corroboration + clean replacement.
+    state_legacy = _row_corroborated_state(tmp_path, text=RAGGED_GOOD_MD)
+    legacy_att = state_legacy.pages[1].attempts[0]
+    legacy_att.table_corroboration = {"engine": "qwen", "bound": 3, "total": 3}
+    clean_rep = PageOutput(
+        page_num=1,
+        text=COMPLETE_MD,
+        status=PageStatus.SUCCESS,
+        engine="gemini",
+        audit_passed=True,
+    )
+    state_legacy.pages[1].attempts.append(clean_rep)
+    rec_legacy = finalized_page_records(state_legacy, saved_body=f"## Page 1\n\n{COMPLETE_MD}")[0]
+    assert rec_legacy.output.table_corroboration is None
+    assert rec_legacy.output.failure_mode is not FailureMode.HEADER_BINDING_UNVERIFIED
+
+    # (2) Pre-resolver corroboration never resurrected after active page resolver.
+    state_res = _row_corroborated_state(tmp_path, text=RAGGED_GOOD_MD)
+    finalized_page_record(state_res, 1)
+    state_res.events.append(
+        AuditEvent(
+            page_num=1,
+            kind=TABLE_TWO_READER_VERIFIED_KIND,
+            engine="qwen+gemini",
+            detail="two readers agreed",
+            data={"dissenting_readers": []},
+        )
+    )
+    clean_after = PageOutput(
+        page_num=1,
+        text=COMPLETE_MD,
+        status=PageStatus.SUCCESS,
+        engine="gemini",
+        audit_passed=True,
+    )
+    state_res.pages[1].attempts = [clean_after]
+    state_res.pages[1].best_output = clean_after
+    rec_after = finalized_page_records(state_res, saved_body=f"## Page 1\n\n{RAGGED_GOOD_MD}")[0]
+    assert rec_after.output.table_corroboration is None
+    assert rec_after.output.audit_passed is True
+
+    # (3) Mapping branch in build_tables_trust rejects pre-resolver corroboration
+    # even when a stale sidecar mapping reports {1: True}.
+    trust_stale_map = build_tables_trust(
+        "doc.pdf",
+        state_res.events,
+        row_corroborated_pages={1: True},
+    )
+    assert 1 not in trust_stale_map.pages
+
+    # (4) Normal passing corroboration omits row_corroboration_failed_pages.
+    state_pass = _row_corroborated_state(tmp_path, text=RAGGED_GOOD_MD)
+    finalized_page_record(state_pass, 1)
+    trust_pass = build_tables_trust("doc.pdf", state_pass.events).to_dict()
+    assert "row_corroboration_failed_pages" not in trust_pass
+    assert "row_corroboration_failed" not in trust_pass["pages"]["1"]
+
+
+def test_failed_final_body_validation_falls_back_to_chronological_trust(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """PR #1471 review (cubic P1, orchestrator.py:11789): when ``has_text`` is
+    True and final-body split validation fails (``final_records is None``),
+    ``_phase_assemble`` must pass ``records=None`` (not ``pre_records``) so
+    ``tables_trust.json`` retains chronological audit distrust fail-closed."""
+    state = _row_corroborated_state(tmp_path, text=RAGGED_GOOD_MD)
+    # Record a corroboration event, then make pre_records select a clean candidate
+    # so pre_records would retire distrust if erroneously passed on failed final body.
+    finalized_page_record(state, 1)
+    clean_b = PageOutput(
+        page_num=1,
+        text=COMPLETE_MD,
+        status=PageStatus.SUCCESS,
+        engine="gemini",
+        audit_passed=True,
+        judge_outcome="completed",
+    )
+    state.pages[1].attempts.append(clean_b)
+    state.pages[1].best_output = clean_b
+
+    out_dir = tmp_path / "out"
+    pipeline = _make_pipeline(monkeypatch)
+    # Force final-body split mismatch (0 bodies != 1 page) -> final_records is None.
+    monkeypatch.setattr("ocr_output_contract.split_native_pages", lambda _text: [])
+
+    pipeline._phase_assemble(state, out_dir)
+    doc_dir = out_dir / state.handle.stem
+    trust = json.loads((doc_dir / "tables_trust.json").read_text())
+    assert 1 in trust["untrusted_pages"]
+    assert trust["counts_by_kind"].get("structure_class_row_corroborated") == 1

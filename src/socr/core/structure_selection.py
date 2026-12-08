@@ -1268,6 +1268,7 @@ def _corroborated_table_block_digests(text: str) -> tuple[str, ...]:
     identity, while binding per block so adding another table cannot erase an
     earlier block's corroboration warning.
     """
+    from socr.core.tables_trust import is_active_table_resolver
     from socr.tables.reconcile import find_table_blocks
 
     raw = text or ""
@@ -1305,6 +1306,7 @@ def _per_block_corroboration_evidence(
     Returns ``{}`` for single-table readings (already exact at source level) or
     when the page has no admissible text layer.
     """
+    from socr.core.tables_trust import is_active_table_resolver
     from socr.tables.reconcile import find_table_blocks
 
     raw = text or ""
@@ -1405,6 +1407,7 @@ def _reconcile_saved_body_corroboration(
     per-block markers, subset measurements, ``extra_numbers``, and provider
     attribution consistent.
     """
+    from socr.core.tables_trust import is_active_table_resolver
     from socr.tables.reconcile import find_table_blocks
 
     saved_raw = saved_text or ""
@@ -1562,6 +1565,9 @@ def _reconcile_saved_body_corroboration(
             clean_data["provider_id"] = provider_id
             clean_data["provider_model"] = provider_model
             clean_data["provider_backend"] = provider_backend
+        for opt_key in ("clears", "edited_saved_body", "joint_measured"):
+            if opt_key in ev_data:
+                clean_data[opt_key] = ev_data[opt_key]
         resolved_detail = detail or _build_detail(bound, total, share, region_kind)
         return {
             "key": ("event", engine, blocks, resolved_detail),
@@ -1588,12 +1594,17 @@ def _reconcile_saved_body_corroboration(
             "header_lines": header_lines,
             "detail": resolved_detail,
             "event_data": clean_data,
+            "clears": ev_data.get("clears"),
+            "edited_saved_body": bool(ev_data.get("edited_saved_body", False)),
+            "joint_measured": ev_data.get("joint_measured"),
         }
 
     def _find_event_for_block(blk_digest: str) -> dict | None:
         for ev in reversed(getattr(state, "events", None) or ()):
             if getattr(ev, "page_num", None) != page_num:
                 continue
+            if is_active_table_resolver(ev)[0]:
+                break
             if getattr(ev, "kind", "") != "structure_class_row_corroborated":
                 continue
             ev_data = getattr(ev, "data", None) or {}
@@ -1619,6 +1630,32 @@ def _reconcile_saved_body_corroboration(
                     str(getattr(ev, "detail", "") or ""),
                 )
         return None
+
+    def _latest_epoch_corrob_event() -> dict | None:
+        for ev in reversed(getattr(state, "events", None) or ()):
+            if getattr(ev, "page_num", None) != page_num:
+                continue
+            if is_active_table_resolver(ev)[0]:
+                break
+            if getattr(ev, "kind", "") != "structure_class_row_corroborated":
+                continue
+            ev_data = getattr(ev, "data", None) or {}
+            return _source_from_snapshot(
+                ev_data,
+                str(getattr(ev, "engine", "") or ""),
+                str(getattr(ev, "detail", "") or ""),
+            )
+        return None
+
+    def _page_resolved_since_corrob() -> bool:
+        for ev in reversed(getattr(state, "events", None) or ()):
+            if getattr(ev, "page_num", None) != page_num:
+                continue
+            if is_active_table_resolver(ev)[0]:
+                return True
+            if getattr(ev, "kind", "") == "structure_class_row_corroborated":
+                return False
+        return False
 
     def _remeasure_subset(src: dict, matched_indices: list[int]) -> dict:
         """Recompute evidence for the shipped subset of a multi-table source.
@@ -1785,7 +1822,17 @@ def _reconcile_saved_body_corroboration(
         if output.table_corroboration is not None
         else None
     )
+    page_obj = (getattr(state, "pages", None) or {}).get(page_num)
     clean_selected_blocks = set(selected_blocks) if selected_src is None else set()
+    clean_candidate_blocks = set(clean_selected_blocks)
+    for att in getattr(page_obj, "attempts", None) or ():
+        if (
+            getattr(att, "audit_passed", False)
+            and getattr(att, "table_corroboration", None) is None
+        ):
+            clean_candidate_blocks.update(
+                _corroborated_table_block_digests(getattr(att, "text", "") or "")
+            )
 
     block_matches: list[dict | None] = []
     unique_sources: list[dict] = []
@@ -1798,7 +1845,16 @@ def _reconcile_saved_body_corroboration(
         matched: dict | None = None
         if selected_src is not None and (
             blk_digest in selected_src["block_set"]
-            or (not selected_src["blocks"] and selected_src["tables_sha256"] in ("", saved_digest))
+            or (
+                not selected_src["blocks"]
+                and (
+                    (
+                        bool(selected_src["tables_sha256"])
+                        and selected_src["tables_sha256"] == saved_digest
+                    )
+                    or (not selected_src["tables_sha256"] and blk_digest in selected_blocks)
+                )
+            )
         ):
             matched = selected_src
         else:
@@ -1809,9 +1865,134 @@ def _reconcile_saved_body_corroboration(
             unique_sources.append(matched)
 
     if not unique_sources:
-        if output.table_corroboration is not None:
+        # Clear corroboration ONLY when no table blocks ship, every shipped
+        # table matches an audited clean candidate, or a whole-page resolver
+        # cleared an earlier corroborated selection. When an edited corroborated
+        # table misses exact digests (e.g. 1 cell edited by point repair or
+        # re-padded pipes), fail closed by re-measuring against admissible
+        # native_words or retaining unmeasured distrust.
+        if not saved_blocks or all(d in clean_candidate_blocks for d in saved_blocks):
+            if output.table_corroboration is not None:
+                return replace(output, table_corroboration=None)
+            return output
+        fallback_src = selected_src if selected_src is not None else _latest_epoch_corrob_event()
+        if fallback_src is None:
+            return output
+        if (
+            selected_src is not None
+            and _page_resolved_since_corrob()
+            and set(saved_blocks) != set(selected_blocks)
+        ):
             return replace(output, table_corroboration=None)
-        return output
+
+        admissible_words = (
+            getattr(page_obj, "native_words", None)
+            if (page_obj is not None and layer_is_admissible_evidence(page_obj))
+            else None
+        )
+        edited_region = fallback_src["corroboration_region"] or "page"
+        edited_md = "\n\n".join(saved_block_texts)
+        edited_headers = [
+            line for layout in _table_block_layout(edited_md) for line in layout["header_lines"]
+        ]
+        edited_clears: bool | None = None
+        edited_measured = False
+        if admissible_words:
+            from socr.tables.row_corroboration import corroborate_rows
+
+            bboxes = getattr(page_obj, "detected_table_bboxes", None) or ()
+            region = _union_bbox(bboxes) if (edited_region == "bbox_union" and bboxes) else None
+            edited_region = "bbox_union" if region is not None else "page"
+            rc = corroborate_rows(admissible_words, edited_md, region)
+            edited_bound = rc.bound
+            edited_total = rc.total
+            edited_share = rc.share
+            edited_extra = list(rc.extra_numbers)
+            edited_skipped = rc.skipped_native_rows
+            edited_clears = rc.clears
+            edited_measured = True
+            edited_unbound_tuples = tuple(
+                tuple(rc.unbound_rows[i]) if i < len(rc.unbound_rows) else ()
+                for i in range(len(saved_blocks))
+            )
+        else:
+            edited_bound = 0
+            edited_total = 0
+            edited_share = None
+            edited_extra = list(fallback_src["extra_numbers"])
+            edited_skipped = 0
+            edited_unbound_tuples = tuple(() for _ in saved_blocks)
+
+        edited_unbound = [list(u) for u in edited_unbound_tuples]
+        spliced_edited = _splice_unverified_row_markers(output.text or "", edited_unbound_tuples)
+        edited_engine = fallback_src["engine"] or (
+            output.engine if fallback_src["is_selected"] else "unknown"
+        )
+        edited_detail = _build_detail(edited_bound, edited_total, edited_share, edited_region)
+        if edited_measured and edited_clears is False:
+            edited_detail += (
+                f" [edited_saved_body; clears=False; {len(edited_extra)} extra numbers]"
+            )
+        elif edited_measured:
+            edited_detail += " [edited_saved_body]"
+        else:
+            edited_detail += " [edited_saved_body; joint_unmeasured]"
+        edited_ev_data = {
+            "bound": edited_bound,
+            "total": edited_total,
+            "extra_numbers": edited_extra,
+            "skipped_native_rows": edited_skipped,
+            "unbound_rows": edited_unbound,
+            "header_lines": edited_headers,
+            "corroboration_region": edited_region,
+            "region_coverage_share": None,
+            "tables_sha256": saved_digest,
+            "table_block_sha256s": list(saved_blocks),
+            "edited_saved_body": True,
+            "joint_measured": edited_measured,
+            "clears": edited_clears,
+        }
+        _append_row_corroboration_event_if_changed(
+            state,
+            page_num,
+            engine=edited_engine,
+            detail=edited_detail,
+            data=edited_ev_data,
+        )
+        edited_corrob = {
+            "engine": edited_engine,
+            "bound": edited_bound,
+            "total": edited_total,
+            "share": edited_share,
+            "extra_numbers": edited_extra,
+            "skipped_native_rows": edited_skipped,
+            "unbound_rows": edited_unbound,
+            "corroboration_region": edited_region,
+            "coverage_share": None,
+            "header_text": "\n".join(edited_headers),
+            "tables_sha256": saved_digest,
+            "table_block_sha256s": list(saved_blocks),
+            "edited_saved_body": True,
+            "joint_measured": edited_measured,
+            "clears": edited_clears,
+        }
+        keep_provider = bool(fallback_src["is_selected"])
+        return replace(
+            output,
+            text=spliced_edited,
+            status=PageStatus.WARNING if output.status is PageStatus.SUCCESS else output.status,
+            audit_passed=False,
+            failure_mode=(
+                FailureMode.HEADER_BINDING_UNVERIFIED
+                if output.failure_mode is FailureMode.NONE
+                else output.failure_mode
+            ),
+            table_corroboration=edited_corrob,
+            engine=edited_engine,
+            provider_id=output.provider_id if keep_provider else "",
+            provider_model=output.provider_model if keep_provider else "",
+            provider_backend=output.provider_backend if keep_provider else "",
+        )
 
     # Re-measure any multi-table source when only a subset of its blocks shipped.
     remapped_by_key: dict[tuple, dict] = {}
@@ -1945,6 +2126,12 @@ def _reconcile_saved_body_corroboration(
             "tables_sha256": src["tables_sha256"] or saved_digest,
             "table_block_sha256s": list(src["blocks"]),
         }
+        if src.get("edited_saved_body"):
+            corrob["edited_saved_body"] = True
+        if src.get("joint_measured") is not None:
+            corrob["joint_measured"] = src["joint_measured"]
+        if "clears" in src["event_data"]:
+            corrob["clears"] = src["event_data"]["clears"]
         return replace(
             output,
             text=spliced_text,
@@ -2011,6 +2198,8 @@ def _reconcile_saved_body_corroboration(
         for ev in reversed(getattr(state, "events", None) or ()):
             if getattr(ev, "page_num", None) != page_num:
                 continue
+            if is_active_table_resolver(ev)[0]:
+                break
             if getattr(ev, "kind", "") != "structure_class_row_corroborated":
                 continue
             ev_data = getattr(ev, "data", None) or {}

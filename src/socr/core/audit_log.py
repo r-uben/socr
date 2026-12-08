@@ -193,11 +193,13 @@ def build_run_audit(state) -> RunAudit:
     source_events: list[AuditEvent] = list(getattr(state, "events", []))
     page_epoch: dict[int, int] = {}
     tagged: list[tuple[tuple[int, int, int, int], AuditEvent]] = []
-    # Preserve per-page chronology across active table-trust resolvers: events
-    # before a resolver sort by phase rank within that epoch, the resolver
-    # closes the epoch, and events after it land in the next epoch so a lower
-    # rank (e.g. rank 6) emitted AFTER a rank-9 resolver is never sorted before
-    # it and falsely cleared by ``build_tables_trust``.
+    # Preserve per-page chronology across active table-trust resolvers (both
+    # whole-page and per-table, since a per-table distrust event emitted after a
+    # per-table resolver must stay ordered after it, while page-scoped dedup
+    # only resets on whole-page resolvers): events before a resolver sort by
+    # phase rank within that epoch, the resolver closes the epoch, and events
+    # after it land in the next epoch so a lower rank (e.g. rank 6) emitted
+    # AFTER a rank-9 resolver is never sorted before it and falsely cleared.
     for ev in source_events:
         ep = page_epoch.get(ev.page_num, 0)
         resolves_page, resolves_table = is_active_table_resolver(ev)

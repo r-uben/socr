@@ -759,7 +759,7 @@
       "UnifiedPipeline._paid_reading_after_table_withhold": "function:3555e4c5f4659a17ffa0b8a11163eb13c50b3068a7d6c19b3babc8077ed13266",
       "UnifiedPipeline._phase_agentic": "function:305123e3754d7f9c409b8d4f2c1fe7b20cf1a095e4cd33b22ffc0e4906d9dedf",
       "UnifiedPipeline._phase_analyze": "function:217e34943e98e7926a69b8d2c7288b2e755f6b52630b31fb2e99bec3419fe79a",
-      "UnifiedPipeline._phase_assemble": "function:faa800d04d855f22112c3460b4e3ba8629649c3562160789bee3aab525911945",
+      "UnifiedPipeline._phase_assemble": "function:5ca189c36bc1f7a99f22be2c45fd95f1133771576710d125d4be80ac06a98c51",
       "UnifiedPipeline._place_recovery": "function:a20caa8f110e300fcae88e40fb77adc5d5edb3360eb69be8241ebdc77fb589b9",
       "UnifiedPipeline._plan_native_table_first": "function:3fac1c22607834e4e8b95fcc96618852a70d6567df0d433fc60e5ad3bb42f186",
       "UnifiedPipeline._plan_rotated_native_table": "function:a91e4bd404482d79da2ee106f567986849d432012e986d28c6641b3a67976f39",

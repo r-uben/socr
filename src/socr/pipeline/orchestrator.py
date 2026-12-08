@@ -11786,33 +11786,42 @@ class UnifiedPipeline(
 
         # Durable per-run audit log of notable events (RECITATION escalations,
         # judge rejections, dual-pass patches). Always written; never fatal.
-        _audit_records = final_records if final_records is not None else pre_records
+        # When ``has_text`` is True and final-body validation failed
+        # (``final_records is None``), pass ``None`` instead of ``pre_records``
+        # so trust falls back to chronological audit history and retains
+        # distrust fail-closed until a rerun produces validated final records.
+        _audit_records = final_records if has_text else pre_records
         audit_ok = self._write_audit_log(state, doc_dir, records=_audit_records) is not False
         # Re-sync metadata's trust note with the exact post-audit trust result
         # (including late final-body emission failures and derived distrust such
         # as ``structure_floor_overrode_ladder``) before ``_write_metadata``.
         _final_trust_note = self._tables_trust_note(state, _audit_records)
         if _final_trust_note != _trust_note:
-            if _trust_note and final_result.error:
-                if final_result.error == _trust_note:
-                    final_result.error = _final_trust_note
-                elif f"; {_trust_note}" in final_result.error:
-                    final_result.error = final_result.error.replace(
-                        f"; {_trust_note}",
-                        f"; {_final_trust_note}" if _final_trust_note else "",
-                        1,
-                    )
-                elif final_result.error.startswith(f"{_trust_note}; "):
-                    _rest = final_result.error[len(_trust_note) + 2 :]
-                    final_result.error = (
-                        f"{_final_trust_note}; {_rest}" if _final_trust_note else _rest
-                    )
-            elif _final_trust_note:
-                final_result.error = (
-                    f"{final_result.error}; {_final_trust_note}"
-                    if final_result.error
-                    else _final_trust_note
-                )
+            from socr.core.tables_trust import TRUST_NOTE_PREFIX
+
+            _parts = [part for part in (final_result.error or "").split("; ") if part]
+            _replaced = False
+            if _trust_note:
+                for _idx, _part in enumerate(_parts):
+                    if _part == _trust_note:
+                        if _final_trust_note:
+                            _parts[_idx] = _final_trust_note
+                        else:
+                            _parts.pop(_idx)
+                        _replaced = True
+                        break
+            if not _replaced:
+                for _idx, _part in enumerate(_parts):
+                    if _part.startswith(f"{TRUST_NOTE_PREFIX} on "):
+                        if _final_trust_note:
+                            _parts[_idx] = _final_trust_note
+                        else:
+                            _parts.pop(_idx)
+                        _replaced = True
+                        break
+            if not _replaced and _final_trust_note:
+                _parts.append(_final_trust_note)
+            final_result.error = "; ".join(_parts) or None
 
         # Publish the authoritative doc + root metadata LAST, after the final body,
         # authoritative fragments, terminal sidecars, manifest, audit log, and
