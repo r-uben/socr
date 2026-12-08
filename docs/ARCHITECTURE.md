@@ -29,7 +29,7 @@ does not require an expensive model loop on every page.
 |-------|----------|------|
 | **Extract** | how do I get the element out? | a **single VLM pass** (local `qwen3-vl:30b-a3b-instruct` / cloud Gemini), or native text where the text layer is trustworthy |
 | **Verify** | how do I know it's right? | a **free** native cross-check — text-layer geometry + header column count — *before* any paid model |
-| **Escalate** | what to do when verify fails | stronger-engine escalation / table-judge ladder — **only on a fired signal** |
+| **Escalate** | what to do when verify fails | stronger-engine escalation — **only on a fired signal**; the table-judge ladder judges every emitted table when enabled |
 
 - **Single-pass is the default extract step.** Validated 2026-06-14 on a dense
   forecaster table (`qwen3-vl:30b-a3b-instruct`, one call): 120/120 summary cells

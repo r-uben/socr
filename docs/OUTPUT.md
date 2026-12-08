@@ -494,7 +494,7 @@ This list is the kinds present at the time of writing; the code is the authority
 
 ### Re-reads, escalation and judge ladder (`pipeline/orchestrator.py`, `judge/table_verdict.py`)
 
-- `dualpass_patched`, `dualpass_flagged` *(historical, pre-GH-1468 / W5-01)*: a retired Stage-1 inline dual-pass reread changed cells or flagged a disagreement; retained for replay of pre-W5-01 outputs.
+- `dualpass_patched`, `dualpass_flagged` *(historical, pre-GH-1468 / W5-01)*: a retired Stage-1 inline dual-pass reread changed cells or flagged a disagreement; `dualpass_flagged` remains replayed for pre-W5-01 outputs, while `dualpass_patched` is retained only as historical sidecar data.
 - `dualpass_crop_timeout`, `dualpass_crop_failed`, `table_crop_repair_unverifiable` *(historical, pre-GH-1468 / W5-01)*: a retired Stage-1 crop reread did not complete or could not verify; retained in replay/distrust allowlists for pre-W5-01 outputs.
 - `table_reread_rejudged` *(historical, pre-GH-1468 / W5-01)*: a retired Stage-1 reread patch was judged; accepted, or refused and the earlier bytes kept.
 - `paid_reading_lifted_floor`: a paid reading taken after the image check disputed an earlier table, which the page judge accepted and which contains no table, lifted the scanned-table floor because it kept every numeric token of that table and every confirmed label (#1359). The page ships WARNING under the `reading_dispute` mark, which says the earlier reading's table is absent. `data.earlier_tables` counts the tokens checked per earlier table.
