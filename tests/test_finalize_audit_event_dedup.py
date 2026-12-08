@@ -2321,3 +2321,106 @@ def test_failed_final_body_validation_falls_back_to_chronological_trust(
     trust = json.loads((doc_dir / "tables_trust.json").read_text())
     assert 1 in trust["untrusted_pages"]
     assert trust["counts_by_kind"].get("structure_class_row_corroborated") == 1
+
+
+def test_prior_resolver_cannot_clear_later_corroborated_edited_saved_body(
+    tmp_path: Path,
+) -> None:
+    """PR #1471 Round-2 review (gitty Medium): when an earlier whole-page
+    resolver fired for reading A, and a later retry A2 comes back corroborated
+    and is first finalized via an edited saved body A2' (1 cell altered), the
+    prior resolver must NOT clear A2's corroboration warning or trust entry."""
+    from socr.core.tables_trust import (
+        TABLE_TWO_READER_VERIFIED_KIND,
+        row_corroborated_pages_from_records,
+    )
+
+    state = _row_corroborated_state(tmp_path, text=RAGGED_GOOD_MD)
+    # Earlier reading A had a whole-page resolver recorded in state.events.
+    state.events.append(
+        AuditEvent(
+            page_num=1,
+            kind=TABLE_TWO_READER_VERIFIED_KIND,
+            engine="qwen+gemini",
+            detail="earlier reading A resolved",
+            data={"dissenting_readers": []},
+        )
+    )
+    # Retry reading A2 is now selected and corroborated, first finalized through
+    # saved_body carrying A2' (one cell edited to an uncorroborated value).
+    edited_a2 = RAGGED_GOOD_MD.replace("20.0", "999.9", 1)
+    assert edited_a2 != RAGGED_GOOD_MD
+    saved_edited = f"## Page 1\n\n{edited_a2}"
+
+    recs = finalized_page_records(state, saved_body=saved_edited)
+    out = recs[0].output
+    assert out.table_corroboration is not None
+    assert out.table_corroboration["edited_saved_body"] is True
+    assert out.table_corroboration["clears"] is False
+    assert out.audit_passed is False
+    assert out.status is PageStatus.WARNING
+    assert out.failure_mode is FailureMode.HEADER_BINDING_UNVERIFIED
+
+    # The post-resolver corroboration event must follow the earlier resolver,
+    # keeping page 1 untrusted in tables_trust.json.
+    assert state.events[-1].kind == "structure_class_row_corroborated"
+    trust = build_tables_trust(
+        "doc.pdf",
+        state.events,
+        row_corroborated_pages=row_corroborated_pages_from_records(recs),
+    )
+    assert 1 in trust.pages
+    assert trust.to_dict()["row_corroboration_failed_pages"] == [1]
+
+
+def test_remeasure_subset_preserves_optional_corroboration_metadata(
+    tmp_path: Path,
+) -> None:
+    """PR #1471 Round-2 review (cubic P2): ``_remeasure_subset`` must preserve
+    ``clears``, ``edited_saved_body``, and ``joint_measured`` in the emitted
+    subset event so repeated finalization does not drop trust metadata."""
+    from socr.core.tables_trust import row_corroborated_pages_from_records
+
+    two_tables_edited = f"{RAGGED_GOOD_MD.replace('20.0', '999.9', 1)}\n\n{RAGGED_ALT_MD}"
+    state = _row_corroborated_state(tmp_path, text=RAGGED_GOOD_MD)
+    # First finalize with edited two-table saved body -> emits event carrying
+    # clears=False, edited_saved_body=True, joint_measured=True.
+    recs_two = finalized_page_records(state, saved_body=f"## Page 1\n\n{two_tables_edited}")
+    assert recs_two[0].output.table_corroboration is not None
+    ev_two = [ev for ev in state.events if ev.kind == "structure_class_row_corroborated"][-1]
+    assert ev_two.data.get("edited_saved_body") is True
+    assert ev_two.data.get("joint_measured") is True
+    assert ev_two.data.get("clears") is False
+
+    # Now a clean candidate wins selection, and saved_body ships ONLY the first
+    # edited table (a 1-table subset of the recorded two-table event).
+    clean_b = PageOutput(
+        page_num=1,
+        text=COMPLETE_MD,
+        status=PageStatus.SUCCESS,
+        engine="gemini",
+        audit_passed=True,
+    )
+    state.pages[1].attempts.append(clean_b)
+    state.pages[1].best_output = clean_b
+    subset_md = RAGGED_GOOD_MD.replace("20.0", "999.9", 1)
+
+    recs_sub_1 = finalized_page_records(state, saved_body=f"## Page 1\n\n{subset_md}")
+    recs_sub_2 = finalized_page_records(state, saved_body=f"## Page 1\n\n{subset_md}")
+    assert recs_sub_1[0].output.table_corroboration is not None
+    assert recs_sub_2[0].output.table_corroboration == recs_sub_1[0].output.table_corroboration
+
+    corrob_evs = [ev for ev in state.events if ev.kind == "structure_class_row_corroborated"]
+    # Exactly one subset event emitted (idempotent across repeated finalization).
+    assert len(corrob_evs) == 2
+    sub_data = corrob_evs[-1].data
+    assert sub_data.get("edited_saved_body") is True
+    assert sub_data.get("joint_measured") is True
+    assert sub_data.get("clears") is False
+
+    trust = build_tables_trust(
+        "doc.pdf",
+        state.events,
+        row_corroborated_pages=row_corroborated_pages_from_records(recs_sub_2),
+    )
+    assert trust.to_dict()["row_corroboration_failed_pages"] == [1]

@@ -1647,16 +1647,6 @@ def _reconcile_saved_body_corroboration(
             )
         return None
 
-    def _page_resolved_since_corrob() -> bool:
-        for ev in reversed(getattr(state, "events", None) or ()):
-            if getattr(ev, "page_num", None) != page_num:
-                continue
-            if is_active_table_resolver(ev)[0]:
-                return True
-            if getattr(ev, "kind", "") == "structure_class_row_corroborated":
-                return False
-        return False
-
     def _remeasure_subset(src: dict, matched_indices: list[int]) -> dict:
         """Recompute evidence for the shipped subset of a multi-table source.
 
@@ -1683,6 +1673,9 @@ def _reconcile_saved_body_corroboration(
             else None
         )
         same_block_multiset = Counter(subset_digests) == Counter(src["blocks"])
+        src_ev_data = src.get("event_data") or {}
+        subset_clears = src_ev_data.get("clears")
+        subset_joint_measured = src_ev_data.get("joint_measured")
         if len(subset_digests) == 1 and subset_digests[0] in per_block:
             entry = per_block[subset_digests[0]]
             bound = int(entry.get("bound") or 0)
@@ -1707,6 +1700,8 @@ def _reconcile_saved_body_corroboration(
             share = rc.share
             extra_numbers = list(rc.extra_numbers)
             skipped_native_rows = rc.skipped_native_rows
+            subset_clears = rc.clears
+            subset_joint_measured = True
         elif same_block_multiset:
             unbound_rows = [
                 list(src["unbound_by_digest"].get(saved_blocks[i], ())) for i in matched_indices
@@ -1730,6 +1725,8 @@ def _reconcile_saved_body_corroboration(
                 for num in (per_block[d].get("extra_numbers") or ())
             ]
             skipped_native_rows = 0
+            if "joint_measured" in src_ev_data:
+                subset_joint_measured = False
 
         header_lines = [
             line for layout in _table_block_layout(subset_md) for line in layout["header_lines"]
@@ -1758,6 +1755,12 @@ def _reconcile_saved_body_corroboration(
             ev_data["provider_id"] = src["provider_id"]
             ev_data["provider_model"] = src["provider_model"]
             ev_data["provider_backend"] = src["provider_backend"]
+        if "clears" in src_ev_data:
+            ev_data["clears"] = subset_clears
+        if "edited_saved_body" in src_ev_data:
+            ev_data["edited_saved_body"] = src_ev_data["edited_saved_body"]
+        if "joint_measured" in src_ev_data:
+            ev_data["joint_measured"] = subset_joint_measured
         return {
             **src,
             "subsetted": True,
@@ -1775,6 +1778,8 @@ def _reconcile_saved_body_corroboration(
             "header_lines": header_lines,
             "detail": detail,
             "event_data": ev_data,
+            "clears": subset_clears,
+            "joint_measured": subset_joint_measured,
         }
 
     def _restore_attribution(src: dict, target_blocks: set[str]) -> dict:
@@ -1865,12 +1870,16 @@ def _reconcile_saved_body_corroboration(
             unique_sources.append(matched)
 
     if not unique_sources:
-        # Clear corroboration ONLY when no table blocks ship, every shipped
-        # table matches an audited clean candidate, or a whole-page resolver
-        # cleared an earlier corroborated selection. When an edited corroborated
-        # table misses exact digests (e.g. 1 cell edited by point repair or
-        # re-padded pipes), fail closed by re-measuring against admissible
-        # native_words or retaining unmeasured distrust.
+        # Clear corroboration ONLY when no table blocks ship or every shipped
+        # table matches an audited clean candidate. Do not infer resolution from
+        # an earlier whole-page resolver event in state.events: on the saved-body
+        # path the selected attempt's own corroboration event is suppressed, so
+        # an earlier resolver can predate a later corroborated retry. When an
+        # edited corroborated table misses exact digests (e.g. 1 cell edited by
+        # point repair or re-padded pipes), fail closed by re-measuring against
+        # admissible native_words or retaining unmeasured distrust — conservatively
+        # keeping WARNING + trust even if re-measurement reports clears=True,
+        # because the edited table was never judge-audited.
         if not saved_blocks or all(d in clean_candidate_blocks for d in saved_blocks):
             if output.table_corroboration is not None:
                 return replace(output, table_corroboration=None)
@@ -1878,12 +1887,6 @@ def _reconcile_saved_body_corroboration(
         fallback_src = selected_src if selected_src is not None else _latest_epoch_corrob_event()
         if fallback_src is None:
             return output
-        if (
-            selected_src is not None
-            and _page_resolved_since_corrob()
-            and set(saved_blocks) != set(selected_blocks)
-        ):
-            return replace(output, table_corroboration=None)
 
         admissible_words = (
             getattr(page_obj, "native_words", None)
