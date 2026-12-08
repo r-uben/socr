@@ -237,8 +237,11 @@ class TestQwenAvailabilityVllm:
 
     def test_vllm_url_makes_qwen_available_without_ollama(self, monkeypatch):
         monkeypatch.setattr("socr.engines.base.BaseEngine.is_available", lambda self: True)
-        # Ollama model is MISSING — must be bypassed when VLLM_BASE_URL is set.
-        monkeypatch.setattr("socr.engines.qwen._check_ollama_model", lambda m: "not pulled")
+
+        def _forbid_ollama_probe(model: str) -> str:
+            raise AssertionError(f"must not probe Ollama ({model!r}) when VLLM_BASE_URL is set")
+
+        monkeypatch.setattr("socr.engines.qwen._check_ollama_model", _forbid_ollama_probe)
         monkeypatch.setenv("VLLM_BASE_URL", "http://localhost:8000/v1")
         assert QwenEngine().is_available() is True
 

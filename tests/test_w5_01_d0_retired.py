@@ -1,37 +1,56 @@
 """GH-1468 / W5-01: fail-closed retirement of the Stage-1 inline table-crop (D0) lane.
 
 The Stage-1 inline dual-pass / OCRia table-crop lane was default-off and
-superseded by Stage-2 offline table re-extraction (``socr-refinalize-tables``).
+removed in GH-1468 / W5-01 (with ``socr-refinalize-tables`` available as an
+offline Stage-2 table-re-extraction alternative).
 These tests pin:
   1. All 7 retired CLI flags fail closed with ``click.UsageError`` naming
      ``GH-1468`` and ``socr-refinalize-tables`` across ``process``, ``batch``,
-     and ``preflight`` — before any model probe or output directory creation.
+     and ``preflight`` — before any model/engine probe or output directory creation.
   2. YAML configs enabling any retired D0 field fail closed the same way.
   3. Explicit-off compatibility flags (``--no-dual-pass-tables``,
      ``--no-ocria-table-crops``) and default ``PipelineConfig(dual_pass_tables=False)``
      remain accepted.
   4. Direct ``UnifiedPipeline(PipelineConfig(...))`` AND post-init mutation before
-     ``process()`` raise ``ValueError`` naming ``GH-1468`` and
-     ``socr-refinalize-tables``.
-  5. Historical D0 distrust audit event kinds remain in ``TABLE_DISTRUST_KINDS``
-     and still mark pages untrusted on replay / refinalize.
-  6. Shared Stage-2 / witness helpers remain importable while deleted D0
+     ``process()`` / ``process_batch()`` raise ``ValueError`` naming ``GH-1468``
+     and ``socr-refinalize-tables``.
+  5. Historical D0 distrust audit event kinds on pre-W5-01 sidecars survive
+     resume replay (``resume_policy._RESUME_REPLAYED``), keep pages untrusted in
+     ``tables_trust.json`` at assemble and ``socr.refinalize.tables``, and still
+     block ``_credential_admission_refusal`` (``CREDENTIAL_BLOCKING_EVENT_KINDS``).
+  6. Outer ``_TimeoutJudge`` wraps drop late ``native_table_verifier_hard_fail``
+     events from abandoned workers via ``_record_judge_event`` while the page
+     still fails closed at ``UnifiedPipeline.process()``.
+  7. Shared Stage-2 / witness helpers remain importable while deleted D0
      modules/symbols are absent.
 """
 
 from __future__ import annotations
 
 import importlib
+import json
+import threading
 from pathlib import Path
+from types import SimpleNamespace
 
+import fitz
 import pytest
 from click.testing import CliRunner
 
 from socr.cli import build_config, cli
 from socr.core.audit_log import AuditEvent
-from socr.core.config import PipelineConfig
+from socr.core.config import EngineType, PipelineConfig
+from socr.core.credential_admission import _credential_admission_refusal
+from socr.core.pass_trace import PageVerdict
+from socr.core.providers import PROFILE_QWEN_LOCAL
+from socr.core.result import JUDGE_OUTCOME_TIMEOUT, PageOutput, PageStatus
+from socr.core.state import PageState
 from socr.core.tables_trust import TABLE_DISTRUST_KINDS, build_tables_trust
+from socr.judge.judge import PageJudgeTimeoutError
+from socr.pipeline import orchestrator as orch
+from socr.pipeline.agentic import AcceptDecision
 from socr.pipeline.orchestrator import UnifiedPipeline
+from socr.refinalize.tables import _write_audit_and_trust
 
 
 @pytest.mark.parametrize(
@@ -67,6 +86,8 @@ def test_cli_refuses_retired_d0_flags_before_side_effects(
         raise AssertionError("retired D0 flag must fail before probing models or preflight")
 
     monkeypatch.setattr("socr.preflight.run_preflight", _forbid_probe)
+    monkeypatch.setattr("socr.engines.registry.resolve_auto_engine_for_config", _forbid_probe)
+    monkeypatch.setattr(UnifiedPipeline, "_available_engines_for_agentic", _forbid_probe)
 
     if subcommand == "process":
         args = ["process", str(pdf), "-o", str(out_dir), *extra_args]
@@ -195,6 +216,17 @@ def test_unified_pipeline_refuses_retired_d0_config_direct_and_post_init(
         pipe_batch.process_batch(empty_dir)
 
 
+def _scan_pdf(path: Path) -> Path:
+    doc = fitz.open()
+    page = doc.new_page()
+    pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 200, 200), False)
+    pix.set_rect(pix.irect, (235, 235, 235))
+    page.insert_image(page.rect, pixmap=pix)
+    doc.save(path)
+    doc.close()
+    return path
+
+
 @pytest.mark.parametrize(
     "kind",
     [
@@ -212,6 +244,237 @@ def test_historical_d0_distrust_events_still_mark_pages_untrusted_on_replay(kind
     )
     assert trust.untrusted_pages == [3]
     assert trust.pages[3].reasons == [kind]
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "dualpass_flagged",
+        "dualpass_crop_timeout",
+        "dualpass_crop_failed",
+        "table_crop_repair_unverifiable",
+    ],
+)
+def test_historical_d0_sidecar_replays_across_resume_credentials_and_refinalize(
+    kind: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real pre-W5-01 on-disk sidecar must preserve historical D0 distrust across:
+    (1) ``UnifiedPipeline.process()`` resume replay (``resume_policy._RESUME_REPLAYED``),
+    (2) ``_credential_admission_refusal`` (``CREDENTIAL_BLOCKING_EVENT_KINDS``), and
+    (3) ``socr.refinalize.tables._write_audit_and_trust`` (``TABLE_DISTRUST_KINDS``).
+    """
+    from ocr_output_contract import doc_dir_for, relative_key, safe_checksum
+
+    pdf = _scan_pdf(tmp_path / f"hist_{kind}.pdf")
+    out_dir = tmp_path / f"out_{kind}"
+
+    cfg = PipelineConfig(
+        primary_engine=EngineType.QWEN,
+        local_engine=EngineType.QWEN,
+        quiet=True,
+        judge_backend="heuristic",
+        table_judge_ladder=False,
+    )
+    pipe = UnifiedPipeline(cfg)
+    pipe._available_engines_for_agentic = lambda: [PROFILE_QWEN_LOCAL]  # type: ignore[method-assign]
+    pipe._resolve_judge_model = lambda *a, **k: ""  # type: ignore[method-assign]
+
+    doc_dir = doc_dir_for(out_dir, relative_key(pdf, pdf.parent))
+    pages_dir = doc_dir / "pages"
+    pages_dir.mkdir(parents=True, exist_ok=True)
+    body = "Historical summary.\n\n| Item | Value |\n| --- | --- |\n| Alpha | 12.3 |\n"
+    (pages_dir / "00001.md").write_text(body, encoding="utf-8")
+
+    winning = PageOutput(
+        page_num=1,
+        text=body,
+        status=PageStatus.SUCCESS,
+        engine="qwen",
+        audit_passed=True,
+    )
+    sidecar = {
+        "page_num": 1,
+        "terminal": True,
+        "run_fingerprint": pipe._run_fingerprint(),
+        "input_checksum": safe_checksum(pdf),
+        "verdict": PageVerdict(page_num=1).to_dict(),
+        "winning_output": winning.to_dict(),
+        "native_numeric_defects": [],
+        "native_numeric_defect_scan_failed": False,
+        "audit_events": [
+            {
+                "page_num": 1,
+                "kind": kind,
+                "engine": "qwen",
+                "detail": "legacy pre-W5-01 D0 sidecar",
+                "data": {},
+            }
+        ],
+    }
+    (pages_dir / "00001.json").write_text(json.dumps(sidecar), encoding="utf-8")
+
+    def _forbid_ocr(*_args, **_kwargs):
+        raise AssertionError("pre-W5-01 terminal sidecar must resume without re-OCR")
+
+    monkeypatch.setattr(orch, "get_engine", _forbid_ocr)
+
+    # 1. Resume replay + assemble boundary
+    pipe.process(pdf, output_dir=out_dir)
+
+    audit_log = json.loads((doc_dir / "audit_log.json").read_text(encoding="utf-8"))
+    replayed_kinds = [ev["kind"] for ev in audit_log.get("events", []) if ev.get("page_num") == 1]
+    assert kind in replayed_kinds, (
+        f"historical D0 kind {kind!r} dropped from audit_log.json on resume replay"
+    )
+
+    trust_after_resume = json.loads((doc_dir / "tables_trust.json").read_text(encoding="utf-8"))
+    assert trust_after_resume["untrusted_pages"] == [1]
+    assert kind in trust_after_resume["pages"]["1"]["reasons"]
+
+    # 2. Credential admission boundary using the exact events replayed to disk
+    replayed_events = [
+        AuditEvent(
+            page_num=int(ev["page_num"]),
+            kind=str(ev["kind"]),
+            engine=str(ev.get("engine") or ""),
+            detail=str(ev.get("detail") or ""),
+            data=dict(ev.get("data") or {}),
+        )
+        for ev in audit_log["events"]
+    ]
+    timed_out_candidate = PageOutput(
+        page_num=1,
+        text=body,
+        status=PageStatus.WARNING,
+        engine="qwen",
+        audit_passed=False,
+        judge_outcome=JUDGE_OUTCOME_TIMEOUT,
+    )
+    refusal = _credential_admission_refusal(
+        SimpleNamespace(events=replayed_events),
+        PageState(page_num=1),
+        1,
+        timed_out_candidate,
+    )
+    assert refusal, f"historical D0 kind {kind!r} failed to block credential admission"
+    assert kind in refusal
+
+    # 3. Stage-2 refinalize boundary (_write_audit_and_trust)
+    trust_path = doc_dir / "tables_trust.json"
+    trust_path.unlink()
+    trust_refinalize = _write_audit_and_trust(
+        doc_dir,
+        {"key": pdf.name},
+        [],
+        label_unverified_pages=frozenset(),
+        ditto_unresolved_pages=frozenset(),
+    )
+    assert trust_refinalize.untrusted_pages == [1]
+    assert kind in trust_refinalize.pages[1].reasons
+    written_trust = json.loads(trust_path.read_text(encoding="utf-8"))
+    assert written_trust["untrusted_pages"] == [1]
+    assert kind in written_trust["pages"]["1"]["reasons"]
+
+
+def test_outer_timeout_judge_drops_late_hard_fail_without_shipping_success(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When ``_build_page_judge`` omits a leaf deadline so ``process()`` wraps it in
+    the outer ``_TimeoutJudge``, a timed-out worker's late
+    ``native_table_verifier_hard_fail`` is dropped by ``_record_judge_event``
+    (``#1251`` token guard) AND the page still fails closed (never ships SUCCESS).
+    """
+    pdf = _scan_pdf(tmp_path / "outer_timeout.pdf")
+    out_dir = tmp_path / "out_outer_timeout"
+
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    class _TableStubEngine:
+        name = "qwen"
+
+        def is_available(self) -> bool:
+            return True
+
+        def process_pages(self, pdf_path, page_nums, config, dpi, subprocess_timeout=None, **_kw):
+            return [
+                PageOutput(
+                    page_num=n,
+                    text="Results.\n\n| Item | Value |\n| --- | --- |\n| Alpha | 42.5 |\n",
+                    status=PageStatus.SUCCESS,
+                    engine=self.name,
+                )
+                for n in page_nums
+            ]
+
+    cfg = PipelineConfig(
+        primary_engine=EngineType.QWEN,
+        local_engine=EngineType.QWEN,
+        quiet=True,
+        judge_backend="heuristic",
+        table_judge_ladder=False,
+    )
+    pipe = UnifiedPipeline(cfg)
+    pipe._available_engines_for_agentic = lambda: [PROFILE_QWEN_LOCAL]  # type: ignore[method-assign]
+    pipe._resolve_judge_model = lambda *a, **k: ""  # type: ignore[method-assign]
+    pipe._page_judge_leaf_timeout_sec = lambda: 0.05  # type: ignore[method-assign]
+
+    timeout_cls = UnifiedPipeline._TimeoutJudge
+
+    class _ReleaseAfterOuterTimeout(timeout_cls):
+        def assess(self, output, provider):
+            try:
+                return super().assess(output, provider)
+            except PageJudgeTimeoutError:
+                release.set()
+                assert finished.wait(timeout=5.0)
+                raise
+
+    pipe._TimeoutJudge = _ReleaseAfterOuterTimeout  # type: ignore[assignment]
+
+    def _build_no_leaf_deadline_judge(state):
+        class _SlowInnerJudge:
+            def assess(self, output, provider):
+                entered.set()
+                assert release.wait(timeout=5.0)
+                pipe._record_judge_event(
+                    state,
+                    AuditEvent(
+                        page_num=output.page_num,
+                        kind="native_table_verifier_hard_fail",
+                        engine=output.engine or "qwen",
+                        detail="late abandoned-worker hard fail",
+                    ),
+                )
+                finished.set()
+                return AcceptDecision(accept=False, reason="late hard fail")
+
+        return _SlowInnerJudge()
+
+    pipe._build_page_judge = _build_no_leaf_deadline_judge  # type: ignore[method-assign]
+    monkeypatch.setattr(orch, "get_engine", lambda _typ: _TableStubEngine())
+
+    pipe.process(pdf, output_dir=out_dir)
+
+    assert entered.is_set()
+    assert finished.is_set()
+
+    for audit_path in out_dir.rglob("audit_log.json"):
+        audit_log = json.loads(audit_path.read_text(encoding="utf-8"))
+        recorded_kinds = [ev["kind"] for ev in audit_log.get("events", [])]
+        assert "native_table_verifier_hard_fail" not in recorded_kinds
+
+    sidecar = json.loads(next(out_dir.rglob("pages/00001.json")).read_text(encoding="utf-8"))
+    sidecar_kinds = [ev.get("kind") for ev in (sidecar.get("audit_events") or [])]
+    assert "native_table_verifier_hard_fail" not in sidecar_kinds
+    win = sidecar.get("winning_output") or {}
+    assert win.get("status") != PageStatus.SUCCESS.value
+    assert win.get("audit_passed") is False
+    assert win.get("judge_outcome") == JUDGE_OUTCOME_TIMEOUT
 
 
 def test_deleted_d0_symbols_absent_and_stage2_helpers_preserved() -> None:

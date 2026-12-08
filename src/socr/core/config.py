@@ -368,7 +368,7 @@ class PipelineConfig:
     # Fields remain default-off on PipelineConfig for backwards compatibility
     # with callers constructing PipelineConfig(dual_pass_tables=False); enabling
     # any of them fails closed in CLI build_config and UnifiedPipeline.__init__.
-    # Use ``socr-refinalize-tables`` (Stage 2) for offline table re-extraction.
+    # See ``socr-refinalize-tables`` for an offline Stage-2 table-re-extraction alternative.
     dual_pass_tables: bool = False
     auto_patch_tables: bool = False
     ocria_table_crops: bool = False
@@ -869,7 +869,7 @@ def retired_d0_table_crop_fields(config: PipelineConfig) -> list[str]:
     """Return any retired Stage-1 inline table-crop (D0) fields set on *config*.
 
     GH-1468 / W5-01 retired the Stage-1 dual-pass / OCRia inline table-crop
-    lane. Offline table re-extraction lives in ``socr-refinalize-tables``.
+    lane. See ``socr-refinalize-tables`` for an offline Stage-2 alternative.
     """
     active: list[str] = []
     if config.dual_pass_tables:

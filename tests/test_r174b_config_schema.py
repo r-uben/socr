@@ -73,6 +73,8 @@ class TestPipelineConfigSchema:
             "tiered": True,
             "judge_hard_pages": True,
             "escalate_ambiguous_tables": True,
+            # GH-1468 / W5-01: kept deserializable in from_file() for schema
+            # backwards compatibility; CLI build_config and UnifiedPipeline fail closed on True.
             "dual_pass_tables": True,
             "auto_patch_tables": False,
             "agentic": True,
@@ -111,7 +113,6 @@ class TestPipelineConfigSchema:
         cfg = PipelineConfig()
         assert cfg.agentic is True
         assert cfg.strict_local is False
-        # P5: escalate-on-signal, not unconditional -- see test_dual_pass_tables.py
-        # ::test_phase_disabled_flag_default and TestCropRereadIsEscalationGated
-        # in test_p5_reread_on_signal.py.
+        # GH-1468 / W5-01: Stage-1 inline dual-pass lane is retired fail-closed;
+        # the compatibility field remains False by default (see test_w5_01_d0_retired.py).
         assert cfg.dual_pass_tables is False

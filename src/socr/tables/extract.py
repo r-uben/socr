@@ -1,10 +1,10 @@
 """Shared table-crop geometry constants and local VLM liveness probes.
 
 The Stage-1 inline dual-pass table-crop extractor (``TableCropExtractor`` and
-its readers) was retired in GH-1468 / W5-01; offline table re-extraction lives
-in ``socr.refinalize``. This module retains the shared crop rendering/padding
-constants (used by cell adjudication witnesses and Stage-2 refinalize) and the
-Ollama / OpenAI-compatible generation canary probes used by cascade-halt guards.
+its readers) was retired in GH-1468 / W5-01. This module retains the shared
+crop rendering/padding constants (used by ``socr.tables.witness`` and
+``socr.pipeline.orchestrator`` adjudication crops) and the Ollama /
+OpenAI-compatible generation canary probes used by cascade-halt guards.
 """
 
 from __future__ import annotations

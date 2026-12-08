@@ -77,9 +77,8 @@ Counts matched and the index pairing is known-wrong; showing any crop
 ¬S1: no geometric evidence a table region exists.
 
 Crops are rendered into temp files with caller-owned lifetime scoped to a
-context manager (mirrors ``TableCropExtractor._render_crop``'s caller-owned
-cleanup, but guarantees the unlink here so a gate that raises mid-ladder never
-leaks table-crop PNGs).
+context manager, guaranteeing unlink on exit so a gate that raises mid-ladder
+never leaks table-crop PNGs.
 """
 
 from __future__ import annotations

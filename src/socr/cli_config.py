@@ -58,7 +58,7 @@ def common_options(f):
         default=False,
         help=(
             "REMOVED — rejected with an error (GH-1468 / W5-01). "
-            "Use `socr-refinalize-tables` for offline Stage-2 table re-extraction."
+            "See `socr-refinalize-tables` for an offline Stage-2 table-re-extraction alternative."
         ),
     )(f)
     f = click.option(
@@ -75,7 +75,7 @@ def common_options(f):
         is_flag=True,
         help=(
             "REMOVED — rejected with an error (GH-1468 / W5-01). "
-            "Use `socr-refinalize-tables` for offline Stage-2 table re-extraction."
+            "See `socr-refinalize-tables` for an offline Stage-2 table-re-extraction alternative."
         ),
     )(f)
     f = click.option(
@@ -84,7 +84,7 @@ def common_options(f):
         default=False,
         help=(
             "REMOVED — rejected with an error (GH-1468 / W5-01). "
-            "Use `socr-refinalize-tables` for offline Stage-2 table re-extraction."
+            "See `socr-refinalize-tables` for an offline Stage-2 table-re-extraction alternative."
         ),
     )(f)
     f = click.option(
@@ -102,7 +102,7 @@ def common_options(f):
         default=None,
         help=(
             "REMOVED — rejected with an error (GH-1468 / W5-01). "
-            "Use `socr-refinalize-tables` for offline Stage-2 table re-extraction."
+            "See `socr-refinalize-tables` for an offline Stage-2 table-re-extraction alternative."
         ),
     )(f)
     f = click.option(
@@ -111,7 +111,7 @@ def common_options(f):
         default=None,
         help=(
             "REMOVED — rejected with an error (GH-1468 / W5-01). "
-            "Use `socr-refinalize-tables` for offline Stage-2 table re-extraction."
+            "See `socr-refinalize-tables` for an offline Stage-2 table-re-extraction alternative."
         ),
     )(f)
     f = click.option(
@@ -120,7 +120,7 @@ def common_options(f):
         default=None,
         help=(
             "REMOVED — rejected with an error (GH-1468 / W5-01). "
-            "Use `socr-refinalize-tables` for offline Stage-2 table re-extraction."
+            "See `socr-refinalize-tables` for an offline Stage-2 table-re-extraction alternative."
         ),
     )(f)
     f = click.option(
@@ -129,7 +129,7 @@ def common_options(f):
         default=None,
         help=(
             "REMOVED — rejected with an error (GH-1468 / W5-01). "
-            "Use `socr-refinalize-tables` for offline Stage-2 table re-extraction."
+            "See `socr-refinalize-tables` for an offline Stage-2 table-re-extraction alternative."
         ),
     )(f)
     f = click.option(

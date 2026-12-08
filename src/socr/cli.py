@@ -273,8 +273,8 @@ def build_config(
             "(GH-1468 / W5-01).\n"
             "\n"
             "The Stage-1 inline dual-pass / OCRia table-crop lane has been removed.\n"
-            "For offline table re-extraction and adjudication, run "
-            "`socr-refinalize-tables` (Stage 2) on the finished document outputs."
+            "As an offline Stage-2 alternative on finished document outputs, see "
+            "`socr-refinalize-tables`."
         )
     if no_native_first:
         config.native_first = False

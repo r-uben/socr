@@ -552,7 +552,8 @@ class UnifiedPipeline(
             raise ValueError(
                 f"Retired Stage-1 inline table-crop option(s) set on PipelineConfig "
                 f"({names}) — GH-1468 / W5-01 removed this lane. "
-                "Use `socr-refinalize-tables` for offline Stage-2 table re-extraction."
+                "See `socr-refinalize-tables` for an offline Stage-2 table-re-extraction "
+                "alternative."
             )
 
     def __init__(self, config: PipelineConfig) -> None:
@@ -3797,8 +3798,8 @@ class UnifiedPipeline(
         lateness is never re-read from ``future.done()``. Peer deadline
         sites already discard an abandoned return value (they never share
         a live ``PageOutput``): ``route_page``'s provider
-        ``submit_daemon``, escalation ``submit_daemon``, crop
-        ``_read_with_deadline``, and ``killable.run`` (child process).
+        ``submit_daemon``, escalation ``submit_daemon``, and ``killable.run``
+        (child process).
         """
 
         def __init__(
@@ -3812,10 +3813,8 @@ class UnifiedPipeline(
             # the typed exception leaves; the circuit breaker's evidence probe.
             self._on_timeout = on_timeout
             self._timeout_sec = timeout_sec
-            # Round 3, finding 3: the worker runs on its own thread, so the
-            # pipeline's per-invocation event binding has to be carried across
-            # explicitly. ``None`` keeps the wrapper usable standalone (tests
-            # construct it directly); the pipeline always passes itself.
+            # Kept for signature compatibility with callers that pass ``owner=self``
+            # (abandoned-worker suppression now keys off ``_JUDGE_WORKER.token``).
             self._owner = owner
 
         @staticmethod
