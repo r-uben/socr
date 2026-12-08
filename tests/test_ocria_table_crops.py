@@ -1,24 +1,22 @@
-"""Hermetic unit tests for OCRiaEngine and shared table-crop helpers.
+"""Hermetic unit tests for OCRiaEngine and shared table normalization helpers.
 
 Covers:
   * ``OCRiaEngine`` Ollama HTTP ``/api/chat`` (honouring ``OLLAMA_HOST``,
     ``think=False``, ``temperature=0``, chart-forbidding system prompt) and
     OpenAI-compatible vLLM mode (``OCRIA_BASE_URL``).
-  * ``filter_chart_overlapping_boxes`` dropping mis-cropped charts while keeping
-    genuine tables.
   * ``normalize_html_table_for_comparison`` stripping page furniture and
     deduplicating repeated colspan year headers ONLY in leading pure header rows
     without ever weakening data rows, minus signs, decimals, or cell counts.
 
 (Stage-1 inline ``TwoReaderCropTableReader`` / ``--ocria-table-crops`` tests
-were retired in GH-1468 / W5-01; see ``tests/test_w5_01_d0_retired.py``.)
+were retired in GH-1468 / W5-01, and unwired ``filter_chart_overlapping_boxes``
+was deleted in W5-03.)
 
 100% synthetic and hermetic — no live Ollama, no network, no external paths.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
@@ -36,7 +34,6 @@ from socr.engines.ocria import (
     _encode_image_bytes,
 )
 from socr.tables.crop_ocr import (
-    filter_chart_overlapping_boxes,
     normalize_html_table_for_comparison,
 )
 
@@ -277,48 +274,7 @@ def test_ocria_allow_env_base_url_false_ignores_ambient_url(
 
 
 # ---------------------------------------------------------------------------
-# 2. filter_chart_overlapping_boxes
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class _BoxWrapper:
-    label: str
-    bbox: tuple[float, float, float, float]
-
-
-def test_filter_chart_overlapping_boxes_drops_chart_miscrops_and_keeps_tables() -> None:
-    chart_box = (100.0, 500.0, 900.0, 1200.0)
-    genuine_table = (100.0, 100.0, 900.0, 450.0)
-    slight_border_touch = (100.0, 480.0, 900.0, 505.0)  # tiny overlap with chart top
-    chart_as_table = (120.0, 520.0, 880.0, 1180.0)  # full chart mis-cropped as table
-    subplot_inside_chart = (150.0, 550.0, 400.0, 750.0)  # low IoU vs huge chart, 100% covered!
-    zero_area = (200.0, 200.0, 200.0, 400.0)
-
-    kept = filter_chart_overlapping_boxes(
-        [genuine_table, slight_border_touch, chart_as_table, subplot_inside_chart, zero_area],
-        [chart_box],
-    )
-    assert kept == [genuine_table, slight_border_touch]
-
-
-def test_filter_chart_overlapping_boxes_preserves_wrapper_objects_and_thresholds() -> None:
-    t_real = _BoxWrapper("t_real", (0.0, 0.0, 200.0, 100.0))
-    t_chart = _BoxWrapper("t_chart", (0.0, 200.0, 200.0, 300.0))
-    chart = _BoxWrapper("chart", (0.0, 220.0, 200.0, 320.0))  # 80% cover of t_chart
-
-    kept_default = filter_chart_overlapping_boxes([t_real, t_chart], [chart])
-    assert kept_default == [t_real]
-
-    # Raising thresholds above the overlap keeps both (proves thresholds are live).
-    kept_relaxed = filter_chart_overlapping_boxes(
-        [t_real, t_chart], [chart], max_iou=0.95, max_cover=0.95
-    )
-    assert kept_relaxed == [t_real, t_chart]
-
-
-# ---------------------------------------------------------------------------
-# 3. normalize_html_table_for_comparison
+# 2. normalize_html_table_for_comparison
 # ---------------------------------------------------------------------------
 
 

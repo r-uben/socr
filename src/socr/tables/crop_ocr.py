@@ -1,26 +1,22 @@
-"""Table-crop chart filtering, canonical HTML->Markdown normalization, and two-reader verification.
+"""Canonical HTML->Markdown table normalization and markup-completeness helpers.
 
-Designed for tight table crops (e.g. sliced by ``ocria-nano-1`` or a layout
-detector) read by two independent free vision models (such as OCRia-1 +
-GLM-OCR or LightOnOCR-2).
+Shared by Stage-2 offline refinalizers (``socr.refinalize.table_readers``,
+``socr.refinalize.table_preservation``, and ``socr.refinalize.ncfail``) when
+normalizing independent vision-reader outputs before bidirectional comparison.
 
 Fail-closed invariants:
-  * Chart-overlapping candidate table boxes are dropped before OCR so chart
-    regions are never mis-cropped as tables.
   * Spanned-header normalization ONLY deduplicates repeated colspan/rowspan
     4-digit year tokens inside pure leading header rows. Data rows, minus
     signs, decimals, fractions, and cell counts are NEVER weakened.
-  * Two-reader verification runs :func:`socr.tables.second_reader.compare_readings`
-    in BOTH directions (``a -> b`` and ``b -> a``) with ``chart_picture=False``
-    and fails closed on any data-row discrepancy, truncation, unclosed tag, or
-    reader error.
+  * Unclosed code fences, ``<table>`` / ``<tr>`` tags, or page-furniture blocks
+    are detected explicitly (``has_unclosed_markup`` / ``unfenced_if_closed``)
+    so truncated reader output fails closed instead of being silently trimmed.
 """
 
 from __future__ import annotations
 
 import re
 from collections.abc import Sequence
-from typing import Any, TypeVar
 
 from socr.core.html_tables import convert_html_tables
 from socr.tables.second_reader import (
@@ -29,18 +25,6 @@ from socr.tables.second_reader import (
     row_numbers,
 )
 
-BoxT = TypeVar("BoxT")
-
-#: Default IoU cutoff above which a candidate table box is treated as overlapping
-#: a detected chart/figure region and dropped.
-#: Derived from the 55-page Fed table-crop audit (``ocria-test/nano``): the 6
-#: ``ocria-nano-1`` chart mis-crops had coverage >= 0.60 against detected chart
-#: regions while genuine table borders touching an adjacent chart stayed <= 0.05.
-#: Callers dropping a box must fall back to the page reading and log a diagnostic.
-DEFAULT_CHART_OVERLAP_MAX_IOU = 0.15
-#: Default coverage cutoff (``intersection_area / table_box_area``) above which a
-#: candidate table box lying substantially inside a chart/figure region is dropped.
-DEFAULT_CHART_OVERLAP_MAX_COVER = 0.25
 #: Maximum leading rows of a Markdown table eligible for pure-header inspection.
 _MAX_HEADER_TIERS = 4
 
@@ -69,85 +53,7 @@ _STANDALONE_YEAR_RE = re.compile(r"^(1[89]\d{2}|20\d{2})$")
 
 
 # ---------------------------------------------------------------------------
-# 1. Chart-box overlap filtering
-# ---------------------------------------------------------------------------
-
-
-def _as_bbox(box: Any) -> tuple[float, float, float, float]:
-    """Extract ``(x0, y0, x1, y1)`` from a 4-sequence, rect-like object, or ``.bbox`` carrier."""
-    if hasattr(box, "bbox"):
-        box = box.bbox
-    if all(hasattr(box, attr) for attr in ("x0", "y0", "x1", "y1")):
-        x0, y0, x1, y1 = float(box.x0), float(box.y0), float(box.x1), float(box.y1)
-    elif isinstance(box, Sequence) and len(box) == 4:
-        x0, y0, x1, y1 = (float(box[0]), float(box[1]), float(box[2]), float(box[3]))
-    else:
-        raise TypeError(f"Unsupported bounding box representation: {box!r}")
-    return (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
-
-
-def _box_area(bbox: tuple[float, float, float, float]) -> float:
-    return max(0.0, bbox[2] - bbox[0]) * max(0.0, bbox[3] - bbox[1])
-
-
-def _intersection_area(
-    a: tuple[float, float, float, float],
-    b: tuple[float, float, float, float],
-) -> float:
-    ix0 = max(a[0], b[0])
-    iy0 = max(a[1], b[1])
-    ix1 = min(a[2], b[2])
-    iy1 = min(a[3], b[3])
-    if ix1 <= ix0 or iy1 <= iy0:
-        return 0.0
-    return (ix1 - ix0) * (iy1 - iy0)
-
-
-def filter_chart_overlapping_boxes(
-    table_boxes: Sequence[BoxT],
-    chart_boxes: Sequence[Any],
-    *,
-    max_iou: float = DEFAULT_CHART_OVERLAP_MAX_IOU,
-    max_cover: float = DEFAULT_CHART_OVERLAP_MAX_COVER,
-) -> list[BoxT]:
-    """Drop candidate table crop boxes that overlap any detected chart/figure box.
-
-    A table box is dropped when its area is zero, or when for any chart box either:
-      * ``intersection / union >= max_iou``, or
-      * ``intersection / table_area >= max_cover`` (fraction of the candidate
-        table crop covered by the chart region).
-
-    Items are returned in their original order and representation.
-    """
-    if not table_boxes:
-        return []
-    parsed_charts = [
-        (cb, area) for cb in (_as_bbox(c) for c in chart_boxes) if (area := _box_area(cb)) > 0.0
-    ]
-    kept: list[BoxT] = []
-    for item in table_boxes:
-        tb = _as_bbox(item)
-        t_area = _box_area(tb)
-        if t_area <= 0.0:
-            continue
-        overlaps_chart = False
-        for cb, c_area in parsed_charts:
-            inter = _intersection_area(tb, cb)
-            if inter <= 0.0:
-                continue
-            union = t_area + c_area - inter
-            iou = inter / union if union > 0.0 else 0.0
-            cover = inter / t_area
-            if iou >= max_iou or cover >= max_cover:
-                overlaps_chart = True
-                break
-        if not overlaps_chart:
-            kept.append(item)
-    return kept
-
-
-# ---------------------------------------------------------------------------
-# 2. Clean HTML->Markdown extraction & spanned-header normalization
+# Clean HTML->Markdown extraction & spanned-header normalization
 # ---------------------------------------------------------------------------
 
 
