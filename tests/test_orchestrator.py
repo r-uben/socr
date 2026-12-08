@@ -1458,7 +1458,6 @@ class TestAgenticIntegration:
                         )
                     ],
                 ) as recover_regions,
-                patch.object(pipeline, "_resolve_crop_vlm_model", return_value=None),
                 patch.object(pipeline, "_resolve_judge_model", return_value=""),
             ):
                 result = pipeline.process(pdf, run_dir)
@@ -1608,7 +1607,6 @@ class TestAgenticIntegration:
             patch("socr.math.recover.recover_math_regions", return_value=[region]),
             patch.object(pipeline, "_is_chart_asset_page", return_value=True),
             patch.object(pipeline, "_render_chart_page_png", render_chart),
-            patch.object(pipeline, "_resolve_crop_vlm_model", return_value=None),
             patch.object(pipeline, "_resolve_judge_model", return_value=""),
         ):
             result = pipeline.process(pdf, tmp_path)
@@ -1724,7 +1722,6 @@ class TestAgenticIntegration:
                 "socr.math.recover.recover_math_regions",
                 side_effect=_policy_result,
             ) as recover_regions,
-            patch.object(pipeline, "_resolve_crop_vlm_model", return_value=None),
             patch.object(pipeline, "_resolve_judge_model", return_value=""),
         ):
             result = pipeline.process(pdf, tmp_path)
@@ -1778,7 +1775,6 @@ class TestAgenticIntegration:
         with (
             patch("socr.pipeline.orchestrator.get_engine", return_value=whole_page),
             patch("socr.math.recover.recover_math_regions", return_value=[]) as recover_regions,
-            patch.object(pipeline, "_resolve_crop_vlm_model", return_value=None),
             patch.object(pipeline, "_resolve_judge_model", return_value=""),
         ):
             result = pipeline.process(pdf, tmp_path)
@@ -2003,7 +1999,6 @@ class TestAgenticIntegration:
         with (
             patch("socr.pipeline.orchestrator.get_engine", return_value=whole_page),
             patch("socr.math.recover.recover_math_regions") as recover_regions,
-            patch.object(pipeline, "_resolve_crop_vlm_model", return_value=None),
             patch.object(pipeline, "_resolve_judge_model", return_value=""),
         ):
             result = pipeline.process(pdf, tmp_path)

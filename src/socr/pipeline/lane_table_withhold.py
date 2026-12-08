@@ -1,4 +1,4 @@
-"""Table withhold, escalation, paid-budget, crop extraction, and crop re-judge mixin.
+"""Table withhold, escalation, paid-budget, and judge-event routing mixin.
 
 W4-05 (T2b): moved verbatim out of ``UnifiedPipeline`` in ``orchestrator.py``.
 """
@@ -6,29 +6,19 @@ W4-05 (T2b): moved verbatim out of ``UnifiedPipeline`` in ``orchestrator.py``.
 from __future__ import annotations
 
 import dataclasses
-import os
-import threading
-import time
-from contextlib import contextmanager
-from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from socr.core.config import EngineType
 from socr.core.providers import (
     cloud_pinned_qwen_refusal,
     profile_by_id,
-    profile_by_model,
 )
-from socr.core.result import (
-    DocumentStatus,
-    EngineResult,
-    FailureMode,
-    PageStatus,
-)
+from socr.core.result import FailureMode
 from socr.pipeline._console import console
 from socr.pipeline._shared import (
+    _JUDGE_CALLS_LOCK,
+    _JUDGE_WORKER,
     CAPTION_IDENTITY_NONE,
-    JUDGE_IDENTITY_HEURISTIC,
     PAID_AFTER_TABLE_WITHHOLD_KIND,
     logger,
 )
@@ -41,7 +31,7 @@ if TYPE_CHECKING:
 
 
 class TableWithholdLaneMixin:
-    """Table withhold, escalation, paid-budget accounting, crop extraction, and re-judge helpers."""
+    """Table withhold, escalation, paid-budget accounting, and judge-event routing helpers."""
 
     if TYPE_CHECKING:
         config: PipelineConfig
@@ -52,20 +42,11 @@ class TableWithholdLaneMixin:
         _gemini_paid_disabled_reason: str | None
         _gemini_quota_circuit_open: bool
         _gemma_cloud_pin_unavailable: str
-        _judge_call_lock_obj: Any
-        _judge_calls_in_flight: int
-        _judge_event_binding: Any
-        _judge_loop_thread: Any
-        _judge_scratch_blocks: Any
-        _judge_sink_state_local: Any
         _paid_gemini_pages_used: int
         _paid_lane_undo: Any
         _qwen_cloud_pin_unavailable: str
-        _retired_judge_tokens_set: set[Any]
 
         def _gemini_skip_output(self, *args: Any, **kwargs: Any) -> PageOutput: ...
-        @staticmethod
-        def _is_loopback_base_url(url: str) -> bool: ...
         def _page_has_scorable_table_evidence(self, *args: Any, **kwargs: Any) -> bool: ...
         def _probe_engines_for_agentic(self, *args: Any, **kwargs: Any) -> Any: ...
         def _resolve_judge_model(self, *args: Any, **kwargs: Any) -> str | None: ...
@@ -524,508 +505,16 @@ class TableWithholdLaneMixin:
         self._caption_engine_identity_cache = identity
         return identity
 
-    def _build_ocria_crop_extractor(self, state: DocumentState):
-        """Build a two-reader ``TableCropExtractor`` (OCRia-1 + second reader).
-
-        Enforces policy gates before constructing either reader:
-          * ``native_only`` -> returns ``None`` (never calls any model).
-          * ``strict_local`` or explicit ``--max-cost-per-page 0`` ->
-            - ignores ambient ``OCRIA_BASE_URL`` env (runs locally on Ollama
-              rather than failing or sending crops off-box);
-            - permits explicit loopback vLLM URLs (``localhost`` / ``127.0.0.1``
-              / ``::1``, e.g. local vLLM or SSH tunnels, matching
-              ``qwen_vllm_url`` / ``judge_vllm_url``);
-            - refuses explicit non-loopback URLs and any ``:cloud`` model tag,
-              recording ``ocria_crop_remote_refused`` and returning ``None``.
-        """
-        if self.config.native_only or not self.config.ocria_table_crops:
-            return None
-
-        from socr.core.audit_log import AuditEvent
-        from socr.core.providers import is_cloud_model, zero_cap_pinned_forbids_cloud
-        from socr.engines.ocria import (
-            DEFAULT_OCRIA_MODEL,
-            DEFAULT_OCRIA_SECOND_READER_MODEL,
-            GLM_TABLE_CROP_PROMPT,
-            OCRIA_API_KEY_ENV,
-            OCRIA_BASE_URL_ENV,
-            OCRIA_MODEL_ENV,
-            OCRIA_SECOND_READER_API_KEY_ENV,
-            OCRIA_TABLE_NO_CHART_PROMPT,
-            OCRiaConfig,
-            OCRiaEngine,
-        )
-        from socr.tables.crop_ocr import TwoReaderCropTableReader
-        from socr.tables.extract import TableCropExtractor
-
-        forbid_remote = bool(self.config.strict_local or zero_cap_pinned_forbids_cloud(self.config))
-        model_a = (
-            self.config.ocria_model or os.environ.get(OCRIA_MODEL_ENV, "")
-        ).strip() or DEFAULT_OCRIA_MODEL
-        explicit_url_a = self.config.ocria_base_url.strip()
-        if explicit_url_a:
-            url_a = explicit_url_a
-        elif forbid_remote:
-            # Ignore ambient OCRIA_BASE_URL under strict_local / pinned-$0 so a
-            # leftover shell env var neither leaks crops off-box nor disables
-            # the local Ollama crop lane.
-            url_a = ""
-        else:
-            url_a = os.environ.get(OCRIA_BASE_URL_ENV, "").strip()
-        model_b = self.config.ocria_second_reader_model.strip() or DEFAULT_OCRIA_SECOND_READER_MODEL
-        url_b = self.config.ocria_second_reader_base_url.strip()
-
-        remote_url_a = bool(url_a) and not self._is_loopback_base_url(url_a)
-        remote_url_b = bool(url_b) and not self._is_loopback_base_url(url_b)
-        if forbid_remote and (
-            remote_url_a or remote_url_b or is_cloud_model(model_a) or is_cloud_model(model_b)
-        ):
-            policy = "--strict-local" if self.config.strict_local else "--max-cost-per-page 0"
-            detail = (
-                f"refused OCRia table-crop remote/cloud config under {policy} "
-                f"(model_a={model_a!r}, remote_url_a={remote_url_a}, "
-                f"model_b={model_b!r}, remote_url_b={remote_url_b})"
-            )
-            logger.warning("agentic: %s", detail)
-            state.events.append(
-                AuditEvent(
-                    page_num=0,
-                    kind="ocria_crop_remote_refused",
-                    engine="ocria",
-                    detail=detail,
-                )
-            )
-            return None
-
-        ollama_host = self.config.ollama_host or None
-        prompt_b = (
-            GLM_TABLE_CROP_PROMPT
-            if model_b.lower().startswith("glm")
-            else OCRIA_TABLE_NO_CHART_PROMPT
-        )
-        reader_a = OCRiaEngine(
-            OCRiaConfig(
-                model=model_a,
-                ollama_host=ollama_host,
-                base_url=url_a,
-                allow_env_base_url=not forbid_remote,
-                api_key_env=OCRIA_API_KEY_ENV,
-            )
-        )
-        reader_b = OCRiaEngine(
-            OCRiaConfig(
-                model=model_b,
-                ollama_host=ollama_host,
-                base_url=url_b,
-                prompt=prompt_b,
-                allow_env_base_url=False,
-                api_key_env=OCRIA_SECOND_READER_API_KEY_ENV,
-            )
-        )
-        pair_timeout = reader_a.config.timeout + reader_b.config.timeout
-        host = reader_a.resolved_ollama_host() if reader_a.backend == "ollama" else url_a
-        return TableCropExtractor(
-            TwoReaderCropTableReader(
-                reader_a=reader_a,
-                reader_b=reader_b,
-                timeout=pair_timeout,
-                host=host,
-            )
-        )
-
-    def _resolve_crop_vlm_model(self) -> str | None:
-        """Vision model for bounded table-crop reread (dual-pass / crop fallback).
-
-        Honors ``strict_local`` and GH-154's zero-cap-pinned policy: cloud judge
-        models (any ``:cloud`` tag) are never used for crop repair under
-        either — only the local instruct VLM (``qwen3-vl:30b-a3b-instruct``)
-        or another explicitly local override.
-        """
-        from socr.core.providers import PROFILE_QWEN_LOCAL, zero_cap_pinned_forbids_cloud
-
-        # vLLM/server backend (HPC): use the HF model id served by vLLM, not an
-        # ollama tag. The crop-reader factory routes to the OpenAI-compatible
-        # reader. A configured local/HPC inference server, not paid cloud
-        # egress -- the zero-cap-pinned policy does not apply to it.
-        if self.config.qwen_backend in ("vllm", "sglang", "api"):
-            return self.config.qwen_vllm_model
-
-        if self.config.strict_local or zero_cap_pinned_forbids_cloud(self.config):
-            if self.config.judge_model and "cloud" not in self.config.judge_model:
-                return self.config.judge_model
-            return PROFILE_QWEN_LOCAL.model
-
-        if self.config.judge_model:
-            return self.config.judge_model
-        return self._resolve_judge_model()
-
-    @property
-    def _judge_sink_state(self):
-        state = getattr(self, "_judge_sink_state_local", None)
-        if state is None:
-            state = threading.local()
-            self._judge_sink_state_local = state
-        return state
-
-    def _current_judge_binding(self):
-        return getattr(self._judge_sink_state, "binding", None)
-
-    def _bind_judge_events(self, binding) -> None:
-        self._judge_sink_state.binding = binding
-
-    def _enter_judge_call(self) -> None:
-        with self._judge_call_lock:
-            self._judge_calls_in_flight += 1
-
-    def _leave_judge_call(self) -> None:
-        with self._judge_call_lock:
-            self._judge_calls_in_flight = max(0, self._judge_calls_in_flight - 1)
-
-    @property
-    def _judge_call_lock(self):
-        lock = getattr(self, "_judge_call_lock_obj", None)
-        if lock is None:
-            lock = threading.Lock()
-            self._judge_call_lock_obj = lock
-        return lock
-
     def _record_judge_event(self, state: DocumentState, event) -> None:
-        binding = self._current_judge_binding()
-        if binding is not None:
-            token, sink = binding
-            if token in self._retired_judge_tokens:
-                return  # the invocation that made this call is over
-            sink.append(event)
+        """Append a judge-side audit event unless emitted by an abandoned timeout worker."""
+        token = getattr(_JUDGE_WORKER, "token", None)
+        if token is not None:
+            with _JUDGE_CALLS_LOCK:
+                if token.get("abandoned"):
+                    return
+                state.events.append(event)
             return
-
-        active = self._judge_event_binding
-        if active is not None:
-            # A worker with no carried binding, emitting while a block is open:
-            # capture it rather than let it reach the document unattributed.
-            active[1].append(event)
-            return
-
-        if (
-            self._judge_scratch_blocks
-            and threading.get_ident() != getattr(self, "_judge_loop_thread", None)
-            and self._judge_calls_in_flight <= 0
-        ):
-            # Not the loop thread, nothing waiting on any judge: an abandoned
-            # worker from a call whose verdict was already taken as a rejection.
-            return
-
         state.events.append(event)
-
-    @property
-    def _retired_judge_tokens(self) -> set:
-        retired = getattr(self, "_retired_judge_tokens_set", None)
-        if retired is None:
-            retired = set()
-            self._retired_judge_tokens_set = retired
-        return retired
-
-    @contextmanager
-    def _judge_events_to(self, sink: list):
-        """Own every judge-side event of one re-judge, on any thread."""
-        token = object()
-        previous_binding = self._judge_event_binding
-        previous_thread_binding = self._current_judge_binding()
-        self._judge_event_binding = (token, sink)
-        self._bind_judge_events((token, sink))
-        self._judge_loop_thread = threading.get_ident()
-        self._judge_scratch_blocks += 1
-        try:
-            yield
-        finally:
-            self._retired_judge_tokens.add(token)
-            self._judge_event_binding = previous_binding
-            self._bind_judge_events(previous_thread_binding)
-
-    def _rejudge_crop_patched_page(
-        self,
-        state: DocumentState,
-        page_num: int,
-        ps,
-        bo: PageOutput,
-        accepted_text: str,
-        judge,
-        provider,
-    ) -> PageOutput:
-        """Send a crop-patched page back through the judge before it can ship.
-
-        P3's invariant is that judged bytes are shipped bytes on EVERY path, and
-        ruling step 4 (``docs/log/2026-09-01_conceptual-revision.md``) says a
-        crop reread is an escalation tool that runs before the verdict, never
-        after an accept.  ``_reread_page_tables`` patches ``best_output.text``
-        after ``route_page`` has already accepted or exhausted the ladder, so
-        its output is a NEW CANDIDATE: it goes back through the same judge, with
-        the same provider context as the reading that won.
-
-        Three things follow, and all three are load-bearing (cold review round 2):
-
-        1. **The candidate is judged clean.**  It is a fresh reading, so it is
-           presented the way a first rung's output is presented -- SUCCESS, no
-           failure mode, no rejection class, ``audit_passed`` unset by any
-           earlier verdict -- and as a COPY, because the judge legitimately
-           mutates what it is handed (pre-verdict header repair,
-           ``rejection_class``) and none of that may reach shipped output unless
-           the verdict accepts.
-        2. **An acceptance PROMOTES.**  Copying only the text left the page
-           carrying the fail-closed state ladder exhaustion had stamped
-           (``audit_passed=False``, ``native_table_structure_failed``, the floor
-           PNG), so ``_grid_authored_attempt`` still refused it and the page
-           shipped the structure-class floor rather than the bytes the judge had
-           just accepted -- the recovery was invisible.  An accepting re-judge
-           therefore leaves exactly the state a first-time acceptance leaves.
-        3. **A refusal leaves no trace on the shipped bytes.**  Judge-side events
-           are captured to a scratch list; they join ``state.events`` only if the
-           candidate is accepted.  Otherwise they describe bytes that never ship,
-           and one of them (``native_table_verifier_hard_fail``) would mark the
-           page untrusted in ``tables_trust.json``.  The refusal itself is
-           recorded as exactly one ``table_reread_rejudged`` event.
-
-        Returns the output the caller must keep using.
-        """
-        from socr.core.audit_log import AuditEvent
-
-        if bo is None:
-            return bo
-        patched_text = bo.text or ""
-        if patched_text == (accepted_text or ""):
-            return bo
-
-        # Round 3, finding 1: the crop lane is reachable on ladder exhaustion
-        # with a non-empty OPERATIONAL failure -- a provider whose read was
-        # truncated, or errored. Presenting the patched text as a fresh SUCCESS
-        # candidate would launder that failure into a terminal SUCCESS page,
-        # because the promotion below writes exactly the state a first-time
-        # acceptance writes. A crop reread repairs a TABLE; it does not repair a
-        # truncated read, and it has no evidence about the part of the page the
-        # provider never returned. Refuse before spending a judge call.
-        if (
-            bo.status is PageStatus.ERROR
-            or bo.failure_mode is FailureMode.TRUNCATED
-            or (bo.error or "").strip()
-        ):
-            self._refuse_crop_patch(
-                state,
-                page_num,
-                bo,
-                accepted_text,
-                reason=(
-                    "the winning attempt is an operational failure "
-                    f"(status={bo.status.value}, failure_mode={bo.failure_mode.value}); "
-                    "a crop reread cannot repair it"
-                ),
-                event_data={
-                    "accepted": False,
-                    "judged": False,
-                    "provider_id": getattr(provider, "id", ""),
-                },
-            )
-            return bo
-
-        candidate = replace(
-            bo,
-            text=patched_text,
-            status=PageStatus.SUCCESS,
-            failure_mode=FailureMode.NONE,
-            audit_passed=True,
-            rejection_class="",
-            judge_reason="",
-            audit_notes=list(bo.audit_notes),
-            figures=list(bo.figures),
-        )
-
-        judge_events: list = []
-        started = time.time()
-        try:
-            with self._judge_events_to(judge_events):
-                decision = judge.assess(candidate, provider)
-        except Exception as exc:
-            logger.warning(
-                "re-judge of the crop-patched p%d errored (%s); keeping the accepted text",
-                page_num,
-                exc,
-            )
-            decision = None
-        elapsed = time.time() - started
-        accepted = decision is not None and decision.accept
-
-        # Metering (round 2 finding 4, corrected in round 3). The re-judge is a
-        # second JUDGE call on a page the ladder has already paid for, and it was
-        # invisible to ``DocumentState.total_cost``, the run journal and the
-        # budget view. Round 2 attributed it to the winning OCR profile, which is
-        # wrong in both directions: a heuristic decision was journalled as the
-        # cloud engine at that engine's page price, and a paid remote judge over
-        # a local winner recorded zero.
-        #
-        # The call is priced by the model that RAN it. ``agentic_judge_model`` is
-        # the judge ``_build_page_judge`` actually built -- never re-resolved from
-        # config here, so a run degraded to heuristics cannot name the VLM that
-        # did not run. A judge model that is not one of the metered rungs runs on
-        # a host socr provides, so it costs the known 0.00 rather than "unknown".
-        judge_model = state.agentic_judge_model or JUDGE_IDENTITY_HEURISTIC
-        judge_profile = profile_by_model(judge_model)
-        judge_cost = 0.0 if judge_profile is None else judge_profile.cost_per_page_usd
-        state.record_engine_run(
-            EngineResult(
-                document_path=state.handle.path,
-                engine=judge_model,
-                status=DocumentStatus.SUCCESS if accepted else DocumentStatus.AUDIT_FAILED,
-                cost=judge_cost,
-                processing_time=elapsed,
-            ),
-            page_nums=[page_num],
-        )
-        # Durability: the sidecar persists only the winning output's
-        # ``cost_usd``, and resume rebuilds the page's ``EngineResult`` from that
-        # one field. Folding the judge call in there is what keeps a resumed
-        # run's arithmetic identical to the live one, so a partial resume cannot
-        # regain budget already spent. Same seam the equation lane uses.
-        if bo.cost_usd is None or judge_cost is None:
-            bo.cost_usd = None
-        else:
-            bo.cost_usd = bo.cost_usd + judge_cost
-
-        event_data = {
-            "accepted": accepted,
-            "judged": True,
-            "reason": (decision.reason if decision is not None else "judge errored") or "",
-            "judge_model": judge_model,
-            "judge_cost_usd": judge_cost,
-            "provider_id": getattr(provider, "id", ""),
-        }
-
-        if accepted:
-            # Promote exactly as a first-time acceptance would leave the page.
-            # The candidate's own fields are taken, so any repair the judge made
-            # before its verdict is part of the judged bytes.
-            bo.text = candidate.text
-            bo.status = candidate.status
-            bo.failure_mode = candidate.failure_mode
-            bo.rejection_class = candidate.rejection_class
-            bo.audit_passed = True
-            bo.judge_accepted = True
-            bo.judge_reason = decision.reason or ""
-            # #713: a completed acceptance retires any earlier TYPED page-judge
-            # outcome. Leaving a stale ``page_judge_timeout`` on an accepted
-            # candidate would let the credentialed stand-in describe a page
-            # whose judge did, in the end, return a verdict -- and would leave a
-            # credential minted later in this same loop claiming an incomplete
-            # page check that had completed.
-            bo.judge_outcome = ""
-            bo.table_acceptance_credential = None
-            if decision.confidence:
-                bo.confidence = decision.confidence
-            # Exhaustion stamps set BEFORE the crop lane ran. A first-time
-            # acceptance leaves none of them, and while they stand the fail-closed
-            # floor outranks the reading that was just accepted. Facts about the
-            # NATIVE layer (``native_table_unverifiable``,
-            # ``native_table_header_unattributed``, ``native_rotated_text_shredded``)
-            # are NOT cleared: they are true of the page either way.
-            ps.native_table_structure_failed = False
-            ps.scanned_table_evidence_failed = False
-            # #658: clear the sibling reason with the flag it qualifies. A
-            # released page that kept it would report a no-witness floor it no
-            # longer sits under.
-            ps.scanned_table_no_witness = False
-            # #1203: same reason. A released page that kept this would report a
-            # withheld-pending-confirmation floor it no longer sits under.
-            ps.scanned_table_withheld_unconfirmed = False
-            # #1270: and the fourth cause, for the same reason.
-            ps.scanned_table_witness_unverifiable = False
-            # #1048: the patched text PASSED the source-evidence check (this judge
-            # chain contains it), so the unchecked/disputed claims about the old
-            # reading no longer describe what ships: clear them, the disposition
-            # this path set, and the mark with them. A refused patch (the other
-            # branch) keeps all of it, link included.
-            from socr.tables.source_evidence import html_table_for_check
-
-            # Clear only when EVERY table on the page was read by the check: an HTML table
-            # it cannot parse stays unchecked, and keeps the page mark and its table marks.
-            _html_unchecked = html_table_for_check(candidate.text)[1]
-            if ps.unchecked_table_kind and not _html_unchecked:
-                if ps.table_ladder_disposition in (
-                    FailureMode.TABLE_REJECTED,
-                    FailureMode.TABLE_UNVERIFIED,
-                ):
-                    ps.table_ladder_disposition = None
-                ps.unchecked_table_kind = ""
-                ps.unchecked_table_values = ""
-                ps.unchecked_table_value_list = []
-            if not _html_unchecked:
-                bo.table_disputed = ""
-                bo.table_disputed_values = ()
-                bo.table_unverifiable = ""
-            # The floor PNG is the link target of the marks; keep it while any mark stays.
-            if not (_html_unchecked and ps.unchecked_table_kind):
-                ps.d3_floor_png_ref = ""
-            ps.rotated_shred_png_ref = ""
-            ps.invisible_scan_png_ref = ""
-            ps.prior_ocr_page_png_ref = ""
-            state.events.extend(judge_events)
-            state.events.append(
-                AuditEvent(
-                    page_num=page_num,
-                    kind="table_reread_rejudged",
-                    engine=bo.engine or "",
-                    detail=(
-                        "crop reread patched the page and the judge accepted the "
-                        f"patched text ({decision.reason or 'accepted'})"
-                    ),
-                    data=event_data,
-                )
-            )
-            return bo
-
-        self._refuse_crop_patch(
-            state,
-            page_num,
-            bo,
-            accepted_text,
-            reason=event_data["reason"],
-            event_data=event_data,
-        )
-        return bo
-
-    def _refuse_crop_patch(
-        self,
-        state: DocumentState,
-        page_num: int,
-        bo: PageOutput,
-        accepted_text: str,
-        *,
-        reason: str,
-        event_data: dict,
-    ) -> None:
-        """Put back the bytes that were already judged, and say why, once.
-
-        ``bo.judge_reason`` is deliberately NOT overwritten: it records the route
-        verdict on the bytes that still ship, not a verdict on bytes that do not.
-        """
-        from socr.core.audit_log import AuditEvent
-
-        bo.text = accepted_text or ""
-        bo.audit_notes.append(
-            f"crop reread patch refused p{page_num} ({reason}); "
-            "shipped the previously accepted text"
-        )
-        data = dict(event_data)
-        data["reason"] = reason
-        data["accepted"] = False
-        state.events.append(
-            AuditEvent(
-                page_num=page_num,
-                kind="table_reread_rejudged",
-                engine=bo.engine or "",
-                detail=(
-                    f"crop reread patched the page but it was refused ({reason}); "
-                    "the previously accepted bytes ship"
-                ),
-                data=data,
-            )
-        )
 
     def _local_backend_is_openai_compatible(self) -> bool:
         """True when this run's local VLM is served over an OpenAI-compatible API.

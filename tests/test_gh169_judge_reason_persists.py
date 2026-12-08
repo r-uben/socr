@@ -155,10 +155,11 @@ def test_the_production_sites_are_the_ones_being_described() -> None:
     # table-withhold lane takes is a fresh output that never passes the per-attempt loop above, so
     # it records the verdict its own single-rung ``route_page`` gave it. It copies the reason of
     # that rung, unconditionally, and invents none -- the property GH-169 is about.
+    # GH-1468 / W5-01 retired `_rejudge_crop_patched_page`, removing the
+    # `decision.reason or ''` site.
     assert other_rhs == [
         "_SETTLED_TABLE_CLAIM_RE.sub('', _reason).strip('; ')",
         "decision.attempts[0].reason or ''",
-        "decision.reason or ''",
     ], f"unexpected judge_reason assignment site(s) in the pipeline: {other_rhs}"
     assigns = [attempt_assign]
     rhs = ast.unparse(assigns[0].value)

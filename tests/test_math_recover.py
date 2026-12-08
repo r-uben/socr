@@ -706,7 +706,6 @@ def _process_two_pages(tmp_path: Path, replies: list[str]):
             lambda self: [PROFILE_QWEN_LOCAL],
         ),
         patch.object(UnifiedPipeline, "_resolve_judge_model", lambda self: ""),
-        patch.object(UnifiedPipeline, "_resolve_crop_vlm_model", lambda self, *a, **k: None),
         patch(
             "socr.math.recover.latex_for_image",
             side_effect=lambda png, **kwargs: next(pending),

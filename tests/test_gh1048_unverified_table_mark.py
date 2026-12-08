@@ -513,25 +513,6 @@ def _rejudge_setup(tmp_path):
     return state, ps, bo
 
 
-@pytest.mark.parametrize("passes", [True, False])
-def test_crop_rejudge_clears_or_keeps_the_unchecked_claims(tmp_path, passes) -> None:
-    """P1-4: a patch that passes the source-evidence check retires the claims about the old
-    reading; a refused patch keeps everything, link included."""
-    state, ps, bo = _rejudge_setup(tmp_path)
-    pipe = UnifiedPipeline(PipelineConfig(quiet=True, judge_backend="heuristic"))
-    pipe._rejudge_crop_patched_page(
-        state, 1, ps, bo, "old text", _RejudgeAccepts(passes), PROFILE_QWEN_LOCAL
-    )
-    if passes:
-        assert (ps.unchecked_table_kind, bo.table_disputed) == ("", "")
-        assert ps.table_ladder_disposition is None
-        assert manifest._apply_unverified_table_mark(bo, ps) is bo
-    else:
-        assert ps.unchecked_table_kind == "disputed" and bo.table_disputed
-        assert ps.table_ladder_disposition is FailureMode.TABLE_REJECTED
-        assert "figures/failed_table_p1.png" in ps.d3_floor_png_ref
-
-
 # ---------------------------------------------------------------------------
 # Escalation is kept: the mark is applied only where the floor would be
 # ---------------------------------------------------------------------------
@@ -1318,25 +1299,6 @@ def test_html_retry_is_checked_not_waved_through(tmp_path, monkeypatch) -> None:
 def _mk(path):
     path.mkdir(parents=True, exist_ok=True)
     return path
-
-
-def test_crop_acceptance_keeps_state_while_an_unparseable_html_table_remains(tmp_path) -> None:
-    state, ps, bo = _rejudge_setup(tmp_path)
-    pipe = UnifiedPipeline(PipelineConfig(quiet=True, judge_backend="heuristic"))
-    bo.text = f"{_PROSE}\n\n{_TABLE}\n{_HTML_BAD}\n"
-    pipe._rejudge_crop_patched_page(
-        state, 1, ps, bo, "old text", _RejudgeAccepts(True), PROFILE_QWEN_LOCAL
-    )
-    assert ps.unchecked_table_kind == "disputed"
-    assert ps.table_ladder_disposition is FailureMode.TABLE_REJECTED
-    assert "figures/failed_table_p1.png" in ps.d3_floor_png_ref
-    assert bo.table_disputed
-    # Difference: the same acceptance with no HTML left clears everything.
-    state2, ps2, bo2 = _rejudge_setup(_mk(tmp_path / "b"))
-    pipe._rejudge_crop_patched_page(
-        state2, 1, ps2, bo2, "old text", _RejudgeAccepts(True), PROFILE_QWEN_LOCAL
-    )
-    assert ps2.unchecked_table_kind == "" and ps2.table_ladder_disposition is None
 
 
 def test_the_linked_page_image_is_a_discovered_asset_and_replays(tmp_path) -> None:

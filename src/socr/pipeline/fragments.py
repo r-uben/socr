@@ -92,29 +92,6 @@ def _grid_authored_by_socr(lines: list[str], grid, page_num: int, regions: int) 
     return False
 
 
-def _route_page_table_escalation_signal(decision, ladder: list) -> bool:
-    """Return route evidence that should join the table score signal.
-
-    ``route_page`` deliberately owns provider/judge escalation, while the
-    table lane runs immediately after it.  A native verifier rejection that
-    caused another rung to run is therefore useful evidence even when the
-    final rung happens to look perfect to the native-text score.  Likewise,
-    an exhausted ladder on a table page should get the bounded crop/tool
-    opportunity before the later table-judge terminal is produced.
-
-    This reads the route decision and attempt reasons only.  In particular,
-    ``PageOutput.audit_passed`` is a winner-selection field, not a routing
-    signal, and must not be used here.
-    """
-    attempts = getattr(decision, "attempts", ())
-    if any(
-        not attempt.accepted and (attempt.reason or "").startswith("native_table_verifier:")
-        for attempt in attempts[:-1]
-    ):
-        return True
-    return bool(ladder) and not decision.accepted and len(attempts) >= len(ladder)
-
-
 def _mark_escalation_not_received(ps) -> None:
     """GH-851: a page that needed escalation and did not get it ships DEMOTED.
 

@@ -360,10 +360,6 @@ def test_every_converted_site_keeps_its_previous_slash_behaviour(
             lambda: _post_generate(host, "m", "p", "aQ==", 5.0),
             "//api/generate",
         ),
-        "extract.read_crop": (
-            lambda: extract._ollama_read_crop(host, "m", "p", "aQ==", 5.0),
-            "//api/generate",
-        ),
         "recover": (
             lambda: recover.latex_for_image(b"png", host=host, timeout=5.0),
             "//api/generate",

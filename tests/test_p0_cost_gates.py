@@ -399,7 +399,6 @@ class TestCorruptMathCostBudgetIntegrity:
                     )
                 ],
             ),
-            patch.object(pipe, "_resolve_crop_vlm_model", return_value=None),
             patch.object(pipe, "_resolve_judge_model", return_value=""),
         ):
             result = pipe.process(pdf, tmp_path / "out")
@@ -604,7 +603,6 @@ class TestCellGuardAndTranscriberBudgets:
                     return_value=[PROFILE_QWEN_LOCAL, PROFILE_GEMINI],
                 ),
                 patch.object(pipe, "_resolve_judge_model", return_value=""),
-                patch.object(pipe, "_resolve_crop_vlm_model", return_value=None),
                 patch.object(pipe, "_plan_native_table_first", return_value=None),
                 patch.object(pipe, "_withhold_contradicted_unverified_tables", return_value=None),
                 patch.object(pipe, "_build_table_judge_rungs", return_value=[_accept_rung]),
@@ -717,7 +715,6 @@ class TestCellGuardAndTranscriberBudgets:
                     return_value=[PROFILE_QWEN_LOCAL, PROFILE_GEMINI],
                 ),
                 patch.object(pipe, "_resolve_judge_model", return_value=""),
-                patch.object(pipe, "_resolve_crop_vlm_model", return_value=None),
                 patch.object(pipe, "_plan_native_table_first", side_effect=_plan),
                 patch.object(pipe, "_transcribe_cell_token", side_effect=_transcribe),
                 budget_patch,
@@ -929,7 +926,6 @@ class TestGemmaTimeoutGuard:
             with (
                 patch.object(pipe, "_available_engines_for_agentic", return_value=[profile]),
                 patch.object(pipe, "_resolve_judge_model", return_value=""),
-                patch.object(pipe, "_resolve_crop_vlm_model", return_value=None),
                 patch("socr.pipeline.orchestrator.route_page", side_effect=_fake_route),
                 patch("socr.pipeline.orchestrator.probe_ollama_idle", side_effect=_busy_probe),
             ):

@@ -169,7 +169,7 @@ def test_prerotate_returns_the_matrix_and_mutates_it() -> None:
 # the hand-drift this exists to stop instead of ending it.
 _MUTATE_ONLY_SITES = {
     ("pipeline/orchestrator.py", "_render_adjudication_crop"),
-    ("tables/extract.py", "_render_crop"),
+    # ("tables/extract.py", "_render_crop") retired in GH-1468 / W5-01.
     ("tables/source_evidence.py", "_render_crop_pixmap"),
     ("tables/source_evidence.py", "_text_layer_ink_matrix"),
     ("tables/source_evidence.py", "build_scanned_evidence"),

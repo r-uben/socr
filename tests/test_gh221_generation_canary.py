@@ -24,8 +24,6 @@ import pytest
 
 from socr.tables import extract as extract_mod
 from socr.tables.extract import (
-    TableCropExtractor,
-    _CropTimeoutError,
     probe_ollama_idle,
     probe_openai_server_idle,
 )
@@ -187,52 +185,6 @@ def test_openai_canary_exercises_the_vision_path_not_a_text_one(monkeypatch) -> 
     image_parts = [part for part in content if part.get("type") == "image_url"]
     assert image_parts, "the OpenAI-compatible canary sent no image_url part"
     assert image_parts[0]["image_url"]["url"].startswith("data:image/png;base64,")
-
-
-# ---------------------------------------------------------------------------
-# AC3 — the canary must not run on the happy path (no timeout observed).
-# ---------------------------------------------------------------------------
-
-
-def test_canary_never_fires_on_a_successful_crop_read(tmp_path, monkeypatch) -> None:
-    """AC3 — a page with no timeout must not gain a generation call.
-
-    ``TableCropExtractor.extract`` is the real call site that reaches
-    ``_probe_reader_idle`` -> the canary, gated behind ``except
-    _CropTimeoutError``. Driving it with a reader that never times out must
-    produce zero POST calls: the canary piggybacks on the crop reader's own
-    post-timeout call site, it does not add a call of its own to the per-page
-    happy path.
-    """
-    fitz = pytest.importorskip("fitz")
-    from socr.tables.locate import TableBox
-
-    post_calls: list[str] = []
-    monkeypatch.setattr(extract_mod.httpx, "post", lambda url, *a, **k: post_calls.append(url))
-
-    pdf = tmp_path / "t.pdf"
-    doc = fitz.open()
-    doc.new_page(width=500, height=600)
-    doc.save(str(pdf))
-    doc.close()
-
-    class _HealthyReader:
-        host = "http://localhost:11434"
-        model = "qwen3-vl:30b-a3b-instruct"
-        timeout = 120.0
-
-        def read(self, image_path) -> str:
-            return "| a | b |\n| - | - |\n| 1 | 2 |\n"
-
-    extractor = TableCropExtractor(reader=_HealthyReader())
-    box = TableBox(bbox=(100.0, 100.0, 400.0, 400.0), source="ruled")
-
-    crops = extractor.extract(pdf, 1, [box])
-
-    assert crops and crops[0].markdown.strip(), "the happy-path crop read did not run at all"
-    assert post_calls == [], (
-        f"a generation canary POST fired with no timeout observed: {post_calls}"
-    )
 
 
 # ---------------------------------------------------------------------------

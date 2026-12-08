@@ -547,7 +547,7 @@ class TablesTrust:
             f"({self.flag_count} flag(s)): {', '.join(str(n) for n in self.untrusted_pages)}"
         )
         if eligible:
-            line += f"; {eligible} patch-eligible (see --auto-patch-tables)"
+            line += f"; {eligible} patch-eligible (see socr-refinalize-tables)"
         return line
 
 

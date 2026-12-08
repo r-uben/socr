@@ -364,20 +364,13 @@ class PipelineConfig:
     # inline in the page-major loop, so an unbounded call stalls the whole document.
     escalation_timeout_sec: float = 120.0
 
-    # The crop reread is an opt-in escalation tool.  It is selected only after
-    # the shared table-disagreement signal fires; keeping this off by default
-    # also preserves the cheap ordinary accepted-page lifecycle.
+    # Retired Stage-1 inline dual-pass table-crop lane (GH-1468 / W5-01).
+    # Fields remain default-off on PipelineConfig for backwards compatibility
+    # with callers constructing PipelineConfig(dual_pass_tables=False); enabling
+    # any of them fails closed in CLI build_config and UnifiedPipeline.__init__.
+    # Use ``socr-refinalize-tables`` (Stage 2) for offline table re-extraction.
     dual_pass_tables: bool = False
-    # Auto-patch the crop reading into the page on disagreement. Default OFF
-    # (flag-only): the crop reader's numeric fidelity is unproven, and a silent
-    # wrong patch to a research number is worse than a missed correction. Opt in
-    # with --auto-patch-tables once the crop reader is trusted on held-out data.
     auto_patch_tables: bool = False
-    # Opt-in two-reader table-crop verification (OCRia-1 + independent second
-    # local/vLLM reader such as GLM-OCR or LightOnOCR-2) inside the signal-triggered
-    # dual-pass crop lane. Automatically enables dual-pass crops unless --native-only
-    # is set; under --strict-local or pinned --max-cost-per-page 0, remote vLLM URLs
-    # (including OCRIA_BASE_URL) and :cloud tags are refused.
     ocria_table_crops: bool = False
     ocria_model: str = ""
     ocria_base_url: str = ""
@@ -870,3 +863,28 @@ def _fallback_engine_set(self: PipelineConfig, value: EngineType) -> None:
 
 
 PipelineConfig.fallback_engine = property(_fallback_engine_get, _fallback_engine_set)  # type: ignore[attr-defined]
+
+
+def retired_d0_table_crop_fields(config: PipelineConfig) -> list[str]:
+    """Return any retired Stage-1 inline table-crop (D0) fields set on *config*.
+
+    GH-1468 / W5-01 retired the Stage-1 dual-pass / OCRia inline table-crop
+    lane. Offline table re-extraction lives in ``socr-refinalize-tables``.
+    """
+    active: list[str] = []
+    if config.dual_pass_tables:
+        active.append("dual_pass_tables")
+    if config.auto_patch_tables:
+        active.append("auto_patch_tables")
+    if config.ocria_table_crops:
+        active.append("ocria_table_crops")
+    for field_name in (
+        "ocria_model",
+        "ocria_base_url",
+        "ocria_second_reader_model",
+        "ocria_second_reader_base_url",
+    ):
+        val = getattr(config, field_name, "")
+        if val:
+            active.append(field_name)
+    return active

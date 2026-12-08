@@ -19,20 +19,13 @@ Fail-closed invariants:
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
-from pathlib import Path
-from typing import Any, Protocol, TypeVar
-
-import httpx
+from collections.abc import Sequence
+from typing import Any, TypeVar
 
 from socr.core.html_tables import convert_html_tables
 from socr.tables.second_reader import (
     MINUS_CHARS,
     TILDE,
-    Agreement,
-    Difference,
-    compare_readings,
     row_numbers,
 )
 
@@ -73,27 +66,6 @@ _PERIOD_TOKEN_RE = re.compile(r"\b(?:Q[1-4]|H[12])\b", re.I)
 _SIGN_BEFORE_DIGIT_RE = re.compile(rf"[{re.escape(MINUS_CHARS)}{re.escape(TILDE)}]\s*\.?\d")
 _DECIMAL_OR_FRAC_RE = re.compile(r"\d+\.\d+|\.\d+|\d+\s*/\s*\d+")
 _STANDALONE_YEAR_RE = re.compile(r"^(1[89]\d{2}|20\d{2})$")
-
-
-class TableCropReader(Protocol):
-    """Protocol satisfied by :class:`socr.engines.ocria.OCRiaEngine` and reader callables."""
-
-    def read_image(self, image: Path | str | bytes) -> tuple[str, str | None]: ...
-
-
-@dataclass(frozen=True)
-class CropAgreementResult:
-    """Verdict of running two independent free readers on the same tight table crop."""
-
-    agreed: bool
-    #: Verified canonical Markdown when ``agreed`` is True; empty string when failed closed.
-    markdown: str
-    differences: tuple[Difference, ...]
-    reader_a_model: str
-    reader_b_model: str
-    reader_a_markdown: str = ""
-    reader_b_markdown: str = ""
-    unknown_reason: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -427,21 +399,6 @@ def _extract_markdown_table_blocks(text: str) -> list[str]:
     return blocks
 
 
-def _converted_reading_markdown(html_or_md: str) -> str:
-    """Convert HTML ``<table>`` blocks to Markdown WITHOUT stripping context or deduplicating headers.
-
-    Used to produce the verified ``CropAgreementResult.markdown`` once two readers
-    agree, so surrounding table titles, units, footnotes, and the full multiset of
-    numeric tokens from reader A's reading are preserved verbatim.
-    """
-    if not (html_or_md or "").strip():
-        return ""
-    unfenced, open_fence = _unfenced_if_closed(html_or_md)
-    if open_fence:
-        return html_or_md
-    return convert_html_tables(unfenced).strip()
-
-
 def normalize_html_table_for_comparison(html_or_md: str) -> str:
     """Extract table blocks, convert HTML to Markdown, and normalize spanned year headers.
 
@@ -493,233 +450,3 @@ def normalize_html_table_for_comparison(html_or_md: str) -> str:
 extract_markdown_table_blocks = _extract_markdown_table_blocks
 has_unclosed_markup = _has_unclosed_markup
 unfenced_if_closed = _unfenced_if_closed
-
-
-# ---------------------------------------------------------------------------
-# 3. Two-reader table crop verification
-# ---------------------------------------------------------------------------
-
-
-def _reader_model_name(reader: Any) -> str:
-    for attr in ("model",):
-        val = getattr(reader, attr, None)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-    cfg = getattr(reader, "config", None)
-    if cfg is not None:
-        val = getattr(cfg, "model", None)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-    for attr in ("name", "__name__"):
-        val = getattr(reader, attr, None)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-    return type(reader).__name__
-
-
-def _invoke_reader(
-    reader: TableCropReader | Callable[[Path], str | tuple[str, str | None]],
-    crop_path: Path,
-) -> tuple[str, str | None]:
-    if hasattr(reader, "read_image") and callable(reader.read_image):
-        result = reader.read_image(crop_path)
-    elif callable(reader):
-        result = reader(crop_path)
-    else:
-        raise TypeError(f"Table crop reader must provide .read_image() or be callable: {reader!r}")
-    if isinstance(result, tuple) and len(result) == 2:
-        raw_text, finish_reason = result
-        return (str(raw_text or ""), str(finish_reason) if finish_reason is not None else None)
-    return (str(result or ""), None)
-
-
-def verify_table_crop_two_readers(
-    crop_path: Path | str,
-    *,
-    reader_a: TableCropReader | Callable[[Path], str | tuple[str, str | None]],
-    reader_b: TableCropReader | Callable[[Path], str | tuple[str, str | None]],
-) -> CropAgreementResult:
-    """Run two independent free readers on *crop_path* and compare both directions.
-
-    Fails closed (``agreed=False``, ``markdown=""``) on:
-      * any reader exception, empty output, truncation (``finish_reason == "length"``),
-        or unclosed code fence / HTML table;
-      * ``Agreement.UNKNOWN`` (e.g. no numeric tokens on either side);
-      * any data-row discrepancy (digit swap, sign flip, missing/extra value) in
-        either ``a -> b`` or ``b -> a``.
-    """
-    path = Path(crop_path)
-    model_a = _reader_model_name(reader_a)
-    model_b = _reader_model_name(reader_b)
-
-    try:
-        raw_a, finish_a = _invoke_reader(reader_a, path)
-    except (TimeoutError, httpx.TimeoutException):
-        # Propagate reader timeouts so TableCropExtractor emits
-        # ``dualpass_crop_timeout`` and trips the cascade guard instead of
-        # calling reader_b against a wedged backend.
-        raise
-    except Exception as exc:
-        return CropAgreementResult(
-            agreed=False,
-            markdown="",
-            differences=(),
-            reader_a_model=model_a,
-            reader_b_model=model_b,
-            unknown_reason=f"reader_a_error: {type(exc).__name__}: {exc}",
-        )
-
-    try:
-        raw_b, finish_b = _invoke_reader(reader_b, path)
-    except (TimeoutError, httpx.TimeoutException):
-        raise
-    except Exception as exc:
-        return CropAgreementResult(
-            agreed=False,
-            markdown="",
-            differences=(),
-            reader_a_model=model_a,
-            reader_b_model=model_b,
-            unknown_reason=f"reader_b_error: {type(exc).__name__}: {exc}",
-        )
-
-    trunc_a = finish_a == "length"
-    trunc_b = finish_b == "length"
-    norm_a = normalize_html_table_for_comparison(raw_a)
-    norm_b = normalize_html_table_for_comparison(raw_b)
-
-    if trunc_a or trunc_b:
-        which = "both" if (trunc_a and trunc_b) else ("reader_a" if trunc_a else "reader_b")
-        return CropAgreementResult(
-            agreed=False,
-            markdown="",
-            differences=(),
-            reader_a_model=model_a,
-            reader_b_model=model_b,
-            reader_a_markdown=norm_a,
-            reader_b_markdown=norm_b,
-            unknown_reason=f"{which}_truncated",
-        )
-
-    unclosed_a = _has_unclosed_markup(raw_a)
-    unclosed_b = _has_unclosed_markup(raw_b)
-    if unclosed_a or unclosed_b:
-        which = (
-            "both" if (unclosed_a and unclosed_b) else ("reader_a" if unclosed_a else "reader_b")
-        )
-        return CropAgreementResult(
-            agreed=False,
-            markdown="",
-            differences=(),
-            reader_a_model=model_a,
-            reader_b_model=model_b,
-            reader_a_markdown=norm_a,
-            reader_b_markdown=norm_b,
-            unknown_reason=f"{which}_unclosed_markup",
-        )
-
-    if not norm_a.strip() or not norm_b.strip():
-        which = "reader_a" if not norm_a.strip() else "reader_b"
-        return CropAgreementResult(
-            agreed=False,
-            markdown="",
-            differences=(),
-            reader_a_model=model_a,
-            reader_b_model=model_b,
-            reader_a_markdown=norm_a,
-            reader_b_markdown=norm_b,
-            unknown_reason=f"{which}_empty",
-        )
-
-    verdict_ab = compare_readings(norm_a, norm_b, chart_picture=False, reader_truncated=trunc_b)
-    verdict_ba = compare_readings(norm_b, norm_a, chart_picture=False, reader_truncated=trunc_a)
-
-    agreed = verdict_ab.outcome is Agreement.AGREE and verdict_ba.outcome is Agreement.AGREE
-    combined_diffs: list[Difference] = []
-    seen_diffs: set[Difference] = set()
-    for diff in (*verdict_ab.differences, *verdict_ba.differences):
-        if diff not in seen_diffs:
-            seen_diffs.add(diff)
-            combined_diffs.append(diff)
-
-    unknown_reason = ""
-    if not agreed:
-        reasons = [r for r in (verdict_ab.unknown_reason, verdict_ba.unknown_reason) if r]
-        unknown_reason = "; ".join(dict.fromkeys(reasons))
-
-    shipped_markdown = ""
-    if agreed:
-        candidate = _converted_reading_markdown(raw_a)
-        # Fail closed if the shipped reading contains more Markdown table blocks
-        # than ``norm_a`` actually compared (e.g. a table hidden inside a
-        # furniture tag that was stripped from comparison).
-        if len(_extract_markdown_table_blocks(candidate)) > len(
-            _extract_markdown_table_blocks(norm_a)
-        ):
-            agreed = False
-            unknown_reason = "uncompared_table_content"
-        else:
-            shipped_markdown = candidate
-
-    return CropAgreementResult(
-        agreed=agreed,
-        markdown=shipped_markdown,
-        differences=tuple(combined_diffs),
-        reader_a_model=model_a,
-        reader_b_model=model_b,
-        reader_a_markdown=norm_a,
-        reader_b_markdown=norm_b,
-        unknown_reason=unknown_reason,
-    )
-
-
-class TwoReaderCropTableReader:
-    """``TableReader`` adapter wrapping two independent crop readers (e.g. OCRia-1 + GLM-OCR).
-
-    Drops directly into :class:`socr.tables.extract.TableCropExtractor`. On
-    bidirectional agreement, returns the un-deduped converted Markdown from
-    *reader_a*. On any disagreement, truncation, unclosed markup, empty output,
-    or reader error, records the exact cause in :attr:`last_failure_reason` and
-    returns ``""`` so ``TableCropExtractor`` emits a ``dualpass_crop_failed``
-    distrust sentinel and blocks auto-patching (fail closed). Reader timeouts
-    propagate out of :meth:`read` so ``TableCropExtractor`` records
-    ``dualpass_crop_timeout`` and engages the backend cascade guard.
-    """
-
-    def __init__(
-        self,
-        reader_a: TableCropReader | Callable[[Path], str | tuple[str, str | None]],
-        reader_b: TableCropReader | Callable[[Path], str | tuple[str, str | None]],
-        *,
-        timeout: float = 120.0,
-        host: str = "",
-    ) -> None:
-        self.reader_a = reader_a
-        self.reader_b = reader_b
-        self.timeout = timeout
-        self.host = host
-        # Expose reader_a's real model tag and transport backend so
-        # TableCropExtractor's idle canary probes the matching endpoint.
-        self.model = _reader_model_name(reader_a)
-        self.backend = getattr(reader_a, "backend", "ollama")
-        self.pair_name = f"{self.model}+{_reader_model_name(reader_b)}"
-        self.last_result: CropAgreementResult | None = None
-        self.last_failure_reason: str = ""
-
-    def read(self, image_path: Path) -> str:
-        res = verify_table_crop_two_readers(
-            image_path,
-            reader_a=self.reader_a,
-            reader_b=self.reader_b,
-        )
-        self.last_result = res
-        if res.agreed and res.markdown.strip():
-            self.last_failure_reason = ""
-            return res.markdown
-        if res.unknown_reason:
-            self.last_failure_reason = f"two_reader_unverified:{res.unknown_reason}"
-        elif res.differences:
-            self.last_failure_reason = f"two_reader_disagree({len(res.differences)} diffs)"
-        else:
-            self.last_failure_reason = "two_reader_unverified"
-        return ""

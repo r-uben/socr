@@ -95,43 +95,6 @@ def _state(tmp_path: Path, text: str = "old"):
 
 
 # ---------------------------------------------------------------------------
-# 1 — an operational failure is not something a table crop repairs
-# ---------------------------------------------------------------------------
-
-
-class TestOperationalFailureIsNotLaundered:
-    def test_rejudge_does_not_erase_an_operational_truncation(self, tmp_path: Path) -> None:
-        state, ps, bo = _state(tmp_path, text="patched table")
-        bo.status = PageStatus.ERROR
-        bo.failure_mode = FailureMode.TRUNCATED
-        bo.error = "completion stopped at token limit"
-        pipeline = UnifiedPipeline(PipelineConfig(quiet=True, judge_backend="heuristic"))
-
-        direct = _AcceptSuccessOnly().assess(bo, PROFILE_GEMINI)
-        assert not direct.accept, "control: the same bytes cannot be accepted as an ERROR output"
-
-        pipeline._rejudge_crop_patched_page(
-            state, 1, ps, bo, "old table", _AcceptSuccessOnly(), PROFILE_GEMINI
-        )
-        assert bo.status is PageStatus.ERROR
-        assert bo.failure_mode is FailureMode.TRUNCATED
-        assert bo.text == "old table", "the unjudgeable patch must not ship either"
-        refusals = [e for e in state.events if e.kind == "table_reread_rejudged"]
-        assert refusals and not (refusals[0].data or {}).get("accepted", True)
-
-    def test_a_clean_incumbent_is_still_promoted(self, tmp_path: Path) -> None:
-        """Control: the refusal above is about the operational failure, not a
-        blanket refusal of every promotion."""
-        state, ps, bo = _state(tmp_path, text="patched table")
-        pipeline = UnifiedPipeline(PipelineConfig(quiet=True, judge_backend="heuristic"))
-        pipeline._rejudge_crop_patched_page(
-            state, 1, ps, bo, "old table", _AcceptSuccessOnly(), PROFILE_GEMINI
-        )
-        assert bo.text == "patched table"
-        assert bo.audit_passed is True
-
-
-# ---------------------------------------------------------------------------
 # 2 — the equation seam reuses main's guards, and they are stronger
 # ---------------------------------------------------------------------------
 
@@ -307,8 +270,11 @@ class TestImageRefSanitizerIsSubtractiveOutsideMarkers:
 
 
 class TestJudgeEventOwnership:
-    def test_timed_out_rejudge_cannot_leak_a_late_event(self, tmp_path: Path) -> None:
-        state, ps, bo = _state(tmp_path, text="patched")
+    def test_timed_out_worker_late_event_is_dropped(self, tmp_path: Path) -> None:
+        """An abandoned ``_TimeoutJudge`` worker must not append late audit events."""
+        from socr.judge.judge import PageJudgeTimeoutError
+
+        state, _ps, bo = _state(tmp_path, text="candidate")
         pipeline = UnifiedPipeline(PipelineConfig(quiet=True, judge_backend="heuristic"))
         release = threading.Event()
         finished = threading.Event()
@@ -325,125 +291,27 @@ class TestJudgeEventOwnership:
                 finished.set()
                 return AcceptDecision(accept=False, reason="late hard fail")
 
-        judge = pipeline._TimeoutJudge(_LateEventJudge(), timeout_sec=0.01)
-        pipeline._rejudge_crop_patched_page(state, 1, ps, bo, "old", judge, PROFILE_GEMINI)
+        judge = pipeline._TimeoutJudge(_LateEventJudge(), timeout_sec=0.01, owner=pipeline)
+        with pytest.raises(PageJudgeTimeoutError):
+            judge.assess(bo, PROFILE_GEMINI)
         release.set()
         assert finished.wait(timeout=2)
         assert "late_candidate_hard_fail" not in [e.kind for e in state.events]
 
-    def test_a_timed_out_worker_cannot_reach_a_later_rejudge(self, tmp_path: Path) -> None:
-        """Cross-talk: the abandoned worker of re-judge A must not land in the
-        scratch list of re-judge B, whose events DO reach the document."""
-        state, ps, bo = _state(tmp_path, text="patched-a")
+    def test_on_time_worker_event_is_recorded(self, tmp_path: Path) -> None:
+        """Control: an on-time worker's event still reaches ``state.events``."""
+        state, _ps, bo = _state(tmp_path, text="candidate")
         pipeline = UnifiedPipeline(PipelineConfig(quiet=True, judge_backend="heuristic"))
-        a_running = threading.Event()
-        b_running = threading.Event()
-        a_emitted = threading.Event()
 
-        class _SlowJudgeA:
+        class _FastJudge:
             def assess(self, output, provider):
-                a_running.set()
-                b_running.wait(timeout=2)
                 pipeline._record_judge_event(
                     state,
-                    AuditEvent(page_num=1, kind="late_from_a", engine="gemini", detail="x"),
+                    AuditEvent(page_num=1, kind="on_time_event", engine="gemini", detail="ok"),
                 )
-                a_emitted.set()
-                return AcceptDecision(accept=False, reason="late")
+                return AcceptDecision(accept=True, reason="ok")
 
-        class _JudgeB:
-            def assess(self, output, provider):
-                b_running.set()
-                assert a_emitted.wait(timeout=2)
-                pipeline._record_judge_event(
-                    state,
-                    AuditEvent(page_num=1, kind="from_b", engine="gemini", detail="x"),
-                )
-                return AcceptDecision(accept=True, reason="b accepted")
-
-        judge_a = pipeline._TimeoutJudge(_SlowJudgeA(), timeout_sec=0.01, owner=pipeline)
-        pipeline._rejudge_crop_patched_page(state, 1, ps, bo, "old", judge_a, PROFILE_GEMINI)
-        assert a_running.wait(timeout=2)
-
-        bo.text = "patched-b"
-        judge_b = pipeline._TimeoutJudge(_JudgeB(), timeout_sec=5.0, owner=pipeline)
-        pipeline._rejudge_crop_patched_page(state, 1, ps, bo, "old", judge_b, PROFILE_GEMINI)
-
-        kinds = [e.kind for e in state.events]
-        assert "late_from_a" not in kinds, "an abandoned worker's event reached the document"
-        assert "from_b" in kinds, "the accepting re-judge's own events must be kept"
-
-
-# ---------------------------------------------------------------------------
-# 4 — the re-judge is attributed to the judge, and survives resume
-# ---------------------------------------------------------------------------
-
-
-class TestRejudgeMeteringAttribution:
-    def test_heuristic_rejudge_is_not_charged_as_gemini_ocr(self, tmp_path: Path) -> None:
-        state, ps, bo = _state(tmp_path, text="patched")
-        pipeline = UnifiedPipeline(PipelineConfig(quiet=True, judge_backend="heuristic"))
-        pipeline._rejudge_crop_patched_page(
-            state, 1, ps, bo, "old", _AcceptSuccessOnly(), PROFILE_GEMINI
-        )
-        run = state.engine_runs[-1]
-        assert run.engine == "heuristic"
-        assert run.cost == 0.0
-
-    def test_the_event_names_the_judge_that_actually_ran(self, tmp_path: Path) -> None:
-        """`state.agentic_judge_model` records the judge that was BUILT; a
-        degraded-to-heuristic run must not be journalled as the VLM that never
-        ran."""
-        state, ps, bo = _state(tmp_path, text="patched")
-        state.agentic_judge_model = "heuristic"
-        pipeline = UnifiedPipeline(PipelineConfig(quiet=True, judge_backend="ollama"))
-        with patch.object(pipeline, "_resolve_judge_model", return_value="some-vlm:latest"):
-            pipeline._rejudge_crop_patched_page(
-                state, 1, ps, bo, "old", _AcceptSuccessOnly(), PROFILE_GEMINI
-            )
-        event = [e for e in state.events if e.kind == "table_reread_rejudged"][-1]
-        assert (event.data or {})["judge_model"] == "heuristic"
-        assert state.engine_runs[-1].engine == "heuristic"
-
-    def test_rejudge_cost_survives_terminal_resume(self, tmp_path: Path) -> None:
-        state, ps, bo = _state(tmp_path, text="patched")
-        # #885: this test is about spend-attribution resume, not engine
-        # selection; pin the engine so the AUTO default does not shell out to
-        # `ollama`.
-        config = PipelineConfig(
-            quiet=True,
-            judge_backend="heuristic",
-            reprocess=True,
-            primary_engine=EngineType.QWEN,
-            local_engine=EngineType.QWEN,
-            enabled_engines=[EngineType.QWEN],
-        )
-        pipeline = UnifiedPipeline(config)
-        # Round 5: per-page spend is a RECORDED FACT. Production records it at
-        # the same site that journals the EngineResult, so the fixture does too;
-        # deriving it from the attempt list is the defect round 5 removed.
-        state.record_engine_run(
-            EngineResult(
-                document_path=state.handle.path,
-                engine="gemini",
-                status=DocumentStatus.SUCCESS,
-                cost=PROFILE_GEMINI.cost_per_page_usd,
-            )
-        )
-        UnifiedPipeline._add_page_cost(ps, PROFILE_GEMINI.cost_per_page_usd)
-        pipeline._rejudge_crop_patched_page(
-            state, 1, ps, bo, "old", _AcceptSuccessOnly(), PROFILE_GEMINI
-        )
-        original_cost = state.total_cost
-        out_dir = tmp_path / "out"
-        with patch.object(pipeline, "_resolve_judge_model", return_value=None):
-            pipeline._flush_page_fragment(state, 1, bo.text, out_dir)
-            pipeline._flush_page_sidecar(state, 1, out_dir, terminal=True)
-
-        resumed = DocumentState(DocumentHandle(state.handle.path))
-        resumed_pipe = UnifiedPipeline(config)
-        with patch.object(resumed_pipe, "_resolve_judge_model", return_value=None):
-            loaded = resumed_pipe._load_terminal_page(resumed, 1, out_dir)
-        assert loaded is not None, "control: a promoted SUCCESS/audit_passed page is terminal"
-        resumed_pipe._restore_terminal_page_state(resumed, 1, loaded, out_dir)
-        assert resumed.total_cost == original_cost
+        judge = pipeline._TimeoutJudge(_FastJudge(), timeout_sec=5.0, owner=pipeline)
+        decision = judge.assess(bo, PROFILE_GEMINI)
+        assert decision.accept is True
+        assert "on_time_event" in [e.kind for e in state.events]

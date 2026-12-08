@@ -310,7 +310,6 @@ def test_process_pair_fraction_line_vs_mojibake_line(tmp_path, provider):
             with (
                 patch("socr.pipeline.orchestrator.get_engine", return_value=engine),
                 patch.object(pipeline, "_resolve_judge_model", return_value=""),
-                patch.object(pipeline, "_resolve_crop_vlm_model", return_value=None),
             ):
                 pipeline.process(pdf, pdf_dir / "out")
             fragment = (pdf_dir / "out" / "paper" / "pages" / "00001.md").read_text()
@@ -362,7 +361,6 @@ def test_resume_of_a_fraction_only_page_ships_the_same_bytes(tmp_path):
         with (
             patch("socr.pipeline.orchestrator.get_engine", return_value=MagicMock()),
             patch.object(pipeline, "_resolve_judge_model", return_value=""),
-            patch.object(pipeline, "_resolve_crop_vlm_model", return_value=None),
         ):
             result = pipeline.process(pdf, tmp_path / "out")
         doc_dir = tmp_path / "out" / "paper"

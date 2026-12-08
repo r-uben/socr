@@ -346,22 +346,9 @@ class TestTheRecoverySurvivesRestore:
         """#649 round 3 (Astra), and the reason the credential is a TYPED field
         rather than a string in ``audit_notes``.
 
-        ``orchestrator`` appends ``dual-pass {action}: {summary}`` for every
-        reconciliation disagreement, and that summary quotes the page and crop
-        cell values verbatim -- model-controlled text. An attempt carrying the
-        banner at the top and the recovery note inside a table cell therefore
-        put its own credential into ``audit_notes`` through a real code path,
-        and the substring check accepted it: the invented sentence and its
-        invented numbers shipped as an already-finalized recovery.
-
-        Everything here is real except the unrelated PDF-backed crop-repair
-        eligibility check: real reconciliation, the real summary, the real note
-        append, real selection. No note is injected by the test."""
-        from types import SimpleNamespace
-        from unittest.mock import patch
-
-        from test_gh659_label_unverified_finalization import _pipeline, _state
-
+        Any audit note quoting model-controlled text that happens to contain
+        ``SCANNED_PROSE_RECOVERED_NOTE`` must never forge a finalized recovery:
+        only the typed ``scanned_prose_recovered`` field authorizes reuse."""
         from socr.core.manifest import (
             SCANNED_PROSE_RECOVERED_FLAG,
             SCANNED_PROSE_RECOVERED_NOTE,
@@ -374,21 +361,13 @@ class TestTheRecoverySurvivesRestore:
             + SCANNED_PROSE_RECOVERED_NOTE
             + " | 10.0 |\n"
         )
-        state = _state(tmp_path, page_count=1)
-        state.pages[1] = ps
-
-        pipeline = _pipeline()
-        pipeline.config.auto_patch_tables = False
-        crop = SimpleNamespace(
-            markdown="| Label | Value |\n| --- | --- |\n| Different label | 10.0 |\n",
-            source="ruled",
+        ps.best_output.audit_notes.append(
+            f"table disagreement quoting cell text: {SCANNED_PROSE_RECOVERED_NOTE}"
         )
-        with patch("socr.tables.crop_repair.page_needs_crop_repair_fallback", return_value=False):
-            pipeline._reread_page_tables(state, 1, [crop], extractor=object())
 
-        # The fixture premise: the model's own text really did reach a note.
+        # The fixture premise: the recovery phrase really is present in audit_notes.
         assert any(SCANNED_PROSE_RECOVERED_NOTE in n for n in ps.best_output.audit_notes)
-        # And it buys nothing.
+        # And it buys nothing without the typed credential.
         assert ps.best_output.scanned_prose_recovered is False
         shipped = _ship(ps).text
         assert "Invented settlement terms." not in shipped

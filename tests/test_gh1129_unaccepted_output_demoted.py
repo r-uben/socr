@@ -1043,37 +1043,6 @@ def test_settle_scanned_table_unaccept_does_not_rewrite_judge_accepted() -> None
     assert decision.attempts[0].output.judge_accepted is True
 
 
-def test_crop_rejudge_acceptance_sets_judge_accepted(tmp_path: Path) -> None:
-    pdf = tmp_path / "doc.pdf"
-    doc = fitz.open()
-    doc.new_page().insert_text((72, 72), "crop page")
-    doc.save(pdf)
-    doc.close()
-    state = DocumentState(handle=DocumentHandle.from_path(pdf))
-    ps = state.pages[1]
-    bo = PageOutput(
-        page_num=1,
-        text="patched table text after crop",
-        status=PageStatus.SUCCESS,
-        engine="qwen",
-        audit_passed=False,
-        judge_accepted=False,
-        judge_reason="earlier refusal",
-    )
-    ps.best_output = bo
-
-    class _Accept:
-        def assess(self, output, provider):
-            return AcceptDecision(accept=True, reason="heuristics passed")
-
-    pipeline = UnifiedPipeline(
-        PipelineConfig(agentic=True, judge_backend="heuristic", quiet=True, write_manifest=False)
-    )
-    pipeline._rejudge_crop_patched_page(state, 1, ps, bo, "old text", _Accept(), PROFILE_GEMINI)
-    assert bo.judge_accepted is True
-    assert bo.audit_passed is True
-
-
 def test_resume_rejudge_kept_candidate_stamps_judge_accepted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -241,8 +241,8 @@ class TestUnifiedPipelineASTReachability:
             "_sparse_page_ok must be reachable from derived agentic roots "
             "via the bound-method-aware graph"
         )
-        assert "_reread_page_tables" in agentic_reachable, (
-            "_reread_page_tables must remain reachable in agentic path"
+        assert "_reread_page_tables" not in agentic_reachable, (
+            "GH-1468 / W5-01 retired _reread_page_tables; it must not exist on the agentic path"
         )
 
     def test_agentic_processing_methods_read_no_dead_config_fields(self):
