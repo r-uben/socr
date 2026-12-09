@@ -481,8 +481,11 @@ def test_deleted_d0_symbols_absent_and_stage2_helpers_preserved() -> None:
     with pytest.raises(ModuleNotFoundError):
         importlib.import_module("socr.tables.crop_repair")
 
+    import socr.core.born_digital as born_digital
+    import socr.core.native_extraction as native_extraction
     import socr.tables as tables_pkg
     import socr.tables.crop_ocr as crop_ocr
+    import socr.tables.escalation_canary as escalation_canary
     import socr.tables.extract as extract
     import socr.tables.reconcile as reconcile
 
@@ -495,6 +498,13 @@ def test_deleted_d0_symbols_absent_and_stage2_helpers_preserved() -> None:
         (extract, "make_table_reader"),
         (crop_ocr, "TwoReaderCropTableReader"),
         (crop_ocr, "verify_table_crop_two_readers"),
+        (crop_ocr, "filter_chart_overlapping_boxes"),
+        (crop_ocr, "DEFAULT_CHART_OVERLAP_MAX_IOU"),
+        (crop_ocr, "DEFAULT_CHART_OVERLAP_MAX_COVER"),
+        (escalation_canary, "table_acceptance"),
+        (escalation_canary, "AcceptanceVerdict"),
+        (born_digital, "detect_native_structure_loss"),
+        (native_extraction, "detect_native_structure_loss"),
         (reconcile, "reconcile_page_tables"),
         (reconcile, "diff_grids"),
         (UnifiedPipeline, "_reread_page_tables"),
@@ -504,11 +514,15 @@ def test_deleted_d0_symbols_absent_and_stage2_helpers_preserved() -> None:
         (UnifiedPipeline, "_refuse_crop_patch"),
         (UnifiedPipeline, "_route_page_table_escalation_signal"),
     ):
-        assert not hasattr(mod, dead), f"{mod} still exposes retired D0 symbol {dead!r}"
+        assert not hasattr(mod, dead), f"{mod} still exposes retired symbol {dead!r}"
 
-    # Stage-2 refinalize & witness shared helpers remain importable.
+    # Stage-2 refinalize, live canary/presence, and shared helpers remain importable.
     for mod, live in (
-        (crop_ocr, "filter_chart_overlapping_boxes"),
+        (born_digital, "LIST_MARKER_GLYPHS"),
+        (escalation_canary, "judge_escalation"),
+        (escalation_canary, "presence_verdict"),
+        (escalation_canary, "presence_verdict_from_text"),
+        (escalation_canary, "region_presence_verdict"),
         (crop_ocr, "normalize_html_table_for_comparison"),
         (crop_ocr, "extract_markdown_table_blocks"),
         (crop_ocr, "has_unclosed_markup"),

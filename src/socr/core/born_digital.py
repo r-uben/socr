@@ -70,9 +70,6 @@ from socr.core.native_extraction import (  # noqa: F401
     _HRULE_LINE_SLOPE_PT,
     _HRULE_RECT_MAX_HEIGHT_PT,
     _INKED_FLAGS,
-    _LIST_MARKER_GLYPHS,
-    _MD_HEADING_RE,
-    _MD_LIST_RE,
     _REGION_COVERAGE_DROP,
     _TABLE_CAPTION_RE,
     _WORD_TOKEN_RE,
@@ -86,7 +83,6 @@ from socr.core.native_extraction import (  # noqa: F401
     _union_coverage,
     clean_native_text,
     count_digit_corruption,
-    detect_native_structure_loss,
 )
 from socr.core.native_links import (  # noqa: F401
     _LINK_COVERAGE_MIN,

@@ -151,7 +151,6 @@
       "count_digit_corruption": "function:9e5434d766674ef6f3636c2313ca594ebf17e4d75abf6a03cd59af71a7a4f8bb",
       "count_pua_chars": "function:d4af4b81663a2702c458a69ea362ffe8a06dcb1dd38eb887ee58264094a13b14",
       "detect_garbled_math": "function:3f7a0ccf3ae4ec56af860f9556268e91fe30a13fb4c6e62ca1d1964b5624927d",
-      "detect_native_structure_loss": "function:0eb7fd085960d3e7a7242505b73deae9bfc1c9849080f66b68f28dd92978a51d",
       "dominant_text_direction": "function:eb98c183ae0554a85adb048b28dc5eb7cb1405bcb15cc8d585ad03143543f315",
       "flatten_page_spans": "function:062fcf61d0301f39860a55ff14e935368fd72c2f995bafcab62642cb83cb9e9a",
       "is_math_font": "function:53e28ccc43e5642fdcdb0b19e69eab76e90387b9a59f4840a369a286433818c7",

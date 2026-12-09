@@ -135,7 +135,7 @@ def has_figure_caption(layer_text: str) -> bool:
 
 
 #: Dashes a native text layer uses as a list marker, beyond the glyphs ``born_digital`` already
-#: names (``_LIST_MARKER_GLYPHS``: bullet, triangular bullet, white bullet, square, ...).
+#: names (``LIST_MARKER_GLYPHS``: bullet, triangular bullet, white bullet, square, ...).
 _EXTRA_BULLETS = "-*+\u2013\u2014\u2212\u2043"
 
 
