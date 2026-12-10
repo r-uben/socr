@@ -5,7 +5,6 @@ W4-05 (T2b): moved verbatim out of ``UnifiedPipeline`` in ``orchestrator.py``.
 
 from __future__ import annotations
 
-import dataclasses
 from typing import TYPE_CHECKING, Any
 
 from socr.core.config import EngineType
@@ -26,7 +25,7 @@ from socr.routing.cascade_policy import is_paid_profile
 if TYPE_CHECKING:
     from socr.core.config import PipelineConfig
     from socr.core.result import PageOutput
-    from socr.core.state import DocumentState, PageState
+    from socr.core.state import DocumentState
 
 
 class TableWithholdLaneMixin:

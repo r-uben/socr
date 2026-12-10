@@ -1,8 +1,9 @@
 """GH-367: what counts as disproof of a ``bind()`` contradiction.
 
-*(Historical / replay-only since W5-02: live Stage-1 clamped adjudication was retired in
-W5-02; this module remains reachable only from ``socr.benchmark.replay_binding`` and
-``socr.pipeline.fragments`` for replaying pre-W5-02 runs.)*
+*(Note — W5-02: live Stage-1 clamped adjudication was retired in W5-02, so ``adjudicate``
+and ``items_from_binding`` are now reachable only from ``socr.benchmark.replay_binding``
+and ``socr.pipeline.fragments`` for replaying pre-W5-02 runs. ``tokens_agree`` remains
+LIVE and is imported by ``socr.judge.table_cell_guard``.)*
 
 ``tables/binding.py:bind()`` proves native geometry and emitted markdown
 DISAGREE. It does not prove which side is wrong. GH-359 ruling 5 therefore

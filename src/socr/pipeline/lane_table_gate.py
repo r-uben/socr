@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import functools
 import tempfile
-from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -118,7 +117,6 @@ class TableGateLaneMixin:
         _paid_gemini_pages_used: int
         _gemini_paid_disabled_reason: str | None
 
-        def _address_adjudication_items(self, *args: Any, **kwargs: Any) -> Any: ...
         def _binding_evidence_for_witness(self, *args: Any, **kwargs: Any) -> Any: ...
         @staticmethod
         def _ditto_unresolved_pages(records: list[Any]) -> list[int]: ...
@@ -145,7 +143,6 @@ class TableGateLaneMixin:
         def _record_unresolved_binding_boundary(
             self, state: DocumentState, page_num: int, witness: Any, binding: Any
         ) -> None: ...
-        def _render_adjudication_crop(self, *args: Any, **kwargs: Any) -> Path | None: ...
         def _render_d3_floor_png(self, *args: Any, **kwargs: Any) -> str: ...
         @staticmethod
         def _repairs_ship(*args: Any, **kwargs: Any) -> Any: ...
@@ -1011,11 +1008,9 @@ class TableGateLaneMixin:
         Empty rungs plus a contradiction is UNVERIFIED, not REJECTED
         (GH-334: the native layer can be the culprit).
 
-        GH-367: the cap may be lifted only by ``tables.adjudication``
-        disproving EACH contradiction (encoding-garbage native token, or
-        an independent cell-raster transcription that matches markdown
-        and not native). An ordinary PASS never lifts it. A failed or
-        partial adjudication leaves the clamp in place.
+        W5-02: the binding clamp has no lift path; only ``guard_cleared_ids``
+        (tables already cleared by the ruled blind-cell guard chain) exempts a
+        table from clamping to UNVERIFIED.
         """
         if bo.engine == "chart_asset" or not bo.text or is_failed_candidate(bo):
             return
