@@ -60,6 +60,7 @@ _FIELD_ALIASES = {
     "no_text_coverage": "check_text_coverage",
     "no_recover_uncovered_text": "recover_uncovered_text",
     "no_gemma_cloud": "enable_gemma_cloud",
+    "judge_timeout": "judge_timeout_sec",
 }
 
 # Flags that gate BY CONSTRUCTION rather than through a config read, with the
@@ -148,6 +149,10 @@ CLASSIFIED: dict[str, tuple[str, str]] = {
     "judge_vllm_model": (
         AGENTIC,
         "read by _resolve_judge_model and _build_page_judge; the served model id that pair resolves to",
+    ),
+    "judge_timeout": (
+        AGENTIC,
+        "read by _build_page_judge and _page_judge_leaf_timeout_sec; one page-judge VLM wall clock",
     ),
     "table_judge_ladder": (AGENTIC, "read by the table judge ladder"),
     "timeout": (AGENTIC, "provider/judge/crop deadlines"),

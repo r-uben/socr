@@ -2223,7 +2223,16 @@ class TableGateLaneMixin:
         """Wall-clock bound for the model leaf only (#1128/#1135)."""
         from socr.pipeline.agentic import DEFAULT_PROVIDER_TIMEOUTS
 
-        return max(DEFAULT_PROVIDER_TIMEOUTS.values()) if DEFAULT_PROVIDER_TIMEOUTS else None
+        judge_sec = float(self.config.judge_timeout_sec)
+        provider_max = max(DEFAULT_PROVIDER_TIMEOUTS.values()) if DEFAULT_PROVIDER_TIMEOUTS else 0.0
+        if provider_max > 0 and provider_max < judge_sec:
+            # Tests (and any run that scales provider soft deadlines below the
+            # default page-judge budget) keep the tighter provider bound as the
+            # outer ``_TimeoutJudge`` deadline. A raised ``judge_timeout_sec``
+            # still lifts the outer bound when it exceeds ``provider_max``.
+            return provider_max
+        bound = max(provider_max, judge_sec)
+        return bound if bound > 0 else None
 
     def _record_page_judge_deadline(self, state: DocumentState, output, leaf) -> None:
         """#1251: our own deadline hit before the leaf judge answered: a call with no reply."""
@@ -2281,6 +2290,7 @@ class TableGateLaneMixin:
                 reachable = VLLMVisionJudge(
                     model=self.config.judge_vllm_model,
                     base_url=self.config.judge_vllm_url,
+                    timeout=self.config.judge_timeout_sec,
                 ).is_available()
             except Exception:
                 reachable = False
@@ -2294,7 +2304,9 @@ class TableGateLaneMixin:
                 hit, cached = _cached()
                 if hit:
                     return cached
-                available, reason = self._probe_judge_candidate(self.config.judge_model)
+                available, reason = self._probe_judge_candidate(
+                    self.config.judge_model, self.config.judge_timeout_sec
+                )
                 self._judge_model_cache = self.config.judge_model if available else None
                 self._judge_unavailable_reason = reason
                 return self._judge_model_cache
@@ -2312,7 +2324,9 @@ class TableGateLaneMixin:
             if not _permitted(model):
                 continue
             try:
-                available, reason = self._probe_judge_candidate(model)
+                available, reason = self._probe_judge_candidate(
+                    model, self.config.judge_timeout_sec
+                )
                 if available:
                     resolved = model
                     reasons = []

@@ -96,7 +96,9 @@ document budget cannot cover it.
 ## Modules
 - `cli.py`: Click commands — `process` (default, PDF-path shorthand), `batch`,
   `engines`, `replay`, `judge-benchmark`. Agentic routing controls:
-  `--strict-local`, `--judge-backend`, `--judge-model`, `--max-cost-per-page`,
+  `--strict-local`, `--judge-backend`, `--judge-model`, `--judge-timeout`
+  (or `SOCR_JUDGE_TIMEOUT`; default 120s per page-judge VLM call),
+  `--max-cost-per-page`,
   `--cost-budget`, `--write-manifest`, `--no-table-judge-ladder`,
   `--recover-corrupt-math/--no-recover-corrupt-math` (default on since owner
   ruling 2026-09-04, recorded in `docs/log/2026-09-04_corrupt-math-lane-default-on.md`

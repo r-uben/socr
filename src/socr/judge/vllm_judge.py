@@ -47,6 +47,7 @@ from socr.judge.judge import (
     load_judge_prompt,
     parse_verdict,
 )
+from socr.judge.ollama_judge import DEFAULT_JUDGE_TIMEOUT_SEC
 
 #: No default model. Unlike Ollama there is no candidate ladder to probe: an
 #: OpenAI-compatible server serves whatever it was launched with, so the
@@ -139,7 +140,7 @@ class VLLMVisionJudge:
         self,
         model: str = DEFAULT_MODEL,
         base_url: str = DEFAULT_URL,
-        timeout: float = 120.0,
+        timeout: float = DEFAULT_JUDGE_TIMEOUT_SEC,
     ) -> None:
         self.model = model
         self.base_url = base_url.rstrip("/")
