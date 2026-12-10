@@ -395,8 +395,8 @@ def common_options(f):
         "--judge-timeout",
         "judge_timeout",
         type=float,
-        default=PAGE_JUDGE_TIMEOUT_SEC_DEFAULT,
-        show_default=True,
+        default=None,
+        show_default=str(PAGE_JUDGE_TIMEOUT_SEC_DEFAULT),
         help=(
             "Wall-clock budget (seconds) for one page-judge vision call. "
             "Overridden by SOCR_JUDGE_TIMEOUT unless this flag is given. "

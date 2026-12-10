@@ -149,6 +149,10 @@ CLASSIFIED: dict[str, tuple[str, str]] = {
         AGENTIC,
         "read by _resolve_judge_model and _build_page_judge; the served model id that pair resolves to",
     ),
+    "judge_timeout": (
+        AGENTIC,
+        "read by _build_page_judge and _page_judge_leaf_timeout_sec; one page-judge VLM wall clock",
+    ),
     "table_judge_ladder": (AGENTIC, "read by the table judge ladder"),
     "timeout": (AGENTIC, "provider/judge/crop deadlines"),
     "dpi": (AGENTIC, "render_dpi; page rasterisation and the fingerprint"),

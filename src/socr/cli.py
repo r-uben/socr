@@ -113,7 +113,7 @@ def build_config(
     judge_model: str = "",
     judge_vllm_url: str = "",
     judge_vllm_model: str = "",
-    judge_timeout: float = PAGE_JUDGE_TIMEOUT_SEC_DEFAULT,
+    judge_timeout: float | None = None,
     max_cost_per_page: float = 0.0,
     cost_budget: float = 0.0,
     max_paid_pages: int | None = None,
@@ -379,7 +379,7 @@ def build_config(
         config.judge_vllm_url = judge_vllm_url
     if _explicitly_given("judge_vllm_model"):
         config.judge_vllm_model = judge_vllm_model
-    if _explicitly_given("judge_timeout"):
+    if judge_timeout is not None and _explicitly_given("judge_timeout"):
         config.judge_timeout_sec = judge_timeout
     if _explicitly_given("max_cost_per_page"):
         config.max_cost_per_page = max_cost_per_page

@@ -56,12 +56,18 @@ def test_cli_default_does_not_clobber_yaml(tmp_path: Path, monkeypatch) -> None:
 
 
 def test_build_page_judge_passes_config_timeout_to_ollama(monkeypatch) -> None:
-    from tests.test_judge_wiring_gh133 import _State, _pipeline, _stub_generate
+    import importlib.util
 
-    _stub_generate(monkeypatch, ["minicpm-v:8b"])
-    pipe = _pipeline()
+    wiring = Path(__file__).resolve().parents[1] / "tests" / "test_judge_wiring_gh133.py"
+    spec = importlib.util.spec_from_file_location("test_judge_wiring_gh133", wiring)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    mod._stub_generate(monkeypatch, ["minicpm-v:8b"])
+    pipe = mod._pipeline()
     pipe.config.judge_timeout_sec = 456.0
-    state = _State()
+    state = mod._State()
 
     built_timeout: list[float] = []
     real_init = OllamaVisionJudge.__init__

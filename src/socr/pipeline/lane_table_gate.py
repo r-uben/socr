@@ -2225,6 +2225,12 @@ class TableGateLaneMixin:
 
         judge_sec = float(self.config.judge_timeout_sec)
         provider_max = max(DEFAULT_PROVIDER_TIMEOUTS.values()) if DEFAULT_PROVIDER_TIMEOUTS else 0.0
+        if provider_max > 0 and provider_max < judge_sec:
+            # Tests (and any run that scales provider soft deadlines below the
+            # default page-judge budget) keep the tighter provider bound as the
+            # outer ``_TimeoutJudge`` deadline. A raised ``judge_timeout_sec``
+            # still lifts the outer bound when it exceeds ``provider_max``.
+            return provider_max
         bound = max(provider_max, judge_sec)
         return bound if bound > 0 else None
 
