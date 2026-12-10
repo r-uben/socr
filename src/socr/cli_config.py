@@ -11,7 +11,7 @@ import click
 from rich.console import Console
 
 from socr import __version__
-from socr.core.config import DEFAULT_GEMINI_MODEL, EngineType
+from socr.core.config import DEFAULT_GEMINI_MODEL, EngineType, PAGE_JUDGE_TIMEOUT_SEC_DEFAULT
 from socr.preflight import CHECK_NAMES
 
 ENGINE_CHOICES = [
@@ -390,6 +390,18 @@ def common_options(f):
         type=str,
         default="",
         help="Model id served by --judge-vllm-url (e.g. Qwen/Qwen3-VL-30B-A3B-Instruct)",
+    )(f)
+    f = click.option(
+        "--judge-timeout",
+        "judge_timeout",
+        type=float,
+        default=PAGE_JUDGE_TIMEOUT_SEC_DEFAULT,
+        show_default=True,
+        help=(
+            "Wall-clock budget (seconds) for one page-judge vision call. "
+            "Overridden by SOCR_JUDGE_TIMEOUT unless this flag is given. "
+            "Does not change --timeout (engine subprocess) or table-judge timeouts."
+        ),
     )(f)
     f = click.option(
         "--max-cost-per-page",

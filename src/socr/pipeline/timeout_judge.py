@@ -86,14 +86,14 @@ def _skip_reason_with_provider_error(cls, output) -> str:
     return f"{reason}: {error}"
 
 
-def _probe_judge_candidate(model: str) -> tuple[bool, str]:
+def _probe_judge_candidate(model: str, timeout: float) -> tuple[bool, str]:
     """Probe one Ollama judge candidate: ``(available, "<model>: <reason>")``.
 
     The reason is "" when available. Exceptions propagate to the caller.
     """
     from socr.judge.ollama_judge import OllamaVisionJudge
 
-    candidate = OllamaVisionJudge(model=model)
+    candidate = OllamaVisionJudge(model=model, timeout=timeout)
     if candidate.is_available():
         return True, ""
     return False, f"{model}: {candidate.unavailable_reason}"

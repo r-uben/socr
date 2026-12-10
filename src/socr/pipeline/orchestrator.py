@@ -869,6 +869,7 @@ class UnifiedPipeline(
             # can run, so probing Ollama would cost 3 HTTP round-trips to record
             # a model that never judges.
             "judge_model": judge_identity,
+            "judge_timeout_sec": cfg.judge_timeout_sec,
             # The page judge's WORDING, beside its identity: a prompt edit
             # changes verdicts without changing the model. ``None`` when no
             # VLM judge runs -- the heuristic judge never reads the prompt.
@@ -6285,9 +6286,13 @@ class UnifiedPipeline(
                         vj = VLLMVisionJudge(
                             model=self.config.judge_vllm_model,
                             base_url=self.config.judge_vllm_url,
+                            timeout=self.config.judge_timeout_sec,
                         )
                     else:
-                        vj = OllamaVisionJudge(model=resolved_model)
+                        vj = OllamaVisionJudge(
+                            model=resolved_model,
+                            timeout=self.config.judge_timeout_sec,
+                        )
                     inner_judge = VLMPageJudge(
                         vj,
                         self._make_page_renderer(state),
