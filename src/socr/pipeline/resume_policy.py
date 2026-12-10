@@ -39,7 +39,6 @@ from socr.judge.table_verdict import (
 from socr.math.accounting import MATH_FONT_UNRECOVERED_KIND, UNRESOLVED_MATH_KIND
 from socr.pipeline._shared import (
     _JUDGE_CALLS_LOCK,
-    PAID_AFTER_TABLE_WITHHOLD_KIND,
     UNSHIPPED_FIGURE_EVENT_KINDS,
 )
 from socr.pipeline.agentic import REJUDGE_EVENT_KINDS
@@ -140,12 +139,6 @@ def _sidecar_layer_caused_records(meta: dict) -> list[str]:
 
 
 _RESUME_REPLAYED: dict[str, str] = {
-    PAID_AFTER_TABLE_WITHHOLD_KIND: (
-        "#1361: emitted by _paid_reading_after_table_withhold inside the page loop, which a "
-        "terminal resumed page skips; it is the only record that the shipped reading is a paid "
-        "reader's, taken after the table checks withheld an earlier reading, and what the "
-        "earlier ladder verdicts were (they are replaced by the paid reading's own)"
-    ),
     PROVIDER_EMPTY_RESPONSE_KIND: (
         "a provider answered this page with no text; emitted by the engine call, which a "
         "terminal resumed page skips, and the run summary counts these events"

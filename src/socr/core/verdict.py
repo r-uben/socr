@@ -301,16 +301,6 @@ PAID_OMITS_TABLE_SUFFIX = (
     "that table appears in this reading, but counts and positions were not checked"
 )
 
-#: #1361: the same clause for a paid reading taken after the TABLE CHECKS withheld an earlier
-#: reading's table. UNKNOWN for the same reason: the paid reading passed every check and nothing
-#: was refuted about it, but the checks that withheld the first reading were not wrong about it
-#: by construction, so which reading is right was not independently confirmed.
-PAID_AFTER_TABLE_WITHHOLD_REASON = (
-    "an earlier reading of this page's table was withheld by the table checks; this reading "
-    "was taken from a paid reader afterwards, so which reading is right was not independently "
-    "confirmed"
-)
-
 _MODE_CLAUSES: dict[FailureMode, tuple[Check, CheckResult, str]] = {
     FailureMode.NATIVE_GARBLED_MATH: (
         Check.NATIVE_GLYPHS,
@@ -1109,17 +1099,11 @@ def _paid_after_dispute_clause(output: PageOutput) -> VerdictClause | None:
     reading did not ship (the table was withheld or the page failed), the page is already
     marked, and a clause there would describe a reading that did not ship.
     """
-    if not (output.paid_after_witness_dispute or output.paid_after_table_withhold):
+    if not output.paid_after_witness_dispute:
         return None
     if output.status not in (PageStatus.SUCCESS, PageStatus.WARNING):
         return None
-    # #1361: the witness dispute names the reading's own history first; a table withhold is the
-    # other cause and the two never co-occur (the lane runs only on a page with no paid attempt).
-    reason = (
-        PAID_AFTER_DISPUTE_REASON
-        if output.paid_after_witness_dispute
-        else PAID_AFTER_TABLE_WITHHOLD_REASON
-    )
+    reason = PAID_AFTER_DISPUTE_REASON
     if output.paid_reading_omits_disputed_table:
         reason += PAID_OMITS_TABLE_SUFFIX
     return VerdictClause(Check.READING_DISPUTE, CheckResult.UNKNOWN, SCOPE_PAGE, reason)

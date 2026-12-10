@@ -19,7 +19,6 @@ from socr.pipeline._shared import (
     _JUDGE_CALLS_LOCK,
     _JUDGE_WORKER,
     CAPTION_IDENTITY_NONE,
-    PAID_AFTER_TABLE_WITHHOLD_KIND,
     logger,
 )
 from socr.routing.cascade_policy import is_paid_profile
@@ -43,7 +42,6 @@ class TableWithholdLaneMixin:
         _gemini_quota_circuit_open: bool
         _gemma_cloud_pin_unavailable: str
         _paid_gemini_pages_used: int
-        _paid_lane_undo: Any
         _qwen_cloud_pin_unavailable: str
 
         def _gemini_skip_output(self, *args: Any, **kwargs: Any) -> PageOutput: ...
@@ -302,56 +300,6 @@ class TableWithholdLaneMixin:
             if prof is not None and is_paid_profile(prof):
                 return True
         return False
-
-    def _undo_paid_after_table_withhold(
-        self, state: DocumentState, page_num: int, ps: PageState, why: str
-    ) -> PageOutput | None:
-        """#1361: take back a committed paid reading that a later table gate withheld.
-
-        Returns the free reading restored as the page's reading, or None when the page did not
-        go through the lane. The page goes back to the state it had when the lane started (its
-        ladder withhold included); the lane event is replaced by one saying the rescue did not
-        ship. Spend stays.
-        """
-        from socr.core.audit_log import AuditEvent
-
-        rec = self._paid_lane_undo.pop((id(state), page_num), None)
-        if rec is None or rec.get("state") is not state:
-            return None
-        drop = {id(e) for e in rec["trial"]}
-        drop.add(id(rec["accepted_event"]))
-        drop.update(
-            id(e)
-            for e in state.events[rec["commit_len"] :]
-            if e.page_num == page_num and e.kind.startswith("table_row_binding_")
-        )
-        before = {id(e) for e in rec["events_before"]}
-        later = [e for e in state.events if id(e) not in drop and id(e) not in before]
-        state.events[:] = [*rec["events_before"], *later]
-        for f in dataclasses.fields(rec["snapshot"]):
-            if f.name not in rec["kept_fields"]:
-                setattr(ps, f.name, getattr(rec["snapshot"], f.name))
-        free, paid = rec["free"], rec["paid"]
-        ps.attempts[:] = [a for a in ps.attempts if a is not paid]
-        ps.best_output = free
-        state.events.append(
-            AuditEvent(
-                page_num=page_num,
-                kind=PAID_AFTER_TABLE_WITHHOLD_KIND,
-                engine=paid.engine,
-                detail=(
-                    f"paid reading from {paid.engine} passed the page checks and the ladder, then "
-                    f"was withheld by a later table check ({why}); the page keeps the earlier "
-                    "reading's withheld table"
-                ),
-                data={
-                    "outcome": "rejected_by_later_table_check",
-                    "provider_id": paid.provider_id,
-                    "reason": why,
-                },
-            )
-        )
-        return free
 
     def _reset_gemini_per_document_empty_state(self) -> None:
         """Batch: empty-retry state is per document, not shared across PDFs."""

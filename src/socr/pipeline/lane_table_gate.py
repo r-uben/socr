@@ -1039,7 +1039,6 @@ class TableGateLaneMixin:
             CAUSE_RUNG_UNAVAILABLE,
             CAUSE_UNKNOWN,
             CAUSE_WITNESS_PREPARATION_ERROR,
-            TABLE_BINDING_ADJUDICATED_KIND,
             TABLE_LADDER_ACCEPTED_KIND,
             TABLE_LADDER_REJECTED_KIND,
             TABLE_LADDER_UNVERIFIED_KIND,
@@ -1307,72 +1306,15 @@ class TableGateLaneMixin:
             ps.table_judge_retry_rungs = sorted(unavailable_kinds)
 
         # GH-359 ruling 5: a genuine mechanical contradiction withholds
-        # acceptance. REJECTED is untouched (ceiling on accept, not a
-        # floor on reject). Empty-rung UNVERIFIED is already UNVERIFIED.
-        # GH-367: the cap lifts only when adjudication disproves EACH
-        # contradiction. Run that only for tables the clamp would
-        # actually withhold (ladder ACCEPTED). Partial/failed
-        # adjudication leaves the clamp in place.
-        lifted_ids: set[str] = set()
-        accepted_ids = {
-            result.table_id
-            for result in table_results
-            if result.outcome is TableLadderOutcome.ACCEPTED
-        }
-        for table_id, binding in forced_by_binding.items():
-            if table_id not in accepted_ids:
-                continue
-            if table_id in guard_cleared_ids:
-                # P1: this table was accepted by the ruled guard chain, which
-                # already consulted the SAME binding evidence first and then
-                # got an independent blind transcription of the exact cells in
-                # doubt. Re-clamping it here would make the ruling inert on
-                # the one path it was written for (Q2's "binding check passes
-                # ... else the adjudicator"), and would re-pay the GH-367
-                # adjudication for evidence already gathered.
-                continue
-            _adj_cm = (
-                self._page_clock.span("adjudication")
-                if self._page_clock is not None
-                else nullcontext()
-            )
-            with _adj_cm:
-                record = self._adjudicate_clamped_table(
-                    state,
-                    page_num,
-                    table_id,
-                    markdown_by_table.get(table_id, ""),
-                    binding,
-                    ps,
-                    region=next(
-                        (w.box.bbox for w in witnesses if w.table_id == table_id and w.box),
-                        None,
-                    ),
-                )
-            ps.binding_adjudication[table_id] = record.to_dict()
-            state.events.append(
-                AuditEvent(
-                    page_num=page_num,
-                    kind=TABLE_BINDING_ADJUDICATED_KIND,
-                    engine=bo.engine or "",
-                    detail=(
-                        f"table {table_id} binding adjudication {record.status}: "
-                        f"{sum(1 for o in record.items if o.disproof)}/"
-                        f"{len(record.items)} contradictions disproved; "
-                        f"{sum(o.outcome == 'abstained' for o in record.items)} abstained"
-                    ),
-                    data={"table_id": table_id, **record.to_dict()},
-                )
-            )
-            if record.status == "lifted":
-                lifted_ids.add(table_id)
-
+        # acceptance (clamping ladder ACCEPTED down to UNVERIFIED). REJECTED is
+        # untouched (ceiling on accept, not a floor on reject). Empty-rung
+        # UNVERIFIED is already UNVERIFIED. (W5-02 retired GH-367 clamped
+        # adjudication after paired A/B showed 0/4 lifts and 72/72 abstentions.)
         clamped_results: list[TableLadderResult] = []
         for result in table_results:
             if (
                 forced_by_binding.get(result.table_id) is not None
                 and result.outcome is TableLadderOutcome.ACCEPTED
-                and result.table_id not in lifted_ids
                 and result.table_id not in guard_cleared_ids
             ):
                 result = replace(result, outcome=TableLadderOutcome.UNVERIFIED)
@@ -1412,29 +1354,14 @@ class TableGateLaneMixin:
             elif forced_by_binding.get(result.table_id) is not None:
                 kind = TABLE_LADDER_UNVERIFIED_KIND
                 cause = CAUSE_BINDING_CONTRADICTION
-                if any(
-                    item.get("outcome") == "abstained"
-                    for item in (ps.binding_adjudication.get(result.table_id) or {}).get(
-                        "items", []
-                    )
-                ):
-                    cause = "abstained"
-                held = (ps.binding_adjudication.get(result.table_id) or {}).get("status") == "held"
                 # GH-581: a deterministic binding contradiction never latches
                 # (GH-575) -- "retryable on resume" is true only if some OTHER
                 # rung on this page was genuinely unavailable.
                 retry_clause = "; retryable on resume" if latched else ""
-                if held:
-                    detail = (
-                        f"table {result.table_id} unverified: mechanical binding check found a "
-                        "contradiction that adjudication did not disprove "
-                        f"(acceptance withheld{retry_clause})"
-                    )
-                else:
-                    detail = (
-                        f"table {result.table_id} unverified: mechanical binding check found a "
-                        f"contradiction (acceptance withheld{retry_clause})"
-                    )
+                detail = (
+                    f"table {result.table_id} unverified: mechanical binding check found a "
+                    f"contradiction (acceptance withheld{retry_clause})"
+                )
             elif (
                 not result.rung_results
                 and scope_by_table.get(result.table_id, "none") == WitnessScope.NONE.value
@@ -1774,50 +1701,6 @@ class TableGateLaneMixin:
                 },
             )
         )
-
-    def _adjudicate_clamped_table(
-        self,
-        state: DocumentState,
-        page_num: int,
-        table_id: str,
-        markdown: str,
-        binding,
-        ps: PageState,
-        *,
-        region: tuple[float, float, float, float] | None = None,
-    ):
-        """GH-367: try to disprove each bind() contradiction on one table.
-
-        Patch seam for tests: ``_transcribe_cell_token``. Encoding-garbage
-        items never call it. A missing transcriber is not a disproof.
-        """
-        from socr.tables.adjudication import adjudicate, items_from_binding
-
-        items = items_from_binding(binding)
-        limits = {}
-        if region is not None:
-            from socr.core.pdf import open_pdf
-
-            with open_pdf(state.handle.path) as doc:
-                items, limits = self._address_adjudication_items(doc[page_num - 1], region, binding)
-        else:
-            items = tuple(replace(item, abstain_reason="no table region") for item in items)
-        prior = (ps.binding_adjudication or {}).get(table_id)
-
-        def _transcribe(bbox: tuple[float, float, float, float]) -> str | None:
-            if not self._cell_transcribe_budget_allows(state):
-                return None
-            crop = self._render_adjudication_crop(
-                state.handle.path, page_num, bbox, clip_limits=limits[bbox]
-            )
-            if crop is None:
-                return None
-            try:
-                return self._transcribe_cell_token(crop)
-            finally:
-                crop.unlink(missing_ok=True)
-
-        return adjudicate(items, markdown=markdown, prior=prior, transcribe=_transcribe)
 
     def _cell_transcribe_budget_allows(self, state: DocumentState | None) -> bool:
         """Whether document ``--cost-budget`` still permits a cloud cell transcription.
