@@ -644,8 +644,7 @@ class PipelineConfig:
             ) from exc
         if not math.isfinite(val) or val <= 0:
             raise ValueError(
-                f"{JUDGE_TIMEOUT_ENV_VAR} must be a finite positive number of seconds; "
-                f"got {val!r}"
+                f"{JUDGE_TIMEOUT_ENV_VAR} must be a finite positive number of seconds; got {val!r}"
             )
         self.judge_timeout_sec = val
 

@@ -2224,9 +2224,7 @@ class TableGateLaneMixin:
         from socr.pipeline.agentic import DEFAULT_PROVIDER_TIMEOUTS
 
         judge_sec = float(self.config.judge_timeout_sec)
-        provider_max = (
-            max(DEFAULT_PROVIDER_TIMEOUTS.values()) if DEFAULT_PROVIDER_TIMEOUTS else 0.0
-        )
+        provider_max = max(DEFAULT_PROVIDER_TIMEOUTS.values()) if DEFAULT_PROVIDER_TIMEOUTS else 0.0
         bound = max(provider_max, judge_sec)
         return bound if bound > 0 else None
 
