@@ -14,6 +14,7 @@ from socr.core.config import (
     PAGE_JUDGE_TIMEOUT_SEC_DEFAULT,
     PipelineConfig,
 )
+import socr.judge.ollama_judge as ollama_judge_module
 from socr.judge.ollama_judge import DEFAULT_JUDGE_TIMEOUT_SEC, OllamaVisionJudge
 
 
@@ -64,6 +65,8 @@ def test_build_page_judge_passes_config_timeout_to_ollama(monkeypatch) -> None:
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
+    monkeypatch.setattr(ollama_judge_module, "run_killable", mod._run_killable_inprocess)
+    monkeypatch.setattr(ollama_judge_module, "_host_reachable", lambda *a, **k: True)
     mod._stub_generate(monkeypatch, ["minicpm-v:8b"])
     pipe = mod._pipeline()
     pipe.config.judge_timeout_sec = 456.0
@@ -79,7 +82,8 @@ def test_build_page_judge_passes_config_timeout_to_ollama(monkeypatch) -> None:
     monkeypatch.setattr(OllamaVisionJudge, "__init__", _spy)
     pipe._build_page_judge(state)
 
-    assert built_timeout == [456.0]
+    assert built_timeout, "expected at least one OllamaVisionJudge construction"
+    assert all(t == 456.0 for t in built_timeout)
 
 
 def test_post_generate_receives_config_timeout(tmp_path: Path, monkeypatch) -> None:

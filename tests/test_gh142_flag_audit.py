@@ -60,6 +60,7 @@ _FIELD_ALIASES = {
     "no_text_coverage": "check_text_coverage",
     "no_recover_uncovered_text": "recover_uncovered_text",
     "no_gemma_cloud": "enable_gemma_cloud",
+    "judge_timeout": "judge_timeout_sec",
 }
 
 # Flags that gate BY CONSTRUCTION rather than through a config read, with the
