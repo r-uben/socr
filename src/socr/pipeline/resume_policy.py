@@ -139,6 +139,10 @@ def _sidecar_layer_caused_records(meta: dict) -> list[str]:
 
 
 _RESUME_REPLAYED: dict[str, str] = {
+    "paid_reading_after_table_withhold": (
+        "historical (pre-W5-02, #1361): retired paid-after-withhold lane event; kept in the "
+        "replay allowlist so resumed pre-W5-02 outputs retain their paid-reading provenance"
+    ),
     PROVIDER_EMPTY_RESPONSE_KIND: (
         "a provider answered this page with no text; emitted by the engine call, which a "
         "terminal resumed page skips, and the run summary counts these events"

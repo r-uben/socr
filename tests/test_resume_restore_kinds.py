@@ -120,6 +120,8 @@ EXPECTED_RESUME_KINDS = frozenset(
         "native_cell_check_contradicted",
         "native_cell_check_skipped",
         "native_cell_check_verified",
+        # historical (pre-W5-02, #1361): kept in replay allowlist for pre-W5-02 resumed outputs.
+        "paid_reading_after_table_withhold",
         "table_row_binding_contradicted",
         "table_row_binding_unverifiable",
         # #1282: emitted by _repair_dropped_points, which a terminal resumed page skips; the
@@ -254,8 +256,8 @@ def test_the_hard_coded_set_has_the_expected_size() -> None:
     # table_escalation_accepted, and recent page-loop/second-reader kinds.
     # 100 with table_two_reader_verified (RESOLVING_KINDS member for socr-refinalize-tables).
     # 101 with native_coverage_two_reader_verified (socr-refinalize-ncfail).
-    # 100 after W5-02 retired #1361's paid_reading_after_table_withhold.
-    assert len(EXPECTED_RESUME_KINDS) == 100
+    # (paid_reading_after_table_withhold kept as legacy replay entry after W5-02.)
+    assert len(EXPECTED_RESUME_KINDS) == 101
 
 
 def test_w4_02_the_allowlist_lives_in_resume_policy_and_the_facade_reexports_it() -> None:
