@@ -15,6 +15,8 @@ from socr.core.config import (
     PipelineConfig,
 )
 from socr.judge.ollama_judge import DEFAULT_JUDGE_TIMEOUT_SEC, OllamaVisionJudge
+
+
 def test_default_matches_judge_module_constant() -> None:
     assert PAGE_JUDGE_TIMEOUT_SEC_DEFAULT == DEFAULT_JUDGE_TIMEOUT_SEC
 

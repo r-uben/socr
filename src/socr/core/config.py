@@ -7,8 +7,6 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 
-from socr.core.ollama_utils import DEFAULT_PROBE_TIMEOUT_SEC
-
 # The one place the default Gemini model is named. It was a literal in four modules and went
 # stale there ("gemini-3-flash-preview" while gemini-3.8-flash was current); override per run
 # with --gemini-model. #1343: Gemini 4 Hydrogen (API name confirmed by GET /v1beta/models on
@@ -86,9 +84,10 @@ AUTO_ENGINE_ORDER: list[EngineType] = [
 # never a reject, per the GH-353 design (docs/log/2026-08-30_table-judge-ladder.md).
 TABLE_JUDGE_TIMEOUT_SEC_DEFAULT: float = 600.0
 
-# Page-judge VLM call budget (``OllamaVisionJudge`` / ``VLLMVisionJudge``). Kept in
-# sync with ``DEFAULT_JUDGE_TIMEOUT_SEC`` in ``judge/ollama_judge.py``.
-PAGE_JUDGE_TIMEOUT_SEC_DEFAULT: float = DEFAULT_PROBE_TIMEOUT_SEC
+# Page-judge VLM call budget (``OllamaVisionJudge`` / ``VLLMVisionJudge``). Matches
+# ``DEFAULT_PROBE_TIMEOUT_SEC`` / ``DEFAULT_JUDGE_TIMEOUT_SEC`` (120s) in
+# ``core/ollama_utils.py`` / ``judge/ollama_judge.py``.
+PAGE_JUDGE_TIMEOUT_SEC_DEFAULT: float = 120.0
 JUDGE_TIMEOUT_ENV_VAR = "SOCR_JUDGE_TIMEOUT"
 
 # P1 blind-cell ADJUDICATOR model, served over the same ollama ``/api/chat``
