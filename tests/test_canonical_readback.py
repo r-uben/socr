@@ -464,3 +464,53 @@ def test_process_pages_placeholder_does_not_mask_signal_kill_on_sibling(tmp_path
     assert p2.failure_mode == FailureMode.CLI_ERROR
     assert "Partial page 2 table 45.6" in p2.text
     assert "CLI exited 137" in (p2.error or "")
+
+
+@pytest.mark.parametrize(
+    "p2_body",
+    [
+        pytest.param("---\ntitle: scan\n---\n", id="frontmatter_only"),
+        pytest.param("", id="zero_byte_file"),
+    ],
+)
+def test_process_pages_recitation_exit1_does_not_mask_unexplained_sibling_failure(
+    tmp_path, p2_body
+):
+    """GH-1458 (gitty pin): exit 1 + RECITATION on page 3 must NOT exempt page 1
+    when page 2 also had an unexplained failure (frontmatter-only EMPTY_OUTPUT or
+    0-byte file). Pins ``and not has_unexplained_page_failure``."""
+    pdf = _make_pdf(tmp_path / "doc.pdf", n_pages=3)
+    engine = _CanonicalEngine()
+    config = PipelineConfig(timeout=30)
+
+    def fake(cmd, *args, **kwargs):
+        images_dir = Path(cmd[1])
+        out_dir = Path(cmd[cmd.index("-o") + 1])
+        imgs = sorted(images_dir.glob("*.png"))
+        for img in imgs[:2]:
+            rel_key = relative_key(img, images_dir)
+            doc_dir = doc_dir_for(out_dir, rel_key)
+            doc_dir.mkdir(parents=True, exist_ok=True)
+            idx = int(img.stem.split("_")[-1])
+            body = assemble_pages(["Good page 1 text 99.1"]) if idx == 1 else p2_body
+            markdown_path_for(doc_dir, rel_key).write_text(body, encoding="utf-8")
+        p3_stem = imgs[2].stem
+        result = MagicMock()
+        result.returncode = 1
+        result.stdout = ""
+        result.stderr = f"RECITATION blocked {p3_stem}.png"
+        return result
+
+    with patch("socr.engines.base.subprocess.run", side_effect=fake):
+        outputs = engine.process_pages(pdf, [1, 2, 3], config, dpi=72)
+
+    assert len(outputs) == 3
+    p1, p2, p3 = outputs
+    assert p3.status == PageStatus.ERROR
+    assert p3.failure_mode == FailureMode.RECITATION
+    assert p2.status == PageStatus.ERROR
+    assert p1.status == PageStatus.WARNING
+    assert p1.audit_passed is False
+    assert p1.failure_mode == FailureMode.CLI_ERROR
+    assert "Good page 1 text 99.1" in p1.text
+    assert "CLI exited 1" in (p1.error or "")

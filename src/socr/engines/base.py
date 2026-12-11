@@ -69,9 +69,10 @@ def _apply_nonzero_cli_note(output: PageOutput, cli_note: str) -> PageOutput:
     """Demote a SUCCESS PageOutput when an unexplained non-zero CLI exit occurred (#1458).
 
     Non-empty cleaned text is preserved as WARNING / audit_passed=False / CLI_ERROR
-    with ``error=cli_note`` so agentic judges reject and escalate without losing
-    salvageable bytes on disk. An empty cleaned output (e.g. a blank-page sentinel)
-    cannot be trusted from a crashed CLI and fails as ERROR / CLI_ERROR.
+    with ``error=cli_note`` so the status guard rejects and escalates before any
+    judge runs, without losing salvageable bytes on disk. An empty cleaned output
+    (e.g. a blank-page sentinel) cannot be trusted from a crashed CLI and fails as
+    ERROR / CLI_ERROR.
     """
     if (output.text or "").strip():
         return replace(
