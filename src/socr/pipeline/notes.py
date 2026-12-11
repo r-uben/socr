@@ -363,19 +363,19 @@ def _ditto_unresolved_note(records: list) -> str | None:
 
 
 def _qwen3vl_table_header_unverified_pages(state, records: list | None = None) -> list[int]:
-    """GH-1500: pages with active standalone ``qwen3vl`` unverified table-header distrust."""
-    from socr.core.tables_trust import TABLE_TWO_READER_VERIFIED_KIND, is_active_table_resolver
+    """GH-1500: pages with active ``qwen3vl`` unverified table-header distrust.
 
+    Value-only ``TABLE_TWO_READER_VERIFIED_KIND`` never clears this kind (it is
+    in ``NON_RESOLVABLE_DISTRUST_KINDS``) because value agreement cannot detect
+    swapped column headers.
+    """
     active: set[int] = set()
     for ev in getattr(state, "events", ()) or ():
         pn = getattr(ev, "page_num", None)
         if not pn:
             continue
-        kind = getattr(ev, "kind", "")
-        if kind == QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND:
+        if getattr(ev, "kind", "") == QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND:
             active.add(int(pn))
-        elif kind == TABLE_TWO_READER_VERIFIED_KIND and is_active_table_resolver(ev)[0]:
-            active.discard(int(pn))
     if records is not None:
         shipped = {rec.output.page_num for rec in records}
         active &= shipped

@@ -717,11 +717,6 @@ def build_tables_trust(
         if non_resolvable:
             if table_id is not None and (kind, page_num, str(table_id)) in boundary_resolved:
                 continue
-            if (
-                kind == QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND
-                and idx < two_reader_resolved_page_last_idx.get(page_num, -1)
-            ):
-                continue
             # A non-resolvable kind is NEVER cleared by resolved_pages/
             # resolved_tables (a generic ACCEPTED proves nothing about a
             # SPECIFIC excluded word or qwen3vl header alignment).

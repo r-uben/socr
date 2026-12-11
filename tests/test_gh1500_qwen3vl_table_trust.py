@@ -257,8 +257,12 @@ def test_clean_controls_non_qwen3vl_and_prose_only_stay_success(tmp_path: Path) 
     assert not any(ev.kind == QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND for ev in state_qwen.events)
 
 
-def test_two_reader_verification_supersedes_unless_dissenting(tmp_path: Path) -> None:
-    """Unanimous TABLE_TWO_READER_VERIFIED_KIND clears the guard; dissent keeps distrust."""
+def test_value_only_two_reader_verification_never_clears_qwen3vl_header_guard(
+    tmp_path: Path,
+) -> None:
+    """GH-1500 (gitty #2): value-only TABLE_TWO_READER_VERIFIED_KIND does not
+    verify column headers, so it must NEVER clear the qwen3vl header guard
+    (whether unanimous or dissenting)."""
     (tmp_path / "clean_2r").mkdir(parents=True, exist_ok=True)
     verified_ev = AuditEvent(
         page_num=1,
@@ -274,11 +278,11 @@ def test_two_reader_verification_supersedes_unless_dissenting(tmp_path: Path) ->
         extra_events=[verified_ev],
     )
     rec_clean = finalized_page_records(state_clean)[0]
-    assert rec_clean.output.status is PageStatus.SUCCESS
-    assert rec_clean.output.audit_passed is True
-    assert build_tables_trust("doc.pdf", state_clean.events).untrusted_pages == []
+    assert rec_clean.output.status is PageStatus.WARNING
+    assert rec_clean.output.audit_passed is False
+    assert build_tables_trust("doc.pdf", state_clean.events).untrusted_pages == [1]
 
-    # With dissenting readers, two-reader verification does NOT clear the guard.
+    # With dissenting readers, two-reader verification also keeps distrust.
     (tmp_path / "dissent_2r").mkdir(parents=True, exist_ok=True)
     dissent_ev = AuditEvent(
         page_num=1,
@@ -472,11 +476,12 @@ def test_unrelated_or_table_scoped_resolver_never_clears_qwen3vl_distrust(
         detail="verified",
         data={"tier": "2c_qwen3vl_paddleocr_agree"},
     )
+    # Even a subsequent whole-page value-only TABLE_TWO_READER_VERIFIED_KIND
+    # does NOT clear QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND (NON_RESOLVABLE).
     cleared_events = [*events, whole_page_verified]
-    assert build_tables_trust("doc.pdf", cleared_events).untrusted_pages == []
+    assert build_tables_trust("doc.pdf", cleared_events).untrusted_pages == [1]
     state.events.append(whole_page_verified)
-    assert _notes._qwen3vl_table_header_unverified_pages(state) == []
-    assert _has_independent_two_reader_table_verification(cleared_events, 1) is True
+    assert _notes._qwen3vl_table_header_unverified_pages(state) == [1]
 
 
 @pytest.mark.parametrize(

@@ -2345,7 +2345,8 @@ def test_paddleocr_family_independence_tier_priority_and_prose_gate(tmp_path: Pa
     )
     res_2c_vs_3d = refinalize_document(d_2c_vs_3d, r_2c_vs_3d, apply=True)
     assert res_2c_vs_3d[0].tier == "2c_qwen3vl_paddleocr_agree"
-    assert res_2c_vs_3d[0].after_status == "success"
+    # GH-1500: qwen3vl winners preserve extracted table text as WARNING (never SUCCESS).
+    assert res_2c_vs_3d[0].after_status == "warning"
 
     # Tier 2b beats Tier 4 (4_existing_agrees) on an unverified qwen page when lighton and
     # paddleocr both agree with existing.
@@ -3250,3 +3251,89 @@ def test_gh1434_units_colonless_notes_and_bare_dates_do_not_clear_as_furniture(
     )
     assert res_rec[0].outcome == "verified"
     assert res_rec[0].after_status == "success"
+
+
+def test_gh1500_refinalize_qwen3vl_winner_with_swapped_headers_never_ships_success(
+    tmp_path: Path,
+) -> None:
+    """GH-1500 (gitty real-caller pin): when ``refinalize_document(..., apply=True)``
+    matches ``qwen3vl`` + ``paddleocr`` on numeric values (tier ``2c_qwen3vl_paddleocr_agree``,
+    ``winner_source="qwen3vl"``) while ``qwen3vl`` swaps ``Assets June`` / ``July^e``
+    headers, the page preserves the extracted table text as ``warning`` (never ``success``),
+    emits ``qwen3vl_table_header_unverified`` in both sidecar and ``audit_log.json``,
+    and keeps ``tables_trust.json`` unresolved (``untrusted_pages == [1]``) and
+    ``metadata.json`` ``status == "partial"``. Fails on ``main``."""
+    from socr.core.audit_kinds import QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND
+    from socr.core.result import FailureMode
+
+    p64_swapped = (
+        "Net Flows into Long-Term Mutual Funds\n"
+        "(Billions of dollars, monthly rates)\n\n"
+        "| Fund Type | 2000 | 2001 | May | Assets June | July^e |\n"
+        "| --- | ---: | ---: | ---: | ---: | ---: |\n"
+        "| Total Long-Term Funds | 19.1 | 10.6 | 17.8 | -28.9 | 4,434 |\n"
+        "| Equity | 25.8 | 2.7 | 4.8 | -54.0 | 3,089 |\n"
+        "| Hybrid | -2.6 | 0.8 | 1.3 | -4.8 | 341 |\n"
+        "| Bond | -4.1 | 7.1 | 11.7 | 29.9 | 1,004 |\n"
+    )
+    p64_correct = p64_swapped.replace(
+        "| Fund Type | 2000 | 2001 | May | Assets June | July^e |",
+        "| Fund Type | 2000 | 2001 | May | July^e | Assets June |",
+    )
+    doc_dir = _make_finished_doc(
+        tmp_path / "out_gh1500_refinalize",
+        "fed-meetings-2002-08-13-greenbook-part2",
+        page_text=(
+            "[page 1 failed: unverifiable table — see image]\n\n"
+            "![Failed table page 1](figures/failed_table_p1.png)"
+        ),
+        status="error",
+        failure_mode="table_withheld",
+        clauses=[
+            {"check": "table_structure", "result": "FAIL", "scope": "table", "reason": "withheld"}
+        ],
+        audit_events=[{"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}}],
+        trust_reasons=["table_ladder_withheld"],
+    )
+    readings_dir = tmp_path / "readings_gh1500"
+    _write_reading(
+        readings_dir,
+        "out_qwen3vl",
+        "fed-meetings-2002-08-13-greenbook-part2",
+        1,
+        text=p64_swapped,
+        model="Qwen/Qwen3-VL-30B-A3B-Instruct",
+    )
+    _write_reading(
+        readings_dir,
+        "out_paddleocr",
+        "fed-meetings-2002-08-13-greenbook-part2",
+        1,
+        text=p64_correct,
+        model="PaddlePaddle/PaddleOCR-VL-1.8",
+    )
+
+    res = refinalize_document(doc_dir, readings_dir, apply=True)
+    assert len(res) == 1
+    assert res[0].outcome == "verified"
+    assert res[0].tier == "2c_qwen3vl_paddleocr_agree"
+    assert res[0].after_status == "warning"
+
+    sc = json.loads((doc_dir / "pages" / "00001.json").read_text(encoding="utf-8"))
+    assert sc["status"] == "warning"
+    assert sc["audit_passed"] is False
+    assert sc["failure_mode"] == FailureMode.TABLE_UNVERIFIED.value
+    assert "Total Long-Term Funds" in sc["winning_output"]["text"]
+    assert any(e.get("kind") == QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND for e in sc["audit_events"])
+
+    alog = json.loads((doc_dir / "audit_log.json").read_text(encoding="utf-8"))
+    assert any(
+        e.get("kind") == QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND for e in alog.get("events", [])
+    )
+
+    trust = json.loads((doc_dir / "tables_trust.json").read_text(encoding="utf-8"))
+    assert trust["untrusted_pages"] == [1]
+    assert QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND in trust["pages"]["1"]["reasons"]
+
+    meta = json.loads((doc_dir / "metadata.json").read_text(encoding="utf-8"))
+    assert meta["status"] == "partial"

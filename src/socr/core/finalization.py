@@ -289,10 +289,8 @@ def _apply_qwen3vl_table_header_guard(
     if not table_count:
         return output
 
-    events = getattr(state, "events", None) if state is not None else None
-    if events is not None and _has_independent_two_reader_table_verification(events, page_num):
-        return output
-
+    # Value-only two-reader agreement does not verify column-header alignment
+    # (GH-1500), so never clear this guard on TABLE_TWO_READER_VERIFIED_KIND.
     _append_qwen3vl_table_header_event(
         state,
         page_num,

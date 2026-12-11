@@ -939,7 +939,7 @@
       "_parse_page_status": "function:437e1c211df3ceceb9864f77c3a0566bc93c9635d0fcc3b48cfa4343836796fe",
       "_parse_reading_status": "function:a7178c2b55e0b6daea83d2c7fe1a9e342803aca5e08cd6deff18ae18ef92fcb5",
       "_preserve_figure_links": "function:2dade6aa43005b307fdd78201f9b79599f6da2eca034c3b4efd12ba0403c26a9",
-      "_rebuild_page": "function:e791e27e24414578162752d96bc5d59d7beb47cb32673c6fb6319fcc02f671fd",
+      "_rebuild_page": "function:0f6a5197a948dbf821edd47d862f364e6f74bd552c989c98b7dd3b0ced96fd10",
       "_safe_stripped_furniture_text": "function:c267c643731d40fe162beea9b39ae72da315c1d7c964d7e52159f95e32046b66",
       "_shipped_engine_name": "function:1fcf0ee7317e17d30594beac5bb88166ad3c1099dd9177c57bb5894014aac299",
       "_sidecar_verified_events": "function:75c431db2a5b104d0c2f1b2fc8e6378c1c54386b0cbdd9741b527900bad8efac",
@@ -951,7 +951,7 @@
       "_sync_document_metadata": "function:4a9947410e53b9e3e51db50a6657502d5c7a8e8e2bcaac48a54ac25a03d9237b",
       "_write_audit_and_trust": "function:bacfce05071a94e2e6754de3188c9deb784813c7f8b9085f3c567dd038d32b91",
       "main": "function:83c68e1afedbb82dabaec652bb48b6a9cb6d8cfbb8a4e80f2aee0d9c7a364b00",
-      "refinalize_document": "function:e4cc6cf20c3adb98bb8e07564654895a6fb8774d1ee18464b5b09af6ce0baa18",
+      "refinalize_document": "function:ee148571f5732abd50850f13e1a7b2fcb77b7e59ce7527f613175e8844a63cda",
       "selects": "function:46109a62b892950b35e4548a57329a496b703eb0529218010c14ff759e8237b2",
       "verify_page_from_readings": "function:999a9925bae18ffdfe2c5aa825ff312582a847b00ae4c2ef3906bbbec7879908"
     },

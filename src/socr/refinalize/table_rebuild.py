@@ -6,6 +6,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from socr.core.audit_kinds import QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND
+from socr.core.finalization import QWEN3VL_TABLE_HEADER_UNVERIFIED_DETAIL
 from socr.core.marks import SCOPE_PAGE, Check, CheckResult
 from socr.core.page_files import page_blob_key as _page_blob_key
 from socr.core.page_files import socr_source_digest as _socr_source_digest
@@ -222,10 +224,18 @@ def _rebuild_page(
     old_fm = _parse_failure_mode(raw_old_fm)
     old_status = _parse_page_status(sidecar.get("status") or old_win.get("status"))
     has_non_table_fm = old_fm is None or old_fm not in _TABLE_FAILURE_MODES
+    qwen3vl_header_unverified = match.winner_source == "qwen3vl"
     cand_status: PageStatus
     if has_non_table_fm:
         cand_status = old_status if old_status is not PageStatus.SUCCESS else PageStatus.WARNING
         cand_fm = old_fm if old_fm is not None else FailureMode.AUDIT_FAILED
+        cand_passed = False
+    elif qwen3vl_header_unverified:
+        # GH-1500: qwen3vl table winners can pass value-only two-reader agreement
+        # with swapped column headers (e.g. Assets June vs July^e). Preserve the
+        # extracted table text verbatim, but never stamp clean SUCCESS.
+        cand_status = PageStatus.WARNING
+        cand_fm = FailureMode.TABLE_UNVERIFIED
         cand_passed = False
     else:
         cand_status = PageStatus.SUCCESS
@@ -272,6 +282,18 @@ def _rebuild_page(
     if sidecar.get("unshipped_figure_kind"):
         dummy_state.unshipped_figure_kind = str(sidecar["unshipped_figure_kind"])
 
+    if qwen3vl_header_unverified and not any(
+        c.check is Check.TABLE_STRUCTURE and c.reason == QWEN3VL_TABLE_HEADER_UNVERIFIED_DETAIL
+        for c in surviving
+    ):
+        surviving.append(
+            VerdictClause(
+                check=Check.TABLE_STRUCTURE,
+                result=CheckResult.UNKNOWN,
+                scope="table:1",
+                reason=QWEN3VL_TABLE_HEADER_UNVERIFIED_DETAIL,
+            )
+        )
     published_verdict = PageVerdict(page_num=page_num, clauses=tuple(surviving))
     final_output, final_verdict = apply_verdict_marks(
         candidate,
@@ -348,7 +370,23 @@ def _rebuild_page(
     prior_events = [
         e
         for e in (sidecar.get("audit_events") or [])
-        if e.get("kind") != TABLE_TWO_READER_VERIFIED_KIND
+        if e.get("kind")
+        not in (TABLE_TWO_READER_VERIFIED_KIND, QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND)
     ]
-    new_sidecar["audit_events"] = [*prior_events, event_dict]
+    new_events = [*prior_events, event_dict]
+    if qwen3vl_header_unverified:
+        new_events.append(
+            {
+                "page_num": page_num,
+                "kind": QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND,
+                "engine": engine_name,
+                "detail": QWEN3VL_TABLE_HEADER_UNVERIFIED_DETAIL,
+                "data": {
+                    "winner_source": match.winner_source,
+                    "tier": match.tier,
+                    "winner_pair": match.winner_pair,
+                },
+            }
+        )
+    new_sidecar["audit_events"] = new_events
     return new_sidecar, final_output.text, event_dict
