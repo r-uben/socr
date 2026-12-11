@@ -1263,6 +1263,75 @@ def _fit_row_width(row: list[str], expected_cols: int) -> list[str] | None:
     return list(row)
 
 
+def _header_prefix_accounted_for(
+    prefix_rows: list[list[str]],
+    header_row: list[str],
+) -> bool:
+    """True when every non-empty row in *prefix_rows* is positively accounted for
+    as a header continuation of *header_row* (within token multiplicity and column
+    placement).
+
+    Returns ``False`` on any novel text (e.g. a ``Panel A`` section label, a
+    units row such as ``(in millions)``, or a text-only body row above the
+    first numeric row) AND on sparse rows that reuse header tokens in wrong
+    columns or exceed header token multiplicity, so ``repair_collapsed_header``
+    abstains instead of silently dropping emitted content (GH-1455).
+    """
+    from collections import Counter
+
+    col_counts = [
+        Counter(tok.strip().casefold() for tok in cell.split() if tok.strip())
+        for cell in header_row
+    ]
+    total_counts: Counter[str] = Counter()
+    for cc in col_counts:
+        total_counts.update(cc)
+
+    for row in prefix_rows:
+        non_empty: list[tuple[int, list[str]]] = []
+        for col_idx, cell in enumerate(row):
+            toks = [tok.strip().casefold() for tok in cell.split() if tok.strip()]
+            if toks:
+                non_empty.append((col_idx, toks))
+        if not non_empty:
+            continue
+        row_counts: Counter[str] = Counter()
+        for _col_idx, toks in non_empty:
+            row_counts.update(toks)
+        if any(cnt > total_counts[tok] for tok, cnt in row_counts.items()):
+            return False
+        if len(non_empty) == 1:
+            col_idx, toks = non_empty[0]
+            cell_counts = Counter(toks)
+            same_col = col_idx < len(col_counts) and all(
+                cnt <= col_counts[col_idx][tok] for tok, cnt in cell_counts.items()
+            )
+            if not same_col:
+                # A single-cell collapsed continuation must contain at least two
+                # DISTINCT tokens assignable to two different native header columns
+                # (a single shared token like "to" or repeated "to to" never qualifies).
+                has_two_col_tokens = len(toks) >= 2 and any(
+                    j1 != j2 and t1 != t2
+                    for i1, t1 in enumerate(toks)
+                    for j1, cc1 in enumerate(col_counts)
+                    if t1 in cc1
+                    for i2, t2 in enumerate(toks)
+                    if i2 != i1
+                    for j2, cc2 in enumerate(col_counts)
+                    if t2 in cc2
+                )
+                if not has_two_col_tokens:
+                    return False
+        else:
+            for col_idx, toks in non_empty:
+                cell_counts = Counter(toks)
+                if col_idx >= len(col_counts) or any(
+                    cnt > col_counts[col_idx][tok] for tok, cnt in cell_counts.items()
+                ):
+                    return False
+    return True
+
+
 def repair_collapsed_header(
     grid: list[list[str]],
     words: list,
@@ -1298,6 +1367,13 @@ def repair_collapsed_header(
         return None
 
     data_start = _first_data_row_idx(grid, expected_cols)
+    if not _header_prefix_accounted_for(grid[1:data_start], header_row):
+        logger.debug(
+            "header_repair: declined — grid[1:%d] contains row(s) not accounted for by native header",
+            data_start,
+        )
+        return None
+
     body_rows: list[list[str]] = []
     for row in grid[data_start:]:
         fitted_row = _fit_row_width(row, expected_cols)
