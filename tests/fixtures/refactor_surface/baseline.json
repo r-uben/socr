@@ -9,7 +9,7 @@
       "batch": "function:12e1e1d95cd889ec28bba80b418db9a64e3f9a3cba4c505e0437232d5a548990",
       "benchmark": "function:559b1b8542430754b06262680500d19a765d7cf18b04e213d8aff9108403e2e2",
       "benchmark_binding_coverage": "function:f4e880ead5806eb4faae99e92d200d5992362448b4611cd9497c1cc612ec4743",
-      "benchmark_calibrate": "function:cb6a2dbcae2532614670a5a92c20fb46f303ae2d6d8a1079e6de2b7d64603f66",
+      "benchmark_calibrate": "function:722a86fd9b19710fe69dddb78ca6babafafcd78cc98068d977dfbcc52d4843dc",
       "benchmark_init": "function:7fa84bfc8f36939fa1cd03a1ba7b8319edcc177a31977450e2c508ada8d3a899",
       "benchmark_run": "function:848b876da77e6610dee6cfd6390b93b6e6ac94e4d79c5efa4a590e3bbc37fcd0",
       "benchmark_score": "function:84c23b5c0032f17740a5581df067fc433b263978a3c6d0be1b0eddf47f7a3872",

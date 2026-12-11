@@ -5,12 +5,14 @@ Moved verbatim out of ``socr.cli``, which re-exports them. ``benchmark run`` and
 ``_print_results_summary`` helper.
 """
 
+import os
+import tempfile
 from pathlib import Path
 
 import click
 
 from socr.cli_config import benchmark, console
-from socr.core.config import PipelineConfig
+from socr.core.config import EngineType, PipelineConfig
 
 
 @benchmark.command("init")
@@ -217,14 +219,71 @@ def benchmark_calibrate(
     if apply_config:
         import yaml
 
+        def _is_valid_engine(name: object) -> bool:
+            try:
+                EngineType(name)
+                return True
+            except ValueError:
+                return False
+
+        has_valid_profile = any(_is_valid_engine(p.engine) for p in report.profiles)
+        has_valid_chain_engine = any(
+            _is_valid_engine(eng)
+            for chain in report.recommended_chain.values()
+            for eng in (chain or ())
+        )
+        if not report.profiles or not has_valid_profile or not has_valid_chain_engine:
+            raise click.ClickException(
+                "No calibrated engine profiles or recommended chains available to apply."
+            )
+
+        target_path = apply_config.resolve() if apply_config.is_symlink() else apply_config
+        existing_mode: int | None = None
+        if target_path.exists():
+            if target_path.is_dir():
+                raise click.ClickException(
+                    f"Config path is a directory, not a file: {apply_config}"
+                )
+            try:
+                existing_mode = target_path.stat().st_mode & 0o777
+                raw_text = target_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                raise click.ClickException(
+                    f"Cannot read existing config {apply_config}: {exc}"
+                ) from exc
+            try:
+                loaded = yaml.safe_load(raw_text)
+            except yaml.YAMLError as exc:
+                raise click.ClickException(f"Invalid YAML in {apply_config}: {exc}") from exc
+            if not isinstance(loaded, dict):
+                raise click.ClickException(
+                    f"Expected a YAML mapping in {apply_config}, got {type(loaded).__name__}"
+                )
+            config_data = dict(loaded)
+        else:
+            config_data = {}
+
         config = PipelineConfig()
         calibrator.apply_to_config(report, config)
 
-        config_data = {
-            "primary_engine": config.primary_engine.value,
-            "fallback_chain": [e.value for e in config.fallback_chain],
-        }
+        config_data["primary_engine"] = config.primary_engine.value
+        config_data["fallback_chain"] = [e.value for e in config.fallback_chain]
 
-        apply_config.parent.mkdir(parents=True, exist_ok=True)
-        apply_config.write_text(yaml.dump(config_data, default_flow_style=False))
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        serialized = yaml.safe_dump(config_data, default_flow_style=False, sort_keys=False)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=target_path.parent, prefix=f".{target_path.name}.", suffix=".tmp"
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(serialized)
+                fh.flush()
+                os.fsync(fh.fileno())
+            if existing_mode is not None:
+                os.chmod(tmp_path, existing_mode)
+            os.replace(tmp_path, target_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
         console.print(f"[bold green]Config written:[/bold green] {apply_config}")
