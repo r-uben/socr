@@ -283,11 +283,16 @@ from socr.core.prose_floor import (
 )
 from socr.core.finalization import (
     DISPUTED_TABLE_MARK_VALUE_CAP,
+    QWEN3VL_TABLE_HEADER_UNVERIFIED_DETAIL,
+    QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND,
     SAVED_FLOOR_BODY_REJECTED,
     _FIGURE_PRESENCE_CROP_KINDS,
     _FIGURE_PRESENCE_RENDER_FAILED_KIND,
     _FIGURE_PRESENCE_SHIPPED_KIND,
     _FIGURE_RENDER_FAILED_KIND,
+    _HTML_TABLE_TAG_RE,
+    _TABLE_EPOCH_RESET_KINDS,
+    qwen3vl_table_count,
     _FIGURE_RENDER_FAILED_KINDS,
     _FIGURE_UNCAPTIONED_LOST_KIND,
     _HTML_TABLE_CLOSE_RE,
@@ -302,6 +307,7 @@ from socr.core.finalization import (
     _UNACCEPTED_OUTPUT_MARK_REASON_CAP,
     _VERDICT_DERIVED_MODES,
     _a_floor_set_this_mode,
+    _append_qwen3vl_table_header_event,
     _apply_chart_region_guard,
     _apply_damaged_layer_guard,
     _apply_ditto_guard,
@@ -310,6 +316,7 @@ from socr.core.finalization import (
     _apply_line_order_note,
     _apply_math_font_unrecovered_guard,
     _apply_native_paragraphs,
+    _apply_qwen3vl_table_header_guard,
     _apply_scanned_figure_guard,
     _apply_table_emission_guard,
     _apply_unaccepted_output_mark,
@@ -320,7 +327,9 @@ from socr.core.finalization import (
     _disputed_mark_values,
     _failure_mode_for_kept_judge_rejection,
     _finalize_best_output_unverified,
+    _has_independent_two_reader_table_verification,
     _is_bare_floor_body,
+    _is_standalone_qwen3vl_lane,
     _neutralise_unaccepted_mark_reason,
     _ordered_page_marks,
     _page_num_of,
@@ -2925,6 +2934,7 @@ def _select_and_finalize_page(
       5. _apply_unresolved_math_guard
       6. _apply_math_font_unrecovered_guard (note-only, no demotion -- see its docstring)
       7. _apply_label_unverified_guard
+      7b. _apply_qwen3vl_table_header_guard (GH-1500)
       8. _apply_ditto_guard
       9. _apply_chart_region_guard
       9b. _apply_scanned_figure_guard (#1030)
@@ -3025,6 +3035,7 @@ def _select_and_finalize_page(
         output = _apply_unresolved_math_guard(output, p, provenance)
         output = _apply_math_font_unrecovered_guard(output, p)
     output = _apply_label_unverified_guard(output)
+    output = _apply_qwen3vl_table_header_guard(output, page_num, state=state)
     output = _apply_ditto_guard(output, page_num)
     if p is not None:
         # Last of the three status-only guards. Order among them is immaterial --

@@ -8687,6 +8687,10 @@ class UnifiedPipeline(
         # #625: same hoisting reason as ``label_unverified_pages`` above.
         ditto_unresolved_columns = self._ditto_unresolved_columns(pre_records)
         ditto_unresolved_pages = sorted(ditto_unresolved_columns)
+        # GH-1500: standalone qwen3vl table-lane pages whose header alignment is unverified.
+        qwen3vl_table_header_unverified_pages = _notes._qwen3vl_table_header_unverified_pages(
+            state, pre_records
+        )
         # #697: same hoisting reason as ``label_unverified_pages`` above -- the
         # page keeps its ERROR status already (``PageState.needs_repair`` reads
         # ``best_output.audit_passed``, False for this ending, so document
@@ -9246,6 +9250,9 @@ class UnifiedPipeline(
         # mark verbatim), but the document cannot report a clean SUCCESS
         # while a shipped column carries an unresolved ditto mark.
         pages_ok = pages_ok and not ditto_unresolved_pages
+        # GH-1500: standalone qwen3vl table output ships unverified unless an
+        # independent two-reader verification confirms column/header alignment.
+        pages_ok = pages_ok and not qwen3vl_table_header_unverified_pages
         pages_ok = pages_ok and not fabricated_ref_pages and not doc_fabrication
         pages_ok = pages_ok and not text_grid_rejected_pages
         # GH-318: chart eligibility raised and the page took the non-chart route
@@ -9553,6 +9560,7 @@ class UnifiedPipeline(
             or table_withheld_pages
             or label_unverified_pages
             or ditto_unresolved_pages
+            or qwen3vl_table_header_unverified_pages
             or scanned_prose_recovered_pages
             or blank_shipped_pages
             # #1187: without this the lane's two CLI lines below are unreachable whenever a
@@ -10128,6 +10136,12 @@ class UnifiedPipeline(
                         f"  [yellow]{len(ditto_unresolved_pages)} table page(s) shipped with "
                         f"{_ditto_total} ditto-mark cell(s) kept verbatim (no fill-down): "
                         f"{ditto_unresolved_pages}[/yellow]"
+                    )
+                if qwen3vl_table_header_unverified_pages:
+                    console.print(
+                        f"  [yellow]{len(qwen3vl_table_header_unverified_pages)} table page(s) "
+                        f"shipped from standalone qwen3vl with unverified column/header alignment: "
+                        f"{qwen3vl_table_header_unverified_pages}[/yellow]"
                     )
                 # #649/#697: the page's own prose shipped (not the bare
                 # marker), but it is UNVERIFIED -- no OCR attempt could be
@@ -10791,6 +10805,12 @@ class UnifiedPipeline(
                 final_result.error = f"{final_result.error}; {_ditto_note}"
             else:
                 final_result.error = _ditto_note
+        _qwen3vl_note = _notes._qwen3vl_table_header_note(state, pre_records)
+        if _qwen3vl_note:
+            if final_result.error:
+                final_result.error = f"{final_result.error}; {_qwen3vl_note}"
+            else:
+                final_result.error = _qwen3vl_note
         # #649/#697: surface a recovered-prose ending at document level, for
         # the same no-silent-loss reason as the notes above. #649 already
         # ships the prose -- this only makes the recovery's provenance

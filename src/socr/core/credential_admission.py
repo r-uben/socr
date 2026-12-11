@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 
+from socr.core.audit_kinds import QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND
 from socr.core.result import (
     JUDGE_OUTCOME_COMPLETED,
     JUDGE_OUTCOME_EXCEPTION,
@@ -140,6 +141,8 @@ CREDENTIAL_BLOCKING_EVENT_KINDS: frozenset[str] = frozenset(
         "table_escalation_withheld",
         # a shipped ditto mark nobody resolved
         "table_ditto_unresolved",
+        # GH-1500: standalone qwen3vl table with unverified header alignment
+        QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND,
         # a reported native-lane omission (#713 round 2)
         "table_unexplained_lanes",
     }

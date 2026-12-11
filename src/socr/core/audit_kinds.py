@@ -93,6 +93,9 @@ ROW_BINDING_EVENT_KINDS: frozenset[str] = frozenset(
 #: per repaired table.  Informational: it is NOT a distrust kind and NOT in
 #: ``ROW_BINDING_EVENT_KINDS`` (the check's rollback must never drop it).
 TABLE_POINT_REPAIRED_KIND = "table_point_repaired"
+#: GH-1500: standalone ``qwen3vl`` table-lane output shipped a Markdown table without
+#: independent column/header verification (e.g. ``table_two_reader_verified``).
+QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND = "qwen3vl_table_header_unverified"
 
 #: All four table-ladder terminal audit-event kinds, for callers that want to
 #: sanity-check membership without importing each constant by name.

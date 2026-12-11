@@ -185,6 +185,8 @@ EXPECTED_RESUME_KINDS = frozenset(
         "uncovered_text_in_chart_picture",
         "source_evidence_table_extra_resolution",
         "numbers_disagree_with_second_reader",
+        # GH-1500: standalone qwen3vl table-lane header-alignment distrust.
+        "qwen3vl_table_header_unverified",
     }
 )
 
@@ -256,8 +258,9 @@ def test_the_hard_coded_set_has_the_expected_size() -> None:
     # table_escalation_accepted, and recent page-loop/second-reader kinds.
     # 100 with table_two_reader_verified (RESOLVING_KINDS member for socr-refinalize-tables).
     # 101 with native_coverage_two_reader_verified (socr-refinalize-ncfail).
+    # 102 with GH-1500's qwen3vl_table_header_unverified.
     # (paid_reading_after_table_withhold kept as legacy replay entry after W5-02.)
-    assert len(EXPECTED_RESUME_KINDS) == 101
+    assert len(EXPECTED_RESUME_KINDS) == 102
 
 
 def test_w4_02_the_allowlist_lives_in_resume_policy_and_the_facade_reexports_it() -> None:

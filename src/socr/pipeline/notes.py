@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from socr.core.audit_kinds import QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND
 from socr.core.audit_log import VISUAL_VALUES_NOT_TRANSCRIBED_KIND
 from socr.core.result import WITNESS_REJECT_MODES, FailureMode
 from socr.figures import figure_presence as _figure_presence
@@ -358,6 +359,38 @@ def _ditto_unresolved_note(records: list) -> str | None:
         f"page(s) {', '.join(str(n) for n in pages)}: table shipped with {total} "
         "ditto-mark cell(s) in a repeated-value column, kept verbatim and unresolved "
         "(no fill-down) -- see table_ditto_unresolved in audit_log.json"
+    )
+
+
+def _qwen3vl_table_header_unverified_pages(state, records: list | None = None) -> list[int]:
+    """GH-1500: pages with active ``qwen3vl`` unverified table-header distrust.
+
+    Value-only ``TABLE_TWO_READER_VERIFIED_KIND`` never clears this kind (it is
+    in ``NON_RESOLVABLE_DISTRUST_KINDS``) because value agreement cannot detect
+    swapped column headers.
+    """
+    active: set[int] = set()
+    for ev in getattr(state, "events", ()) or ():
+        pn = getattr(ev, "page_num", None)
+        if not pn:
+            continue
+        if getattr(ev, "kind", "") == QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND:
+            active.add(int(pn))
+    if records is not None:
+        shipped = {rec.output.page_num for rec in records}
+        active &= shipped
+    return sorted(active)
+
+
+def _qwen3vl_table_header_note(state, records: list | None = None) -> str | None:
+    """GH-1500: document-level one-liner naming standalone ``qwen3vl`` table pages."""
+    pages = _qwen3vl_table_header_unverified_pages(state, records)
+    if not pages:
+        return None
+    return (
+        f"page(s) {', '.join(str(n) for n in pages)}: standalone qwen3vl table output "
+        "shipped with unverified column/header alignment -- see "
+        f"{QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND} in audit_log.json"
     )
 
 

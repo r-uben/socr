@@ -12,6 +12,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from socr.core.audit_kinds import QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND
 from socr.core.audit_log import (
     PAGE_RETRY_KIND,
     PROVIDER_EMPTY_RESPONSE_KIND,
@@ -423,6 +424,11 @@ _RESUME_REPLAYED: dict[str, str] = {
     "numbers_disagree_with_second_reader": (
         "#1409: recorded on the page sidecar by the second-reader audit; replayed so resume "
         "does not drop the disagreement record"
+    ),
+    QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND: (
+        "GH-1500: recorded post-selection when standalone qwen3vl table output ships without "
+        "independent two-reader verification; in TABLE_DISTRUST_KINDS and replayed so resume "
+        "keeps tables_trust.json and audit_log.json accurate"
     ),
 }
 

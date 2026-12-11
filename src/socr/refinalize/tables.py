@@ -536,12 +536,24 @@ def refinalize_document(
             entry["blob_ref"] = store.put_page(PageOutput.from_dict(new_sc["winning_output"]))
         _write_json(manifest_path, manifest)
 
+    from socr.core.audit_kinds import QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND
+
+    planned_events: list[dict[str, Any]] = []
+    for _p, _t, new_sc, ev, _lr in planned:
+        planned_events.append(ev)
+        for extra_ev in new_sc.get("audit_events") or ():
+            if (
+                isinstance(extra_ev, dict)
+                and extra_ev.get("kind") == QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND
+            ):
+                planned_events.append(extra_ev)
+
     planned_overrides = {int(new_sc["page_num"]): new_sc for _p, _t, new_sc, _ev, _lr in planned}
     lbl_pages, ditto_pages, row_corrob_pages = _live_sidecar_sets(sidecar_paths, planned_overrides)
     trust = _write_audit_and_trust(
         doc_dir,
         meta,
-        [ev for _p, _t, _sc, ev, _lr in planned],
+        planned_events,
         label_unverified_pages=lbl_pages,
         ditto_unresolved_pages=ditto_pages,
         row_corroborated_pages=row_corrob_pages,
