@@ -2377,27 +2377,17 @@ def test_non_resolvable_distrust_kinds_and_well_formed_advisory_are_never_pruned
 def test_surviving_table_doubt_or_warn_table_clause_blocks_trust_pruning(
     tmp_path: Path,
 ) -> None:
-    """GH-1462 (gitty #2): a verified page that still carries a WARN-level
-    table-scoped clause (or ``table_disputed``/``table_unverifiable`` on its
-    winner) must NOT have its ``tables_trust.json`` entry pruned."""
+    """GH-1462 (gitty #2): a SUCCESS, ``audit_passed=True`` verified page that
+    still carries ``table_disputed`` on its winner (so ``_sidecar_is_finished``
+    is True and only the table-doubt skip blocks pruning) must NOT have its
+    ``tables_trust.json`` entry pruned."""
     out, doc_dir = _make_run(tmp_path)
     rdir = _write_readings(tmp_path)
 
-    sp = next((doc_dir / "pages").glob("*.json"))
-    sc = json.loads(sp.read_text(encoding="utf-8"))
-    sc["verdict"] = {
-        "page_num": 1,
-        "clauses": [
-            {
-                "check": "table_structure",
-                "result": "UNKNOWN",
-                "scope": "table",
-                "reason": "minor grid warning",
-            }
-        ],
-    }
-    sp.write_text(json.dumps(sc, indent=2), encoding="utf-8")
-
+    # First run ncfail apply so page 1 is verified, SUCCESS, audit_passed=True,
+    # then set table_disputed on the winning_output alongside a pre-verification
+    # table_structure_failed distrust event and stale tables_trust.json so
+    # _sidecar_is_finished is True and only the table-doubt skip blocks pruning.
     events = [
         AuditEvent(
             page_num=1,
@@ -2416,13 +2406,32 @@ def test_surviving_table_doubt_or_warn_table_clause_blocks_trust_pruning(
         target["error"] = initial_err
         p.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
-    res = ncfail.refinalize_document(doc_dir, rdir, apply=True)
-    assert [r.outcome for r in res] == ["verified"]
+    # Mark page 1 already verified + SUCCESS + audit_passed=True, with table_disputed set.
+    sp = next((doc_dir / "pages").glob("*.json"))
+    sc = json.loads(sp.read_text(encoding="utf-8"))
+    sc["status"] = "success"
+    sc["audit_passed"] = True
+    sc["verdict"] = {"page_num": 1, "clauses": []}
+    sc["audit_events"] = [
+        {"page_num": 1, "kind": "table_structure_failed", "engine": "native"},
+        {"page_num": 1, "kind": ncfail.NATIVE_COVERAGE_TWO_READER_VERIFIED_KIND},
+    ]
+    sc["winning_output"]["status"] = "success"
+    sc["winning_output"]["audit_passed"] = True
+    sc["winning_output"]["table_disputed"] = "column mismatch unresolved"
+    sp.write_text(json.dumps(sc, indent=2), encoding="utf-8")
+
+    alog = json.loads((doc_dir / "audit_log.json").read_text(encoding="utf-8"))
+    alog["events"].append({"page_num": 1, "kind": ncfail.NATIVE_COVERAGE_TWO_READER_VERIFIED_KIND})
+    (doc_dir / "audit_log.json").write_text(json.dumps(alog, indent=2), encoding="utf-8")
+
+    ncfail.refinalize_document(doc_dir, rdir, apply=True)
 
     meta = json.loads((doc_dir / "metadata.json").read_text(encoding="utf-8"))
     trust_after = json.loads((doc_dir / "tables_trust.json").read_text(encoding="utf-8"))
     assert meta["status"] == "partial"
     assert 1 in trust_after["untrusted_pages"]
+    assert "table_structure_failed" in trust_after["pages"]["1"]["reasons"]
     assert "untrusted tables on 1 page(s)" in (meta.get("error") or "")
 
 

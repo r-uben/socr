@@ -772,7 +772,11 @@ def _verified_ncfail_pages(
             continue
         last_sc_verified = -1
         for idx, e in enumerate(sc_events):
-            if isinstance(e, dict) and e.get("kind") == NATIVE_COVERAGE_TWO_READER_VERIFIED_KIND:
+            if (
+                isinstance(e, dict)
+                and e.get("kind") == NATIVE_COVERAGE_TWO_READER_VERIFIED_KIND
+                and e.get("page_num") == pn
+            ):
                 last_sc_verified = idx
         if last_sc_verified < 0:
             continue
