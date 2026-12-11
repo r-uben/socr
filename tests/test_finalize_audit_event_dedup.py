@@ -2774,3 +2774,105 @@ def test_gh1473_two_table_clean_selected_clears_earlier_failed_event(
     assert recs[0].output.table_corroboration is None, (
         "GH-1473: clean 2-table selected output should clear jointly against page words"
     )
+
+
+def test_gh1484_no_bbox_abstains_even_when_clean_candidate_clears_at_page_level(
+    tmp_path: Path,
+) -> None:
+    """GH-1484 (1): when ``detected_table_bboxes`` is empty, live candidate
+    measurement must abstain (matching ``_row_corroboration_scan``) rather than
+    scoring against whole-page ``native_words`` and clearing a prior failed
+    corroboration event."""
+    from socr.core.tables_trust import row_corroborated_pages_from_records
+
+    state = _row_corroborated_state(tmp_path, text=RAGGED_GOOD_MD)
+    rec_a = finalized_page_record(state, 1)
+    assert rec_a.output.table_corroboration is not None
+
+    clean_b = PageOutput(
+        page_num=1,
+        text=COMPLETE_MD,
+        status=PageStatus.SUCCESS,
+        engine="gemini",
+        audit_passed=True,
+        confidence=0.95,
+        table_corroboration=None,
+    )
+    state.pages[1].attempts.append(clean_b)
+    state.pages[1].best_output = clean_b
+    state.pages[1].detected_table_bboxes = []
+
+    recs = finalized_page_records(state, saved_body=f"## Page 1\n\n{COMPLETE_MD}")
+    assert recs[0].output.table_corroboration is not None, (
+        "GH-1484: empty detected_table_bboxes must abstain rather than clearing at page level"
+    )
+    trust = build_tables_trust(
+        "doc.pdf",
+        state.events,
+        row_corroborated_pages=row_corroborated_pages_from_records(recs),
+    )
+    assert 1 in trust.pages
+
+    # Positive control: with detected_table_bboxes restored, the exact same
+    # clean candidate clears the prior failed corroboration event.
+    pos_dir = tmp_path / "pos"
+    pos_dir.mkdir()
+    state_pos = _row_corroborated_state(pos_dir, text=RAGGED_GOOD_MD)
+    rec_pos = finalized_page_record(state_pos, 1)
+    assert rec_pos.output.table_corroboration is not None
+    state_pos.pages[1].attempts.append(clean_b)
+    state_pos.pages[1].best_output = clean_b
+    recs_pos = finalized_page_records(state_pos, saved_body=f"## Page 1\n\n{COMPLETE_MD}")
+    assert recs_pos[0].output.table_corroboration is None
+
+
+def test_gh1484_text_only_sibling_block_not_certified_by_numeric_sibling(
+    tmp_path: Path,
+) -> None:
+    """GH-1484 (2): on a two-table page (one numeric that clears, one text-only
+    with ``total == 0``), the text-only block must NOT be certified clean by its
+    numeric sibling and must stay distrusted when shipped in ``saved_body``."""
+    from socr.core.tables_trust import row_corroborated_pages_from_records
+
+    t_num = COMPLETE_MD
+    t_text = "| Item | Note |\n|---|---|\n| Alpha | First note |\n| Beta | Second note |\n"
+    clean_two_md = f"{t_num}\n{t_text}"
+
+    state = _row_corroborated_state(tmp_path, text=RAGGED_GOOD_MD)
+    rec_a = finalized_page_record(state, 1)
+    assert rec_a.output.table_corroboration is not None
+
+    clean_two = PageOutput(
+        page_num=1,
+        text=clean_two_md,
+        status=PageStatus.SUCCESS,
+        engine="gemini",
+        audit_passed=True,
+        confidence=0.98,
+        table_corroboration=None,
+    )
+    state.pages[1].attempts.append(clean_two)
+    state.pages[1].best_output = clean_two
+
+    recs = finalized_page_records(state, saved_body=f"## Page 1\n\n{clean_two_md}")
+    assert recs[0].output.table_corroboration is not None, (
+        "GH-1484: text-only sibling block (total == 0) must not be certified clean"
+    )
+    trust = build_tables_trust(
+        "doc.pdf",
+        state.events,
+        row_corroborated_pages=row_corroborated_pages_from_records(recs),
+    )
+    assert 1 in trust.pages
+
+    # Positive control: shipping ONLY the numeric block that actually measured
+    # rows (total > 0) clears the prior failed corroboration event.
+    pos_dir = tmp_path / "pos"
+    pos_dir.mkdir()
+    state_pos = _row_corroborated_state(pos_dir, text=RAGGED_GOOD_MD)
+    rec_pos = finalized_page_record(state_pos, 1)
+    assert rec_pos.output.table_corroboration is not None
+    state_pos.pages[1].attempts.append(clean_two)
+    state_pos.pages[1].best_output = clean_two
+    recs_pos = finalized_page_records(state_pos, saved_body=f"## Page 1\n\n{t_num}")
+    assert recs_pos[0].output.table_corroboration is None
