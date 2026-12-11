@@ -19,14 +19,11 @@ controls shipped alongside them.
 
 from __future__ import annotations
 
-import ast
-import subprocess
-
 import fitz
-import pytest
 from test_born_digital_aligned_runs import _build_attendee_list_page
 
 from socr.core import born_digital as bd
+from socr.core import native_aligned_runs as nar
 
 #: The unrelated two-column prose placed below the roster. Two independent
 #: paragraphs at x=72 and x=330 -- a genuine column gutter, an order of
@@ -59,39 +56,6 @@ def _add_prose_columns(page: fitz.Page) -> None:
 
 def _prose_lines(text: str) -> list[str]:
     return [line.strip() for line in text.splitlines() if line.startswith(("LEFT", "RIGHT"))]
-
-
-def _previous_assembler():
-    """The pre-#704 (``origin/main``) assembler, for old-vs-new comparisons.
-
-    Loads the three functions the branch changed out of ``origin/main`` and
-    executes them against this module's live namespace, so the PDF, the
-    measurement helpers and the detector are shared and only the
-    implementation under test differs. ``_ALIGNED_RUN_MIN_ROWS`` is restored to
-    the previous value of two, which the old guards assumed.
-    """
-    source = subprocess.check_output(
-        ["git", "show", "origin/main:src/socr/core/born_digital.py"], text=True
-    )
-    tree = ast.parse(source)
-    names = {"_assemble_prose_with_aligned_runs", "_find_aligned_runs", "_try_aligned_run"}
-    nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
-    env = dict(vars(bd))
-    env["_ALIGNED_RUN_MIN_ROWS"] = 2
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), "previous_born_digital.py", "exec"), env)
-    return env["_assemble_prose_with_aligned_runs"]
-
-
-def _origin_main_available() -> bool:
-    try:
-        subprocess.check_output(
-            ["git", "rev-parse", "--verify", "origin/main"],
-            text=True,
-            stderr=subprocess.DEVNULL,
-        )
-    except Exception:
-        return False
-    return True
 
 
 def test_run_does_not_interleave_unrelated_two_column_prose():
@@ -174,16 +138,13 @@ def test_orphan_is_emitted_once_in_position():
     assert out.index("ORPHAN VALUE") > out.index("Mr. Black")
 
 
-@pytest.mark.skipif(
-    not _origin_main_available(), reason="origin/main ref not present (shallow checkout)"
-)
-def test_two_row_decline_is_an_actual_behavior_change():
+def test_two_row_decline_is_an_actual_behavior_change(monkeypatch):
     """The ``_ALIGNED_RUN_MIN_ROWS`` floor of three declines a real two-row pair.
 
-    The documented conservative trade-off from round 2, pinned as a DIFFERENCE
-    between the two implementations rather than as an absolute: the previous
-    assembler merged this pair, this one declines and keeps the unmerged
-    extraction. No tokens are lost either way.
+    Hermetic in-process differential pin (GH-1470): under the pre-#704 floor of 2
+    this two-row pair merges (proving the fixture satisfies every other geometric
+    guard), while the production floor of 3 declines it and keeps all tokens via
+    the unmerged extraction path.
     """
     doc = fitz.open()
     page = doc.new_page()
@@ -202,5 +163,11 @@ def test_two_row_decline_is_an_actual_behavior_change():
         fontsize=10,
     )
 
-    assert _previous_assembler()(page) is not None
     assert bd._assemble_prose_with_aligned_runs(page) is None
+    unmerged = bd.BornDigitalDetector().extract_structured(page)
+    assert "Angell" in unmerged and "Corrigan" in unmerged
+
+    monkeypatch.setattr(nar, "_ALIGNED_RUN_MIN_ROWS", 2)
+    merged = bd._assemble_prose_with_aligned_runs(page)
+    assert merged is not None
+    assert "Mr. Angell" in merged and "Mr. Corrigan" in merged
