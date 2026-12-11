@@ -2308,3 +2308,142 @@ def test_production_writer_tables_trust_heals_cleanly_to_completed(tmp_path: Pat
     snap = _snapshot(out)
     assert ncfail.refinalize_document(doc_dir, rdir, apply=True) == []
     assert _snapshot(out) == snap
+
+
+def test_non_resolvable_distrust_kinds_and_well_formed_advisory_are_never_pruned(
+    tmp_path: Path,
+) -> None:
+    """GH-1462 (gitty #1): two-reader consensus NEVER clears
+    ``NON_RESOLVABLE_DISTRUST_KINDS`` (such as ``table_row_binding_contradicted``
+    or ``native_cell_check_contradicted`` in a well-formed ``native_cell_advisory``
+    block), so the trust entry, warning note, and ``partial`` status survive."""
+    out, doc_dir = _make_run(tmp_path)
+    rdir = _write_readings(tmp_path)
+
+    events = [
+        AuditEvent(
+            page_num=1,
+            kind="table_row_binding_contradicted",
+            engine="native",
+            detail="row label mismatch",
+        ),
+        AuditEvent(
+            page_num=1,
+            kind="native_cell_check_contradicted",
+            engine="native",
+            detail="cell mismatch",
+        ),
+    ]
+    RunAudit(pdf_filename=f"{_DOC}.pdf", events=events).save(doc_dir / "audit_log.json")
+    trust = build_tables_trust(f"{_DOC}.pdf", events)
+    trust_dict = trust.to_dict()
+    trust_dict["native_cell_advisory"] = {
+        "pages": [1],
+        "page_count": 1,
+        "counts_by_kind": {"native_cell_check_contradicted": 1},
+        "pages_detail": {
+            "1": {
+                "reasons": ["native_cell_check_contradicted"],
+                "details": ["native_cell_check_contradicted: cell mismatch"],
+            }
+        },
+    }
+    (doc_dir / "tables_trust.json").write_text(json.dumps(trust_dict, indent=2), encoding="utf-8")
+    initial_err = f"{pages_not_success_note([1])}; {trust_note(trust)}"
+    for p in (doc_dir / "metadata.json", out / "metadata.json"):
+        data = json.loads(p.read_text(encoding="utf-8"))
+        target = data["files"][f"{_DOC}.pdf"] if "files" in data else data
+        target["error"] = initial_err
+        p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    res = ncfail.refinalize_document(doc_dir, rdir, apply=True)
+    assert [r.outcome for r in res] == ["verified"]
+
+    meta = json.loads((doc_dir / "metadata.json").read_text(encoding="utf-8"))
+    root_entry = json.loads((out / "metadata.json").read_text(encoding="utf-8"))["files"][
+        f"{_DOC}.pdf"
+    ]
+    trust_after = json.loads((doc_dir / "tables_trust.json").read_text(encoding="utf-8"))
+    assert meta["status"] == "partial"
+    assert root_entry["status"] == "partial"
+    assert "untrusted tables on 1 page(s)" in (meta.get("error") or "")
+    assert "untrusted tables on 1 page(s)" in (root_entry.get("error") or "")
+    assert 1 in trust_after["untrusted_pages"]
+    assert "table_row_binding_contradicted" in trust_after["pages"]["1"]["reasons"]
+    assert trust_after["native_cell_advisory"]["pages"] == [1]
+    assert "1" in trust_after["native_cell_advisory"]["pages_detail"]
+
+
+def test_surviving_table_doubt_or_warn_table_clause_blocks_trust_pruning(
+    tmp_path: Path,
+) -> None:
+    """GH-1462 (gitty #2): a verified page that still carries a WARN-level
+    table-scoped clause (or ``table_disputed``/``table_unverifiable`` on its
+    winner) must NOT have its ``tables_trust.json`` entry pruned."""
+    out, doc_dir = _make_run(tmp_path)
+    rdir = _write_readings(tmp_path)
+
+    sp = next((doc_dir / "pages").glob("*.json"))
+    sc = json.loads(sp.read_text(encoding="utf-8"))
+    sc["verdict"] = {
+        "page_num": 1,
+        "clauses": [
+            {
+                "check": "table_structure",
+                "result": "UNKNOWN",
+                "scope": "table",
+                "reason": "minor grid warning",
+            }
+        ],
+    }
+    sp.write_text(json.dumps(sc, indent=2), encoding="utf-8")
+
+    events = [
+        AuditEvent(
+            page_num=1,
+            kind="table_structure_failed",
+            engine="native",
+            detail="native grid split",
+        )
+    ]
+    RunAudit(pdf_filename=f"{_DOC}.pdf", events=events).save(doc_dir / "audit_log.json")
+    trust = build_tables_trust(f"{_DOC}.pdf", events)
+    trust.save(doc_dir / "tables_trust.json")
+    initial_err = f"{pages_not_success_note([1])}; {trust_note(trust)}"
+    for p in (doc_dir / "metadata.json", out / "metadata.json"):
+        data = json.loads(p.read_text(encoding="utf-8"))
+        target = data["files"][f"{_DOC}.pdf"] if "files" in data else data
+        target["error"] = initial_err
+        p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    res = ncfail.refinalize_document(doc_dir, rdir, apply=True)
+    assert [r.outcome for r in res] == ["verified"]
+
+    meta = json.loads((doc_dir / "metadata.json").read_text(encoding="utf-8"))
+    trust_after = json.loads((doc_dir / "tables_trust.json").read_text(encoding="utf-8"))
+    assert meta["status"] == "partial"
+    assert 1 in trust_after["untrusted_pages"]
+    assert "untrusted tables on 1 page(s)" in (meta.get("error") or "")
+
+
+def test_legacy_missing_pages_count_preserves_not_success_note(tmp_path: Path) -> None:
+    """GH-1462 (gitty #3): when legacy ``metadata.json`` lacks ``pages`` (0),
+    recomputing ``error`` must preserve the existing not-success note rather than
+    dropping the reason while staying ``partial``."""
+    out, doc_dir = _make_run(tmp_path)
+    rdir = _write_readings(tmp_path)
+
+    initial_note = pages_not_success_note([1, 2])
+    for p in (doc_dir / "metadata.json", out / "metadata.json"):
+        data = json.loads(p.read_text(encoding="utf-8"))
+        target = data["files"][f"{_DOC}.pdf"] if "files" in data else data
+        target["pages"] = 0
+        target["error"] = initial_note
+        p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    res = ncfail.refinalize_document(doc_dir, rdir, apply=True)
+    assert [r.outcome for r in res] == ["verified"]
+
+    meta = json.loads((doc_dir / "metadata.json").read_text(encoding="utf-8"))
+    assert meta["status"] == "partial"
+    assert meta.get("error") == initial_note

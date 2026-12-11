@@ -57,7 +57,12 @@ from socr.core.page_files import (
 from socr.core.refinalize_parity import pages_not_success_note
 from socr.core.result import LOST_CONTENT_NOTE, FailureMode, PageOutput, PageStatus
 from socr.core.state import PageState
-from socr.core.tables_trust import TABLE_DISTRUST_KINDS, TRUST_NOTE_PREFIX
+from socr.core.tables_trust import (
+    DITTO_UNRESOLVED_KIND,
+    NON_RESOLVABLE_DISTRUST_KINDS,
+    TABLE_DISTRUST_KINDS,
+    TRUST_NOTE_PREFIX,
+)
 from socr.core.verdict import PageVerdict, VerdictClause, published_audit_passed
 from socr.refinalize import read_json, recount_tables, write_json, write_text
 from socr.refinalize.assets import _FAILED_TABLE_IMG_RE, _IMAGE_REF_RE, _normalize_body_image_links
@@ -780,10 +785,25 @@ def _verified_ncfail_pages(
             continue
         win = sc.get("winning_output")
         if isinstance(win, dict) and (
-            win.get("table_label_unverified") or win.get("table_ditto_columns")
+            win.get("table_label_unverified")
+            or win.get("table_ditto_columns")
+            or win.get("table_disputed")
+            or win.get("table_unverifiable")
+            or win.get("table_disputed_values")
         ):
             continue
-        verified[pn] = set(pre_distrust_in_log.get(pn, ()))
+        surviving = _surviving_non_coverage_clauses(sc)
+        if any(
+            c.check in (Check.TABLE_STRUCTURE, Check.SOURCE_EVIDENCE, Check.NATIVE_TABLE_VERIFIER)
+            or c.scope.startswith("table")
+            for c in surviving
+        ):
+            continue
+        verified[pn] = (
+            set(pre_distrust_in_log.get(pn, ()))
+            - NON_RESOLVABLE_DISTRUST_KINDS
+            - {DITTO_UNRESOLVED_KIND}
+        )
     return verified
 
 
@@ -1330,7 +1350,10 @@ def _recomputed_error(
         if not part:
             continue
         if _NOT_SUCCESS_NOTE_RE.match(part):
-            if unfinished and not seen_not_success:
+            if int(meta.get("pages") or 0) <= 0:
+                recomputed.append(part)
+                seen_not_success = True
+            elif unfinished and not seen_not_success:
                 recomputed.append(pages_not_success_note(unfinished))
                 seen_not_success = True
             continue
