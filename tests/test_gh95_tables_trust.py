@@ -295,6 +295,9 @@ def test_watched_kinds_are_real_emitted_kinds():
         "native_cell_check_contradicted",
         "native_cell_check_ambiguous",
         "native_cell_check_skipped",
+        # GH-1500: emitted via ``QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND`` constant
+        # in ``socr.core.finalization._append_qwen3vl_table_header_event``.
+        "qwen3vl_table_header_unverified",
     }
     unknown = TABLE_DISTRUST_KINDS - literals - dynamic - retired_d0 - pending
 

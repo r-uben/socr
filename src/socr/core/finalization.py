@@ -10,6 +10,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import replace
 
+from socr.core.audit_kinds import QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND
 from socr.core.disposition import PagePrimaryReason
 from socr.core.marks import (
     CANONICAL_MARK_RE,
@@ -28,6 +29,7 @@ from socr.core.page_predicates import (
     _NATIVE_TEXT_LANES,
     _UNACCEPTED_OUTPUT_MARK_EXCLUDED_PROVENANCES,
     SelectionProvenance,
+    _base_engine_name,
     _is_prose_recovery_body,
     _positive_judge_refusal_evidence,
     engine_ships_native_text,
@@ -146,6 +148,173 @@ def _apply_label_unverified_guard(output: PageOutput) -> PageOutput:
     if output.status is not PageStatus.SUCCESS:
         return output
     return replace(output, status=PageStatus.WARNING)
+
+
+QWEN3VL_TABLE_HEADER_UNVERIFIED_DETAIL = (
+    "standalone qwen3vl table output has unverified column/header alignment; "
+    "verify against the page image before citing"
+)
+
+
+def _is_standalone_qwen3vl_lane(output: PageOutput) -> bool:
+    """True when *output* came from the standalone ``qwen3vl`` table lane."""
+    engine = _base_engine_name((getattr(output, "engine", "") or "").strip().lower())
+    provider_id = (getattr(output, "provider_id", "") or "").strip().lower()
+    return (
+        engine == "qwen3vl"
+        or engine.startswith("qwen3vl:")
+        or provider_id == "qwen3vl"
+        or provider_id.startswith("qwen3vl:")
+    )
+
+
+_HTML_TABLE_TAG_RE = re.compile(r"<table\b[^>]*>", re.IGNORECASE)
+
+_TABLE_EPOCH_RESET_KINDS: frozenset[str] = frozenset(
+    {
+        "page_retry",
+        "dualpass_patched",
+        "table_header_repair",
+        "table_corroboration_cleared",
+        "numbers_disagree_with_second_reader",
+        "table_escalation_rejected",
+    }
+)
+
+
+def qwen3vl_table_count(text: str) -> int:
+    """Count Markdown pipe tables and HTML ``<table>`` blocks in *text*."""
+    from socr.core.html_tables import convert_html_tables
+    from socr.tables.reconcile import find_table_blocks, raw_table_block_lines
+
+    normalized = convert_html_tables(text)
+    stripped = "\n\n".join("\n".join(block) for block in raw_table_block_lines(normalized))
+    blocks = find_table_blocks(stripped)
+    return len(blocks) + len(_HTML_TABLE_TAG_RE.findall(normalized))
+
+
+def _has_independent_two_reader_table_verification(events: Sequence, page_num: int) -> bool:
+    """True when *page_num*'s latest epoch carries an active whole-page two-reader verification."""
+    from socr.core.tables_trust import (
+        TABLE_DISTRUST_KINDS,
+        TABLE_TWO_READER_VERIFIED_KIND,
+        is_active_table_resolver,
+    )
+
+    for ev in reversed(events):
+        if getattr(ev, "page_num", None) != page_num:
+            continue
+        kind = getattr(ev, "kind", "")
+        if kind == TABLE_TWO_READER_VERIFIED_KIND:
+            if is_active_table_resolver(ev)[0]:
+                return True
+            data = getattr(ev, "data", None) or {}
+            if data.get("dissenting_readers"):
+                return False
+            continue
+        if (
+            kind == QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND
+            or kind in TABLE_DISTRUST_KINDS
+            or kind in _TABLE_EPOCH_RESET_KINDS
+        ):
+            return False
+    return False
+
+
+def _append_qwen3vl_table_header_event(
+    state: DocumentState | None,
+    page_num: int,
+    *,
+    engine: str,
+    table_count: int,
+) -> None:
+    """Record ``QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND`` once per post-resolver epoch."""
+    events = getattr(state, "events", None) if state is not None else None
+    if events is None:
+        return
+    from socr.core.audit_log import AuditEvent
+    from socr.core.tables_trust import TABLE_TWO_READER_VERIFIED_KIND, is_active_table_resolver
+
+    data = {"table_count": table_count}
+    already_latest = False
+    for ev in reversed(events):
+        if getattr(ev, "page_num", None) != page_num:
+            continue
+        if (
+            getattr(ev, "kind", "") == TABLE_TWO_READER_VERIFIED_KIND
+            and is_active_table_resolver(ev)[0]
+        ):
+            break
+        if getattr(ev, "kind", "") == QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND:
+            already_latest = (
+                getattr(ev, "engine", "") == engine
+                and getattr(ev, "detail", "") == QWEN3VL_TABLE_HEADER_UNVERIFIED_DETAIL
+                and (getattr(ev, "data", None) or {}) == data
+            )
+            break
+    if not already_latest:
+        events.append(
+            AuditEvent(
+                page_num=page_num,
+                kind=QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND,
+                engine=engine,
+                detail=QWEN3VL_TABLE_HEADER_UNVERIFIED_DETAIL,
+                data=data,
+            )
+        )
+
+
+def _apply_qwen3vl_table_header_guard(
+    output: PageOutput,
+    page_num: int,
+    state: DocumentState | None = None,
+) -> PageOutput:
+    """GH-1500: fail closed on unverified standalone ``qwen3vl`` table outputs.
+
+    Modeled on ``_apply_label_unverified_guard``, post-selection only: whenever the
+    winning output came from the standalone ``qwen3vl`` table lane, contains at least
+    one Markdown table block, and lacks an active independent two-reader verification
+    event (``TABLE_TWO_READER_VERIFIED_KIND``), preserve the extracted table text verbatim
+    while downgrading clean ``SUCCESS`` to ``WARNING`` (``audit_passed=False``,
+    ``FailureMode.TABLE_UNVERIFIED`` when unset) and emitting
+    ``QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND``.
+    """
+    if not _is_standalone_qwen3vl_lane(output):
+        return output
+    text = output.text or ""
+    if not text.strip() or is_page_failed_marker(text):
+        return output
+
+    table_count = qwen3vl_table_count(text)
+    if not table_count:
+        return output
+
+    events = getattr(state, "events", None) if state is not None else None
+    if events is not None and _has_independent_two_reader_table_verification(events, page_num):
+        return output
+
+    _append_qwen3vl_table_header_event(
+        state,
+        page_num,
+        engine=output.engine or "qwen3vl",
+        table_count=table_count,
+    )
+    status = PageStatus.WARNING if output.status is PageStatus.SUCCESS else output.status
+    mode = (
+        FailureMode.TABLE_UNVERIFIED
+        if output.failure_mode is FailureMode.NONE
+        else output.failure_mode
+    )
+    notes = list(output.audit_notes or [])
+    if QWEN3VL_TABLE_HEADER_UNVERIFIED_DETAIL not in notes:
+        notes.append(QWEN3VL_TABLE_HEADER_UNVERIFIED_DETAIL)
+    return replace(
+        output,
+        status=status,
+        audit_passed=False,
+        failure_mode=mode,
+        audit_notes=notes,
+    )
 
 
 #: #1125: name this many disputed tokens in the in-text mark, then "+K more".

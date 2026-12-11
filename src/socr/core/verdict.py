@@ -45,6 +45,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from typing import Any
 
+from socr.core.audit_kinds import QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND
 from socr.core.layer_checks import (
     _COSMETIC_LAYER_FLAGS,
     _DAMAGED_LAYER_FLAGS,
@@ -601,6 +602,32 @@ def _table_label_clause(output: PageOutput) -> VerdictClause | None:
         CheckResult.UNKNOWN,
         SCOPE_PAGE,
         "a table label on this page could not be confirmed against the page",
+    )
+
+
+def _qwen3vl_table_header_clauses(
+    output: PageOutput, event_kinds: frozenset[str]
+) -> tuple[VerdictClause, ...]:
+    """GH-1500: table-scoped clauses for unverified standalone ``qwen3vl`` tables."""
+    if QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND not in event_kinds:
+        return ()
+    text = output.text or ""
+    if not text.strip() or is_page_failed_marker(text):
+        return ()
+    from socr.core.finalization import qwen3vl_table_count
+
+    table_count = qwen3vl_table_count(text)
+    if not table_count:
+        return ()
+    return tuple(
+        VerdictClause(
+            Check.TABLE_STRUCTURE,
+            CheckResult.UNKNOWN,
+            region_scope("table", idx),
+            "standalone qwen3vl table output has unverified column/header alignment; "
+            "verify against the page image before citing",
+        )
+        for idx in range(1, table_count + 1)
     )
 
 
@@ -1568,8 +1595,15 @@ def derive_clauses(
     if output.status is PageStatus.SUCCESS:
         return tuple(clauses)
 
+    qwen3vl_clauses = _qwen3vl_table_header_clauses(output, event_kinds)
+    qwen3vl_explained_unverified = (
+        bool(qwen3vl_clauses)
+        and p is not None
+        and output.failure_mode is FailureMode.TABLE_UNVERIFIED
+        and getattr(p, "table_ladder_disposition", None) is not FailureMode.TABLE_UNVERIFIED
+    )
     for clause in (
-        _mode_clause(output),
+        None if qwen3vl_explained_unverified else _mode_clause(output),
         _corrupt_math_hybrid_clause(output),
         _judge_refusal_clause(output, provenance),
         _native_glyph_clause(p, output, provenance),
@@ -1577,6 +1611,7 @@ def derive_clauses(
         _table_label_clause(output),
         _scanned_figure_clause(p),
         *_chart_floor_clauses(p),
+        *qwen3vl_clauses,
     ):
         if clause is None:
             continue
@@ -1758,7 +1793,17 @@ def build_page_verdict(
     the base disposition its original run published.
     """
     if published is not None:
+        derived_qwen3vl = (
+            _qwen3vl_table_header_clauses(output, event_kinds)
+            if output.status is not PageStatus.SUCCESS
+            else ()
+        )
         if published.clauses or output.status is PageStatus.SUCCESS:
+            if derived_qwen3vl:
+                merged = list(published.clauses)
+                for clause in derived_qwen3vl:
+                    merged = _merge_clause(merged, clause, output)
+                return replace(published, page_num=page_num, clauses=tuple(merged))
             return replace(published, page_num=page_num)
         # A published verdict that says CHECKED on a page that is NOT SUCCESS cannot both
         # be true. "Not SUCCESS means at least one clause" is the invariant the whole
@@ -1773,7 +1818,10 @@ def build_page_verdict(
             page_num,
             output.status.value,
         )
-        return PageVerdict(page_num=page_num, clauses=(_fallback_clause(output),))
+        fallback_clauses: list[VerdictClause] = [_fallback_clause(output)]
+        for clause in derived_qwen3vl:
+            fallback_clauses = _merge_clause(fallback_clauses, clause, output)
+        return PageVerdict(page_num=page_num, clauses=tuple(fallback_clauses))
     clauses = derive_clauses(output, p, provenance, event_kinds)
     # Fail-closed: the page is not CHECKED and nothing in the clause set names WHY ITS
     # STATUS IS WHAT IT IS. 34 pages of run 23117187 reach this. Deleting it is a mutant the

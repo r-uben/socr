@@ -29,6 +29,7 @@ from socr.core.audit_kinds import (
     NATIVE_CELL_CHECK_AMBIGUOUS_KIND,
     NATIVE_CELL_CHECK_CONTRADICTED_KIND,
     NATIVE_CELL_CHECK_SKIPPED_KIND,
+    QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND,
     TABLE_BINDING_BOUNDARY_RESOLVED_KIND,
     TABLE_BINDING_BOUNDARY_UNRESOLVED_KIND,
     TABLE_LADDER_ACCEPTED_KIND,
@@ -285,6 +286,13 @@ TABLE_DISTRUST_KINDS: frozenset[str] = frozenset(
         # generic resolved_pages/resolved_tables history (see
         # ``ditto_unresolved_pages`` below).
         DITTO_UNRESOLVED_KIND,
+        # GH-1500: standalone ``qwen3vl`` table-lane output contains a table
+        # whose column/header alignment has not been independently confirmed.
+        # Listed in ``NON_RESOLVABLE_DISTRUST_KINDS`` so unrelated table resolvers
+        # (``table_escalation_accepted``, ``table_ladder_accepted``, etc.) never
+        # clear it; only a subsequent whole-page unanimous
+        # ``TABLE_TWO_READER_VERIFIED_KIND`` clears it.
+        QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND,
     }
 )
 
@@ -317,6 +325,10 @@ NON_RESOLVABLE_DISTRUST_KINDS: frozenset[str] = frozenset(
         # acceptance does not check labels either).
         TABLE_ROW_BINDING_CONTRADICTED_KIND,
         TABLE_ROW_BINDING_UNVERIFIABLE_KIND,
+        # GH-1500: standalone qwen3vl table-header alignment doubt; unrelated
+        # table resolvers (ladder/escalation/per-table) must NEVER clear it --
+        # only a subsequent whole-page unanimous TABLE_TWO_READER_VERIFIED_KIND.
+        QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND,
     }
 )
 
@@ -658,11 +670,18 @@ def build_tables_trust(
     # same table or page.
     resolved_page_last_idx: dict[int, int] = {}
     resolved_table_last_idx: dict[tuple[int, str], int] = {}
+    two_reader_resolved_page_last_idx: dict[int, int] = {}
     for idx, event in enumerate(events):
         resolves_page, resolves_table = is_active_table_resolver(event)
+        page_num = getattr(event, "page_num", 0)
+        if getattr(event, "kind", "") == TABLE_TWO_READER_VERIFIED_KIND:
+            data = getattr(event, "data", None) or {}
+            if data.get("dissenting_readers"):
+                two_reader_resolved_page_last_idx.pop(page_num, None)
+            elif resolves_page:
+                two_reader_resolved_page_last_idx[page_num] = idx
         if not (resolves_page or resolves_table):
             continue
-        page_num = getattr(event, "page_num", 0)
         if resolves_table:
             data = getattr(event, "data", None) or {}
             resolved_table_last_idx[(page_num, str(data["table_id"]))] = idx
@@ -698,9 +717,14 @@ def build_tables_trust(
         if non_resolvable:
             if table_id is not None and (kind, page_num, str(table_id)) in boundary_resolved:
                 continue
+            if (
+                kind == QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND
+                and idx < two_reader_resolved_page_last_idx.get(page_num, -1)
+            ):
+                continue
             # A non-resolvable kind is NEVER cleared by resolved_pages/
             # resolved_tables (a generic ACCEPTED proves nothing about a
-            # SPECIFIC excluded word) -- only by the word-keyed check above.
+            # SPECIFIC excluded word or qwen3vl header alignment).
         elif kind == LABEL_UNVERIFIED_KIND and label_unverified_pages is not None:
             # #659 round 4 (Astra P1): when the caller supplies the current
             # final set, LABEL_UNVERIFIED_KIND's resolution is decided
