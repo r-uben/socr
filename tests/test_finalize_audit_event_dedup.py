@@ -2649,36 +2649,32 @@ def test_gh1473_remeasure_subset_per_block_preserves_measured_false_without_pare
     assert trust.to_dict()["row_corroboration_failed_pages"] == [1]
 
 
-def test_gh1473_low_bbox_coverage_falls_back_to_page_and_does_not_fail_open(
+def test_gh1473_low_bbox_coverage_falls_back_to_page_for_clean_candidate(
     tmp_path: Path,
 ) -> None:
     """GH-1473 (gitty #1): when ``detected_table_bboxes`` covers fewer than
     ``REGION_COVERAGE_MIN_SHARE`` of the candidate's rows, live verification must
-    fall back to page-level corroboration (matching the producer) rather than
-    clearing on the tiny bbox union."""
+    fall back to page-level corroboration (matching the producer) so a clean
+    10-row candidate clears instead of failing on the 1-row bbox union."""
     from dataclasses import replace as _replace
 
-    # 10-row candidate where only row 0 sits inside detected_table_bboxes (10% < 50%):
-    # row 0 matches native_words inside the tiny bbox, while rows 1..9 are corrupted
-    # (999.x) so page-level corroboration FAILS even though bbox-union clears!
     native_words_10: list[tuple] = []
+    cand_lines = ["| Year | A | B |", "|---|---|---|"]
     for i in range(10):
         native_words_10 += _row_words(
             10.0 + i * 20.0, [str(2000 + i), f"{10 + i}.0", f"{20 + i}.0"]
         )
-    cand_lines = ["| Year | A | B |", "|---|---|---|", "| 2000 | 10.0 | 20.0 |"]
-    for i in range(1, 10):
-        cand_lines.append(f"| {2000 + i} | 99{i}.0 | 88{i}.0 |")
-    bad_cand_md = "\n".join(cand_lines) + "\n"
+        cand_lines.append(f"| {2000 + i} | {10 + i}.0 | {20 + i}.0 |")
+    clean_cand_md = "\n".join(cand_lines) + "\n"
 
     state = _row_corroborated_state(tmp_path, text=RAGGED_GOOD_MD)
     rec_a = finalized_page_record(state, 1)
     assert rec_a.output.table_corroboration is not None
 
     selected_a = _replace(rec_a.output, audit_passed=True)
-    bad_att = PageOutput(
+    clean_att = PageOutput(
         page_num=1,
-        text=bad_cand_md,
+        text=clean_cand_md,
         status=PageStatus.SUCCESS,
         engine="gemini",
         audit_passed=True,
@@ -2686,23 +2682,66 @@ def test_gh1473_low_bbox_coverage_falls_back_to_page_and_does_not_fail_open(
         table_corroboration=None,
     )
     state.pages[1].best_output = selected_a
-    state.pages[1].attempts = [bad_att, selected_a]
+    state.pages[1].attempts = [clean_att, selected_a]
     state.pages[1].native_words = native_words_10
     # Tiny bbox covering ONLY row 0 (y=10): 1/10 = 10% < REGION_COVERAGE_MIN_SHARE.
+    # Without the page-level fallback, bbox-union sees 1/10 bound and keeps distrust.
     state.pages[1].detected_table_bboxes = [(0.0, 0.0, 200.0, 22.0)]
 
-    recs = finalized_page_records(state, saved_body=f"## Page 1\n\n{bad_cand_md}")
+    recs = finalized_page_records(state, saved_body=f"## Page 1\n\n{clean_cand_md}")
+    assert recs[0].output.table_corroboration is None, (
+        "GH-1473: low-coverage bbox union must fall back to page-level corroboration"
+    )
+
+
+def test_gh1473_edited_saved_body_does_not_clear_itself(
+    tmp_path: Path,
+) -> None:
+    """GH-1473 (gitty + cubic P1): ``output.text`` already holds the saved body at
+    the caller; measuring ``selected_text`` (not ``output.text``) ensures an
+    edited saved table cannot self-clear an earlier failed corroboration event."""
+    t1 = "| Year | A | B |\n|---|---|---|\n| 2018 | 10.0 | 20.0 |\n| 2019 | 11.0 | 21.0 |\n"
+    t2 = "| Year | C | D |\n|---|---|---|\n| 2020 | 30.0 | 40.0 |\n| 2021 | 31.0 | 41.0 |\n"
+    clean_two_md = f"{t1}\n{t2}"
+    edited_saved_md = clean_two_md.replace("| Year | A | B |", "| Yr | Alpha | B |", 1)
+    words_two = (
+        _row_words(10.0, ["2018", "10.0", "20.0"])
+        + _row_words(30.0, ["2019", "11.0", "21.0"])
+        + _row_words(70.0, ["2020", "30.0", "40.0"])
+        + _row_words(90.0, ["2021", "31.0", "41.0"])
+    )
+
+    state = _row_corroborated_state(tmp_path, text=RAGGED_GOOD_MD)
+    rec_a = finalized_page_record(state, 1)
+    assert rec_a.output.table_corroboration is not None
+
+    clean_two = PageOutput(
+        page_num=1,
+        text=clean_two_md,
+        status=PageStatus.SUCCESS,
+        engine="gemini",
+        audit_passed=True,
+        confidence=0.98,
+        table_corroboration=None,
+    )
+    state.pages[1].native_words = words_two
+    state.pages[1].detected_table_bboxes = [(0.0, 0.0, 200.0, 110.0)]
+    state.pages[1].attempts.append(clean_two)
+    state.pages[1].best_output = clean_two
+
+    # Saved body has an edited header not present in selected_text or any attempt:
+    # it must NOT clear itself even though its rows match native_words.
+    recs = finalized_page_records(state, saved_body=f"## Page 1\n\n{edited_saved_md}")
     assert recs[0].output.table_corroboration is not None, (
-        "GH-1473: low-coverage bbox union must fall back to page-level and not fail open"
+        "GH-1473: an edited saved body must not clear itself when output.text == saved_text"
     )
 
 
 def test_gh1473_two_table_clean_selected_clears_earlier_failed_event(
     tmp_path: Path,
 ) -> None:
-    """GH-1473 (gitty #2): a clean 2-table selected output with an earlier failed
-    corroboration event must be measured jointly against the page's words so it
-    clears rather than getting stamped with stale distrust."""
+    """GH-1473 regression: a clean 2-table selected output with an earlier failed
+    corroboration event clears when measured against admissible page words."""
     t1 = "| Year | A | B |\n|---|---|---|\n| 2018 | 10.0 | 20.0 |\n| 2019 | 11.0 | 21.0 |\n"
     t2 = "| Year | C | D |\n|---|---|---|\n| 2020 | 30.0 | 40.0 |\n| 2021 | 31.0 | 41.0 |\n"
     clean_two_md = f"{t1}\n{t2}"

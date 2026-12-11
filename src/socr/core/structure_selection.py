@@ -1882,7 +1882,7 @@ def _reconcile_saved_body_corroboration(
 
     clean_selected_blocks = set(selected_blocks) if selected_src is None else set()
     clean_candidate_blocks = (
-        _measured_clean_block_digests(output.text or "") if selected_src is None else set()
+        _measured_clean_block_digests(selected_text) if selected_src is None else set()
     )
     for att in getattr(page_obj, "attempts", None) or ():
         if (
