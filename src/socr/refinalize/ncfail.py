@@ -54,8 +54,10 @@ from socr.core.page_files import (
     socr_source_digest,
     socr_version,
 )
-from socr.core.result import FailureMode, PageOutput, PageStatus
+from socr.core.refinalize_parity import pages_not_success_note
+from socr.core.result import LOST_CONTENT_NOTE, FailureMode, PageOutput, PageStatus
 from socr.core.state import PageState
+from socr.core.tables_trust import TABLE_DISTRUST_KINDS, TRUST_NOTE_PREFIX
 from socr.core.verdict import PageVerdict, VerdictClause, published_audit_passed
 from socr.refinalize import read_json, recount_tables, write_json, write_text
 from socr.refinalize.assets import _FAILED_TABLE_IMG_RE, _IMAGE_REF_RE, _normalize_body_image_links
@@ -677,22 +679,719 @@ def _rebuild_sidecar(
     return new_sc, final_output.text, ev
 
 
+_NOT_SUCCESS_NOTE_RE = re.compile(
+    r"^page\(s\)\s+\d+(?:,\s*\d+)*\s+did not finish with status success and a passing audit$"
+)
+_LOST_CONTENT_NOTE_RE = re.compile(
+    rf"^page\(s\)\s+(\d+(?:,\s*\d+)*)\s+{re.escape(LOST_CONTENT_NOTE)}$"
+)
+
+
 def _root_record(root_path: Path, meta: dict) -> tuple[dict, dict | None]:
     root = read_json(root_path) if root_path.is_file() else {}
     entry = (root.get("files") or {}).get(meta.get("key"))
     return root, entry if isinstance(entry, dict) else None
 
 
-def _page_summary(doc_dir: Path, meta: dict, sidecars: list[dict], entry: dict | None) -> dict:
-    statuses = Counter(sc.get("status") for sc in sidecars)
-    expected = int(meta.get("pages") or 0)
+def _read_audit_events(doc_dir: Path) -> list[dict] | None:
+    """Return parsed event dicts from ``audit_log.json``, or ``None`` if missing/unreadable."""
+    audit_path = doc_dir / "audit_log.json"
+    try:
+        data = read_json(audit_path)
+    except (FileNotFoundError, OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    raw_events = data.get("events")
+    if not isinstance(raw_events, list) or any(not isinstance(e, dict) for e in raw_events):
+        return None
+    return raw_events
+
+
+def _sidecar_is_finished(sc: dict) -> bool:
+    """Match production's ``published_audit_passed`` completeness predicate for a sidecar."""
+    if sc.get("terminal") is not True or sc.get("status") != PageStatus.SUCCESS.value:
+        return False
+    if sc.get("audit_passed") is not True:
+        return False
+    win = sc.get("winning_output")
+    accepted = (
+        win["audit_passed"]
+        if isinstance(win, dict) and "audit_passed" in win
+        else sc.get("audit_passed")
+    )
+    verdict = sc.get("verdict")
+    if verdict is not None and not isinstance(verdict, (dict, PageVerdict)):
+        return False
+    return published_audit_passed(sc.get("status"), accepted, verdict)
+
+
+def _verified_ncfail_pages(
+    sidecars: list[dict], audit_events: list[dict] | None
+) -> dict[int, set[str]]:
+    """Return ``{page_num: pre_verification_distrust_kinds}`` for pages cleanly verified
+    by ``ncfail`` in both the page sidecar and ``audit_log.json``, with no newer table
+    distrust event in either place."""
+    if audit_events is None:
+        return {}
+    last_verified_idx: dict[int, int] = {}
+    for idx, ev in enumerate(audit_events):
+        if isinstance(ev, dict) and ev.get("kind") == NATIVE_COVERAGE_TWO_READER_VERIFIED_KIND:
+            pn = ev.get("page_num")
+            if isinstance(pn, int) and not isinstance(pn, bool):
+                last_verified_idx[pn] = idx
+    distrusted_in_log: set[int] = set()
+    pre_distrust_in_log: dict[int, set[str]] = {}
+    for idx, ev in enumerate(audit_events):
+        if not isinstance(ev, dict) or ev.get("kind") not in TABLE_DISTRUST_KINDS:
+            continue
+        pn = _scalar_page_num(ev.get("page_num"))
+        if pn is None or pn <= 0:
+            return {}
+        if pn not in last_verified_idx:
+            continue
+        if idx > last_verified_idx[pn]:
+            distrusted_in_log.add(pn)
+        elif idx < last_verified_idx[pn]:
+            pre_distrust_in_log.setdefault(pn, set()).add(str(ev["kind"]))
+
+    verified: dict[int, set[str]] = {}
+    for sc in sidecars:
+        pn = sc.get("page_num")
+        if not isinstance(pn, int) or isinstance(pn, bool):
+            continue
+        if pn not in last_verified_idx or pn in distrusted_in_log:
+            continue
+        sc_events = sc.get("audit_events")
+        if not isinstance(sc_events, list):
+            continue
+        last_sc_verified = -1
+        for idx, e in enumerate(sc_events):
+            if isinstance(e, dict) and e.get("kind") == NATIVE_COVERAGE_TWO_READER_VERIFIED_KIND:
+                last_sc_verified = idx
+        if last_sc_verified < 0:
+            continue
+        if any(
+            isinstance(e, dict) and e.get("kind") in TABLE_DISTRUST_KINDS and idx > last_sc_verified
+            for idx, e in enumerate(sc_events)
+        ):
+            continue
+        if not _sidecar_is_finished(sc):
+            continue
+        win = sc.get("winning_output")
+        if isinstance(win, dict) and (
+            win.get("table_label_unverified") or win.get("table_ditto_columns")
+        ):
+            continue
+        verified[pn] = set(pre_distrust_in_log.get(pn, ()))
+    return verified
+
+
+def _scalar_page_num(val: Any) -> int | None:
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        try:
+            return int(val)
+        except ValueError:
+            return None
+    return None
+
+
+def _trust_entry_page(item: Any) -> int | None:
+    scalar = _scalar_page_num(item)
+    if scalar is not None:
+        return scalar
+    if isinstance(item, dict):
+        raw = item.get("page_num") if item.get("page_num") is not None else item.get("page")
+        return _scalar_page_num(raw)
+    return None
+
+
+def _is_valid_tables_trust(trust: Any) -> bool:
+    """Return ``True`` iff *trust* is a structurally well-formed ``tables_trust.json`` dict."""
+    if not isinstance(trust, dict):
+        return False
+    has_pages = "pages" in trust
+    has_untrusted = "untrusted_pages" in trust
+    if not has_pages and not has_untrusted:
+        return False
+
+    page_keys: set[int] | None = None
+    pages_by_num: dict[int, dict] = {}
+    page_reasons: dict[int, list[str]] = {}
+    all_have_reasons = True
+    if has_pages:
+        raw_pages = trust["pages"]
+        if not isinstance(raw_pages, dict):
+            return False
+        page_keys = set()
+        for k, rec in raw_pages.items():
+            pn = _trust_entry_page(k)
+            if pn is None or pn <= 0 or pn in page_keys or not isinstance(rec, dict):
+                return False
+            if "reasons" in rec:
+                reasons = rec.get("reasons")
+                if not isinstance(reasons, list) or any(
+                    not isinstance(r, str) or not r for r in reasons
+                ):
+                    return False
+                page_reasons[pn] = reasons
+            else:
+                all_have_reasons = False
+            if "details" in rec:
+                details = rec.get("details")
+                if not isinstance(details, list) or any(not isinstance(d, str) for d in details):
+                    return False
+            if "patch_eligible" in rec and type(rec["patch_eligible"]) is not bool:
+                return False
+            if (
+                "row_corroboration_failed" in rec
+                and type(rec["row_corroboration_failed"]) is not bool
+            ):
+                return False
+            page_keys.add(pn)
+            pages_by_num[pn] = rec
+
+    untrusted_set: set[int] | None = None
+    if has_untrusted:
+        raw_untrusted = trust["untrusted_pages"]
+        if not isinstance(raw_untrusted, list):
+            return False
+        untrusted_set = set()
+        for item in raw_untrusted:
+            pn = _trust_entry_page(item)
+            if pn is None or pn <= 0 or pn in untrusted_set:
+                return False
+            untrusted_set.add(pn)
+
+    if page_keys is not None and untrusted_set is not None and page_keys != untrusted_set:
+        return False
+
+    expected_pages = page_keys if page_keys is not None else (untrusted_set or set())
+    expected_count = len(expected_pages)
+    if "untrusted_page_count" in trust:
+        cnt = trust["untrusted_page_count"]
+        if type(cnt) is not int or cnt != expected_count:
+            return False
+    if "table_flags_n" in trust:
+        flags_n = trust["table_flags_n"]
+        if type(flags_n) is not int or flags_n < 0:
+            return False
+        if expected_count == 0 and flags_n != 0:
+            return False
+        if expected_count > 0 and flags_n == 0:
+            return False
+    if "counts_by_kind" in trust:
+        cbk = trust["counts_by_kind"]
+        if not isinstance(cbk, dict):
+            return False
+        for kind, val in cbk.items():
+            if not isinstance(kind, str) or not kind or type(val) is not int or val < 0:
+                return False
+        cbk_total = sum(cbk.values())
+        if expected_count == 0 and cbk_total != 0:
+            return False
+        if expected_count > 0 and cbk_total == 0:
+            return False
+        if "table_flags_n" in trust and cbk_total != trust["table_flags_n"]:
+            return False
+        if has_pages and all_have_reasons:
+            nonzero_cbk_kinds = {k for k, v in cbk.items() if v > 0}
+            all_page_reasons = {r for rs in page_reasons.values() for r in rs}
+            if nonzero_cbk_kinds != all_page_reasons:
+                return False
+    for list_field, bool_field in (
+        ("patch_eligible_pages", "patch_eligible"),
+        ("row_corroboration_failed_pages", "row_corroboration_failed"),
+    ):
+        if list_field in trust:
+            raw_list = trust[list_field]
+            if not isinstance(raw_list, list):
+                return False
+            if any(type(p) is not int or p <= 0 for p in raw_list):
+                return False
+            if len(set(raw_list)) != len(raw_list):
+                return False
+            if not set(raw_list).issubset(expected_pages):
+                return False
+            if has_pages:
+                listed_set = set(raw_list)
+                for p in listed_set:
+                    rec = pages_by_num.get(p, {})
+                    if bool_field in rec and rec[bool_field] is not True:
+                        return False
+                for pn, rec in pages_by_num.items():
+                    if rec.get(bool_field) is True and pn not in listed_set:
+                        return False
+    return True
+
+
+def _read_trust_raw(doc_dir: Path) -> tuple[dict | None, bool]:
+    """Return ``(trust_dict, unreadable)`` for ``doc_dir / 'tables_trust.json'``."""
     trust_path = doc_dir / "tables_trust.json"
     try:
         trust = read_json(trust_path)
     except FileNotFoundError:
-        trust = {}
+        return None, False
     except (OSError, ValueError):
-        trust = None
+        return None, True
+    if not _is_valid_tables_trust(trust):
+        return None, True
+    return trust, False
+
+
+def _prune_page_trust_record(
+    rec: dict, pre_kinds: set[str], *, advisory: bool = False
+) -> tuple[dict | None, bool]:
+    """Prune only *pre_kinds*-backed reasons from *rec*. Returns ``(updated_or_None, changed)``."""
+    reasons = rec.get("reasons")
+    if not isinstance(reasons, list) or not reasons:
+        return rec, False
+    pruned = {str(r) for r in reasons if str(r) in pre_kinds}
+    if not pruned:
+        return rec, False
+    kept = [r for r in reasons if str(r) not in pre_kinds]
+    if not kept:
+        return None, True
+    rec_copy = dict(rec)
+    rec_copy["reasons"] = kept
+    if isinstance(rec.get("details"), list):
+        exact_matches = set(pruned)
+        if advisory:
+            exact_matches.update(f"advisory: {r}" for r in pruned)
+        prefixes = tuple(
+            p
+            for r in pruned
+            for p in (
+                (f"{r}:", f"{r} ", f"advisory: {r}:", f"advisory: {r} ")
+                if advisory
+                else (f"{r}:", f"{r} ")
+            )
+        )
+        rec_copy["details"] = [
+            d
+            for d in rec["details"]
+            if not (isinstance(d, str) and (d in exact_matches or d.startswith(prefixes)))
+        ]
+    if "structure_class_row_corroborated" not in kept:
+        rec_copy.pop("row_corroboration_failed", None)
+    return rec_copy, True
+
+
+def _can_recompute_trust_counts(
+    block: dict,
+    page_map: dict[Any, Any],
+    *,
+    all_cleared: bool,
+    cleared_kinds: set[str],
+) -> bool:
+    """Return ``True`` iff rewriting ``counts_by_kind`` / ``table_flags_n`` after pruning cannot
+    silently drop higher per-reason multiplicities from untouched pages."""
+    has_cbk = "counts_by_kind" in block
+    has_flags_n = "table_flags_n" in block
+    if not has_cbk and not has_flags_n:
+        return True
+
+    input_counts: Counter[str] = Counter()
+    for rec in page_map.values():
+        if not isinstance(rec, dict):
+            return False
+        reasons = rec.get("reasons")
+        if not isinstance(reasons, list):
+            return False
+        for r in reasons:
+            input_counts[str(r)] += 1
+
+    cbk = block.get("counts_by_kind")
+    if has_cbk:
+        if not isinstance(cbk, dict) or any(
+            not isinstance(k, str) or type(v) is not int or v < 0 for k, v in cbk.items()
+        ):
+            return False
+    flags_n = block.get("table_flags_n")
+    if has_flags_n and (type(flags_n) is not int or flags_n < 0):
+        return False
+    if has_cbk and has_flags_n and sum(cbk.values()) != flags_n:
+        return False
+
+    if all_cleared:
+        if has_cbk:
+            return all(k in cleared_kinds for k, v in cbk.items() if v > 0)
+        return flags_n == sum(input_counts.values())
+
+    if has_cbk:
+        nonzero_cbk = Counter({k: v for k, v in cbk.items() if v > 0})
+        if nonzero_cbk != input_counts:
+            return False
+    if has_flags_n and flags_n != sum(input_counts.values()):
+        return False
+    return True
+
+
+def _recompute_advisory_block(
+    adv: dict, verified_reasons: dict[int, set[str]]
+) -> tuple[dict | None, bool]:
+    detail_map = adv.get("pages_detail")
+    if not isinstance(detail_map, dict):
+        return adv, False
+
+    detail_pages: dict[int, tuple[Any, dict]] = {}
+    for k, v in detail_map.items():
+        pn = _trust_entry_page(k)
+        if pn is None or pn <= 0 or pn in detail_pages or not isinstance(v, dict):
+            return adv, False
+        detail_pages[pn] = (k, v)
+
+    if "pages" in adv:
+        pages_list = adv.get("pages")
+        if not isinstance(pages_list, list):
+            return adv, False
+        list_page_ints = [_trust_entry_page(item) for item in pages_list]
+        if (
+            any(pn is None or pn <= 0 for pn in list_page_ints)
+            or len(set(list_page_ints)) != len(list_page_ints)
+            or set(list_page_ints) != set(detail_pages)
+        ):
+            return adv, False
+
+    if "page_count" in adv and (
+        type(adv["page_count"]) is not int or adv["page_count"] != len(detail_pages)
+    ):
+        return adv, False
+
+    new_detail: dict[Any, Any] = {}
+    dropped: set[int] = set()
+    cleared_kinds: set[str] = set()
+    adv_changed = False
+    for pn, (k, v) in detail_pages.items():
+        pre_kinds = verified_reasons.get(pn)
+        if pre_kinds:
+            reasons = v.get("reasons")
+            if isinstance(reasons, list):
+                cleared_kinds.update(str(r) for r in reasons if str(r) in pre_kinds)
+            updated_rec, rec_changed = _prune_page_trust_record(v, pre_kinds, advisory=True)
+            if rec_changed:
+                adv_changed = True
+            if updated_rec is None:
+                dropped.add(pn)
+            else:
+                new_detail[k] = updated_rec
+        else:
+            new_detail[k] = v
+
+    if not adv_changed:
+        return adv, False
+    if not _can_recompute_trust_counts(
+        adv, detail_map, all_cleared=not new_detail, cleared_kinds=cleared_kinds
+    ):
+        return adv, False
+    if not new_detail:
+        return None, True
+
+    new_adv = dict(adv)
+    new_adv["pages_detail"] = new_detail
+    new_adv["page_count"] = len(new_detail)
+    if isinstance(adv.get("pages"), list):
+        new_adv["pages"] = [item for item in adv["pages"] if _trust_entry_page(item) not in dropped]
+    flags_n = 0
+    counts: dict[str, int] = {}
+    for rec in new_detail.values():
+        reasons = rec.get("reasons")
+        if isinstance(reasons, list):
+            flags_n += len(reasons)
+            for r in reasons:
+                counts[str(r)] = counts.get(str(r), 0) + 1
+        else:
+            flags_n += 1
+    new_adv["table_flags_n"] = flags_n
+    if "counts_by_kind" in new_adv:
+        new_adv["counts_by_kind"] = counts
+    return new_adv, True
+
+
+def _refreshed_tables_trust(
+    trust: dict, verified_reasons: dict[int, set[str]]
+) -> tuple[dict, bool]:
+    """Prune only verified pre-verification distrust reasons from a valid ``tables_trust.json``
+    dict, preserving unexplained reasons, untouched entries, list-only shapes, and higher
+    per-page flag multiplicities."""
+    if not verified_reasons or not any(verified_reasons.values()):
+        return trust, False
+    raw_pages = trust.get("pages")
+    if not isinstance(raw_pages, dict):
+        return trust, False
+    raw_untrusted = trust.get("untrusted_pages")
+    if raw_untrusted is not None:
+        if not isinstance(raw_untrusted, list) or any(
+            _trust_entry_page(item) is None for item in raw_untrusted
+        ):
+            return trust, False
+
+    body_changed = False
+    new_pages: dict[Any, Any] = {}
+    dropped_pages: set[int] = set()
+    cleared_kinds: set[str] = set()
+
+    for k, rec in raw_pages.items():
+        pn = _trust_entry_page(k)
+        pre_kinds = verified_reasons.get(pn) if pn is not None else None
+        if pre_kinds and isinstance(rec, dict):
+            reasons = rec.get("reasons")
+            if isinstance(reasons, list):
+                cleared_kinds.update(str(r) for r in reasons if str(r) in pre_kinds)
+            updated_rec, rec_changed = _prune_page_trust_record(rec, pre_kinds)
+            if rec_changed:
+                body_changed = True
+            if updated_rec is None:
+                if pn is not None:
+                    dropped_pages.add(pn)
+            else:
+                new_pages[k] = updated_rec
+        else:
+            new_pages[k] = rec
+
+    if body_changed and not _can_recompute_trust_counts(
+        trust, raw_pages, all_cleared=not new_pages, cleared_kinds=cleared_kinds
+    ):
+        return trust, False
+
+    adv = trust.get("native_cell_advisory")
+    updated_adv: dict | None = adv
+    adv_changed = False
+    if isinstance(adv, dict):
+        updated_adv, adv_changed = _recompute_advisory_block(adv, verified_reasons)
+
+    if not body_changed and not adv_changed:
+        return trust, False
+
+    new_trust = dict(trust)
+    if body_changed:
+        orig_patch_eligible = set(trust.get("patch_eligible_pages") or ())
+        orig_corrob_failed = set(trust.get("row_corroboration_failed_pages") or ())
+        new_trust["pages"] = new_pages
+        if isinstance(raw_untrusted, list):
+            new_trust["untrusted_pages"] = [
+                item for item in raw_untrusted if _trust_entry_page(item) not in dropped_pages
+            ]
+        if "untrusted_page_count" in new_trust or "untrusted_pages" in new_trust:
+            new_trust["untrusted_page_count"] = len(new_pages)
+        flags_n = 0
+        counts_by_kind: dict[str, int] = {}
+        patch_eligible: list[int] = []
+        corrob_failed: list[int] = []
+        for k, rec in new_pages.items():
+            pn_k = _trust_entry_page(k)
+            if isinstance(rec, dict):
+                reasons = rec.get("reasons")
+                if isinstance(reasons, list):
+                    flags_n += len(reasons)
+                    for reason in reasons:
+                        counts_by_kind[str(reason)] = counts_by_kind.get(str(reason), 0) + 1
+                else:
+                    flags_n += 1
+                if pn_k is not None and (
+                    rec.get("patch_eligible") is True
+                    or ("patch_eligible" not in rec and pn_k in orig_patch_eligible)
+                ):
+                    patch_eligible.append(pn_k)
+                if pn_k is not None and (
+                    rec.get("row_corroboration_failed") is True
+                    or ("row_corroboration_failed" not in rec and pn_k in orig_corrob_failed)
+                ):
+                    corrob_failed.append(pn_k)
+            else:
+                flags_n += 1
+        if "table_flags_n" in new_trust:
+            new_trust["table_flags_n"] = flags_n
+        if "counts_by_kind" in new_trust:
+            new_trust["counts_by_kind"] = counts_by_kind
+        if "patch_eligible_pages" in new_trust:
+            new_trust["patch_eligible_pages"] = sorted(patch_eligible)
+        if "row_corroboration_failed_pages" in new_trust:
+            if corrob_failed:
+                new_trust["row_corroboration_failed_pages"] = sorted(corrob_failed)
+            else:
+                new_trust.pop("row_corroboration_failed_pages", None)
+
+    if adv_changed:
+        if updated_adv is None:
+            new_trust.pop("native_cell_advisory", None)
+        else:
+            new_trust["native_cell_advisory"] = updated_adv
+
+    return new_trust, new_trust != trust
+
+
+def _effective_tables_trust(
+    doc_dir: Path, sidecars: list[dict], audit_events: list[dict] | None
+) -> tuple[dict | None, bool, bool]:
+    """Return ``(effective_trust, unreadable, needs_write)`` without mutating disk."""
+    trust, unreadable = _read_trust_raw(doc_dir)
+    if unreadable or trust is None:
+        return trust, unreadable, False
+    verified_pages = _verified_ncfail_pages(sidecars, audit_events)
+    refreshed, changed = _refreshed_tables_trust(trust, verified_pages)
+    return refreshed, False, changed
+
+
+def _refresh_tables_trust_on_disk(
+    doc_dir: Path, sidecars: list[dict], audit_events: list[dict] | None
+) -> tuple[dict | None, bool]:
+    """Refresh ``tables_trust.json`` in place if any ``ncfail``-verified page is still listed."""
+    trust, unreadable, changed = _effective_tables_trust(doc_dir, sidecars, audit_events)
+    if changed and trust is not None:
+        write_json(doc_dir / "tables_trust.json", trust)
+    return trust, unreadable
+
+
+def _trust_note_from_dict(trust: dict | None, unreadable: bool) -> str | None:
+    if unreadable or not isinstance(trust, dict):
+        return None
+    pages_map = trust.get("pages")
+    untrusted_list = trust.get("untrusted_pages")
+    counts_by_kind = trust.get("counts_by_kind")
+    counts_sum = (
+        sum(counts_by_kind.values())
+        if isinstance(counts_by_kind, dict)
+        and counts_by_kind
+        and all(
+            isinstance(v, int) and not isinstance(v, bool) and v >= 0
+            for v in counts_by_kind.values()
+        )
+        else 0
+    )
+    if isinstance(pages_map, dict) and pages_map:
+        n_pages = len(pages_map)
+        raw_flags = trust.get("table_flags_n")
+        if isinstance(raw_flags, int) and not isinstance(raw_flags, bool) and raw_flags > 0:
+            flag_count = raw_flags
+        elif counts_sum > 0:
+            flag_count = counts_sum
+        else:
+            flag_count = sum(
+                len(rec.get("reasons") or []) if isinstance(rec, dict) else 1
+                for rec in pages_map.values()
+            )
+        return (
+            f"{TRUST_NOTE_PREFIX} on {n_pages} page(s), {flag_count} flag(s) "
+            "(see tables_trust.json)"
+        )
+    if isinstance(untrusted_list, list) and untrusted_list:
+        n_pages = len(untrusted_list)
+        raw_flags = trust.get("table_flags_n")
+        if isinstance(raw_flags, int) and not isinstance(raw_flags, bool) and raw_flags > 0:
+            flag_count = raw_flags
+        elif counts_sum > 0:
+            flag_count = counts_sum
+        else:
+            flag_count = n_pages
+        return (
+            f"{TRUST_NOTE_PREFIX} on {n_pages} page(s), {flag_count} flag(s) "
+            "(see tables_trust.json)"
+        )
+    return None
+
+
+def _unfinished_pages(meta: dict, sidecars: list[dict]) -> list[int]:
+    expected = int(meta.get("pages") or 0)
+    finished = {sc.get("page_num") for sc in sidecars if _sidecar_is_finished(sc)}
+    if expected > 0:
+        return [n for n in range(1, expected + 1) if n not in finished]
+    return sorted(
+        int(sc["page_num"])
+        for sc in sidecars
+        if isinstance(sc.get("page_num"), int)
+        and not isinstance(sc.get("page_num"), bool)
+        and sc["page_num"] not in finished
+    )
+
+
+def _recomputed_error(
+    raw_error: Any,
+    meta: dict,
+    sidecars: list[dict],
+    *,
+    trust: dict | None,
+    trust_unreadable: bool,
+    verified_pages: set[int] | dict[int, set[str]],
+) -> str | None:
+    """Recompute document ``error`` from current sidecars and refreshed ``tables_trust``."""
+    if not raw_error:
+        return None
+    unfinished = _unfinished_pages(meta, sidecars)
+    recomputed: list[str] = []
+    seen_not_success = False
+    seen_trust_note = False
+    for raw_part in str(raw_error).split("; "):
+        part = raw_part.strip()
+        if not part:
+            continue
+        if _NOT_SUCCESS_NOTE_RE.match(part):
+            if unfinished and not seen_not_success:
+                recomputed.append(pages_not_success_note(unfinished))
+                seen_not_success = True
+            continue
+        lost_match = _LOST_CONTENT_NOTE_RE.match(part)
+        if lost_match:
+            remaining = [
+                n
+                for n in (int(x.strip()) for x in lost_match.group(1).split(","))
+                if n not in verified_pages
+            ]
+            if remaining:
+                recomputed.append(
+                    f"page(s) {', '.join(str(n) for n in remaining)} {LOST_CONTENT_NOTE}"
+                )
+            continue
+        if part.startswith(f"{TRUST_NOTE_PREFIX} on "):
+            if trust_unreadable or not isinstance(trust, dict):
+                recomputed.append(part)
+            elif not seen_trust_note:
+                note = _trust_note_from_dict(trust, trust_unreadable)
+                if note:
+                    recomputed.append(note)
+                seen_trust_note = True
+            continue
+        recomputed.append(part)
+    return "; ".join(recomputed) or None
+
+
+def _apply_error_to_record(record: dict, new_error: str | None) -> bool:
+    if new_error is None:
+        if not record.get("error"):
+            return False
+        record.pop("error", None)
+        return True
+    if record.get("error") == new_error:
+        return False
+    record["error"] = new_error
+    return True
+
+
+def _page_summary(
+    doc_dir: Path,
+    meta: dict,
+    sidecars: list[dict],
+    entry: dict | None,
+    *,
+    trust_override: dict | None = None,
+    trust_unreadable_override: bool | None = None,
+) -> dict:
+    statuses = Counter(sc.get("status") for sc in sidecars)
+    expected = int(meta.get("pages") or 0)
+    if trust_unreadable_override is True:
+        trust: dict | None = None
+    elif trust_override is not None or trust_unreadable_override is False:
+        trust = trust_override if trust_override is not None else {}
+    else:
+        trust, unreadable = _read_trust_raw(doc_dir)
+        if unreadable:
+            trust = None
+        elif trust is None:
+            trust = {}
     if not isinstance(trust, dict):
         trust = {"untrusted_pages": ["unreadable"]}
     retry_pending = any(
@@ -708,12 +1407,7 @@ def _page_summary(doc_dir: Path, meta: dict, sidecars: list[dict], entry: dict |
         expected > 0
         and len(sidecars) == expected
         and {sc.get("page_num") for sc in sidecars} == set(range(1, expected + 1))
-        and all(
-            sc.get("terminal") is True
-            and sc.get("status") == "success"
-            and sc.get("audit_passed") is True
-            for sc in sidecars
-        )
+        and all(_sidecar_is_finished(sc) for sc in sidecars)
         and not meta.get("error")
         and not str(meta.get("fingerprint") or "").endswith(":pre-figures")
         and not retry_pending
@@ -731,20 +1425,62 @@ def _page_summary(doc_dir: Path, meta: dict, sidecars: list[dict], entry: dict |
 
 def _metadata_needs_sync(doc_dir: Path, meta: dict, loaded: list[tuple[Path, dict]]) -> bool:
     """True when at least one sidecar carries ``native_coverage_two_reader_verified`` AND
-    ``metadata.json`` or the root index still holds stale pre-commit counts or status
-    (e.g. after a crash between sidecar commit and ``_sync_metadata``)."""
+    ``tables_trust.json``, ``metadata.json``, or the root index still holds stale pre-commit
+    entries, error notes, counts, or status (e.g. after a crash between sidecar commit and
+    ``_sync_metadata``)."""
+    all_scs = [sc for _p, sc in loaded]
     if not any(
         isinstance(e, dict) and e.get("kind") == NATIVE_COVERAGE_TWO_READER_VERIFIED_KIND
-        for _p, sc in loaded
+        for sc in all_scs
         for e in (sc.get("audit_events") or ())
     ):
         return False
+    audit_events = _read_audit_events(doc_dir)
+    effective_trust, trust_unreadable, trust_changed = _effective_tables_trust(
+        doc_dir, all_scs, audit_events
+    )
+    if trust_changed:
+        return True
+    verified_pages = _verified_ncfail_pages(all_scs, audit_events)
+    expected_meta_error = _recomputed_error(
+        meta.get("error"),
+        meta,
+        all_scs,
+        trust=effective_trust,
+        trust_unreadable=trust_unreadable,
+        verified_pages=verified_pages,
+    )
+    if (meta.get("error") or None) != expected_meta_error:
+        return True
+    effective_meta = dict(meta)
+    _apply_error_to_record(effective_meta, expected_meta_error)
     _, entry = _root_record(doc_dir.parent / "metadata.json", meta)
-    summary = _page_summary(doc_dir, meta, [sc for _p, sc in loaded], entry)
+    summary = _page_summary(
+        doc_dir,
+        effective_meta,
+        all_scs,
+        entry,
+        trust_override=effective_trust,
+        trust_unreadable_override=trust_unreadable,
+    )
     if any(meta.get(k) != v for k, v in summary.items()):
         return True
-    if isinstance(entry, dict) and any(entry.get(k) != v for k, v in summary.items()):
-        return True
+    if isinstance(entry, dict):
+        expected_entry_error = _recomputed_error(
+            entry.get("error"),
+            meta,
+            all_scs,
+            trust=effective_trust,
+            trust_unreadable=trust_unreadable,
+            verified_pages=verified_pages,
+        )
+        if (entry.get("error") or None) != expected_entry_error:
+            return True
+        expected_entry_summary = (
+            {**summary, "status": "partial"} if expected_entry_error else summary
+        )
+        if any(entry.get(k) != v for k, v in expected_entry_summary.items()):
+            return True
     if "tables" in meta:
         from socr.core.table_counts import count_from_sidecars
 
@@ -766,13 +1502,42 @@ def _sync_metadata(
     overrides: dict[int, dict],
 ) -> None:
     all_scs = [overrides.get(int(sc.get("page_num") or int(p.stem)), sc) for p, sc in loaded]
+    audit_events = _read_audit_events(doc_dir)
+    trust, trust_unreadable = _refresh_tables_trust_on_disk(doc_dir, all_scs, audit_events)
+    verified_pages = _verified_ncfail_pages(all_scs, audit_events)
+    new_meta_error = _recomputed_error(
+        meta.get("error"),
+        meta,
+        all_scs,
+        trust=trust,
+        trust_unreadable=trust_unreadable,
+        verified_pages=verified_pages,
+    )
+    _apply_error_to_record(meta, new_meta_error)
+
     root_path = doc_dir.parent / "metadata.json"
     root, entry = _root_record(root_path, meta)
-    summary = _page_summary(doc_dir, meta, all_scs, entry)
+    summary = _page_summary(
+        doc_dir,
+        meta,
+        all_scs,
+        entry,
+        trust_override=trust,
+        trust_unreadable_override=trust_unreadable,
+    )
     meta.update(summary)
     write_json(meta_path, meta)
     if entry is not None:
-        entry.update(summary)
+        new_entry_error = _recomputed_error(
+            entry.get("error"),
+            meta,
+            all_scs,
+            trust=trust,
+            trust_unreadable=trust_unreadable,
+            verified_pages=verified_pages,
+        )
+        _apply_error_to_record(entry, new_entry_error)
+        entry.update({**summary, "status": "partial"} if new_entry_error else summary)
         write_json(root_path, root)
     recount_tables(doc_dir, meta_path, meta, sidecar_overrides=overrides)
 
@@ -889,7 +1654,7 @@ def refinalize_document(
             raise RuntimeError(f"{manifest_path}: no entry for page(s) {', '.join(missing)}")
 
     # Atomic crash-safe write order:
-    # fragments -> doc.md -> cache+manifest -> audit_log -> provenance -> sidecars (commit) -> meta.
+    # fragments -> doc.md -> cache+manifest -> audit_log -> provenance -> sidecars -> trust+meta.
     for sp, new_text, _nsc, _ev in planned:
         write_text(sp.with_suffix(".md"), new_text)
     write_text(md_paths[0], doc_md)
@@ -903,15 +1668,25 @@ def refinalize_document(
     if audit_path.is_file():
         alog = read_json(audit_path)
         evs = list(alog.get("events") or [])
-        existing_verified = {
-            e.get("page_num")
-            for e in evs
-            if isinstance(e, dict) and e.get("kind") == NATIVE_COVERAGE_TWO_READER_VERIFIED_KIND
-        }
+        last_ver_idx: dict[int, int] = {}
+        last_dist_idx: dict[int, int] = {}
+        for idx, e in enumerate(evs):
+            if not isinstance(e, dict):
+                continue
+            kind = e.get("kind")
+            if kind == NATIVE_COVERAGE_TWO_READER_VERIFIED_KIND:
+                pn_e = e.get("page_num")
+                if isinstance(pn_e, int) and not isinstance(pn_e, bool) and pn_e > 0:
+                    last_ver_idx[pn_e] = idx
+            elif kind in TABLE_DISTRUST_KINDS:
+                pn_e = _scalar_page_num(e.get("page_num"))
+                if pn_e is not None and pn_e > 0:
+                    last_dist_idx[pn_e] = idx
         for _sp, _nt, _nsc, ev in planned:
-            if ev["page_num"] not in existing_verified:
+            pn_ev = ev["page_num"]
+            if last_ver_idx.get(pn_ev, -1) <= last_dist_idx.get(pn_ev, -1):
                 evs.append(ev)
-                existing_verified.add(ev["page_num"])
+                last_ver_idx[pn_ev] = len(evs) - 1
         alog["events"] = evs
         write_json(audit_path, alog)
 
