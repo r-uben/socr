@@ -194,6 +194,7 @@ def test_process_pages_salvages_partial_results_on_nonzero_exit(tmp_path):
     # The blocked page fails alone, classified for the repair router.
     assert by_page[3].status == PageStatus.ERROR
     assert by_page[3].failure_mode == FailureMode.RECITATION
+    assert "CLI exited 1" in (by_page[3].error or "")
 
 
 def test_process_pages_total_cli_failure_marks_all_cli_error(tmp_path):
@@ -237,3 +238,229 @@ def test_missing_canonical_output_is_empty_not_crash(tmp_path):
         result = engine.process_document(pdf, tmp_path / "out", config)
 
     assert result.status == DocumentStatus.ERROR
+
+
+def test_process_pages_nonzero_exit_with_page_file_is_not_clean_success(tmp_path):
+    """GH-1458: non-zero CLI exit with a non-empty page file must not ship clean SUCCESS."""
+    pdf = _make_pdf(tmp_path / "doc.pdf", n_pages=1)
+    engine = _CanonicalEngine()
+    config = PipelineConfig(timeout=30)
+
+    def fake(cmd, *args, **kwargs):
+        images_dir = Path(cmd[1])
+        out_dir = Path(cmd[cmd.index("-o") + 1])
+        for img in sorted(images_dir.glob("*.png")):
+            rel_key = relative_key(img, images_dir)
+            doc_dir = doc_dir_for(out_dir, rel_key)
+            doc_dir.mkdir(parents=True, exist_ok=True)
+            markdown_path_for(doc_dir, rel_key).write_text(
+                assemble_pages(["Salvaged OCR text"]), encoding="utf-8"
+            )
+        result = MagicMock()
+        result.returncode = 1
+        result.stdout = ""
+        result.stderr = "CUDA OOM during teardown"
+        return result
+
+    with patch("socr.engines.base.subprocess.run", side_effect=fake):
+        outputs = engine.process_pages(pdf, [1], config, dpi=72)
+
+    assert len(outputs) == 1
+    po = outputs[0]
+    assert po.status == PageStatus.WARNING
+    assert po.audit_passed is False
+    assert po.failure_mode == FailureMode.CLI_ERROR
+    assert "Salvaged OCR text" in po.text
+    assert "CLI exited 1" in (po.error or "")
+    assert "CUDA OOM during teardown" in (po.error or "")
+
+
+def test_process_pages_nonzero_exit_frontmatter_only_carries_cli_error_note(tmp_path):
+    """GH-1458: post-clean EMPTY_OUTPUT on a non-zero exit must name the CLI failure."""
+    pdf = _make_pdf(tmp_path / "doc.pdf", n_pages=1)
+    engine = _CanonicalEngine()
+    config = PipelineConfig(timeout=30)
+
+    def fake(cmd, *args, **kwargs):
+        images_dir = Path(cmd[1])
+        out_dir = Path(cmd[cmd.index("-o") + 1])
+        for img in sorted(images_dir.glob("*.png")):
+            rel_key = relative_key(img, images_dir)
+            doc_dir = doc_dir_for(out_dir, rel_key)
+            doc_dir.mkdir(parents=True, exist_ok=True)
+            markdown_path_for(doc_dir, rel_key).write_text(
+                "---\ntitle: scan\n---\n", encoding="utf-8"
+            )
+        result = MagicMock()
+        result.returncode = 1
+        result.stdout = ""
+        result.stderr = "CUDA OOM mid-page"
+        return result
+
+    with patch("socr.engines.base.subprocess.run", side_effect=fake):
+        outputs = engine.process_pages(pdf, [1], config, dpi=72)
+
+    assert len(outputs) == 1
+    po = outputs[0]
+    assert po.status == PageStatus.ERROR
+    assert po.failure_mode == FailureMode.EMPTY_OUTPUT
+    assert po.audit_passed is False
+    assert "held no text after cleaning" in (po.error or "")
+    assert "CLI exited 1" in (po.error or "")
+    assert "CUDA OOM mid-page" in (po.error or "")
+
+
+def test_process_pages_nonzero_exit_multipage_all_written_is_not_clean_success(tmp_path):
+    """GH-1458: multi-page non-zero exit with no failed sibling still cannot ship SUCCESS."""
+    pdf = _make_pdf(tmp_path / "doc.pdf", n_pages=2)
+    engine = _CanonicalEngine()
+    config = PipelineConfig(timeout=30)
+
+    def fake(cmd, *args, **kwargs):
+        images_dir = Path(cmd[1])
+        out_dir = Path(cmd[cmd.index("-o") + 1])
+        for img in sorted(images_dir.glob("*.png")):
+            rel_key = relative_key(img, images_dir)
+            doc_dir = doc_dir_for(out_dir, rel_key)
+            doc_dir.mkdir(parents=True, exist_ok=True)
+            idx = int(img.stem.split("_")[-1])
+            markdown_path_for(doc_dir, rel_key).write_text(
+                assemble_pages([f"OCR text {idx}"]), encoding="utf-8"
+            )
+        result = MagicMock()
+        result.returncode = 2
+        result.stdout = ""
+        result.stderr = "worker crashed on flush"
+        return result
+
+    with patch("socr.engines.base.subprocess.run", side_effect=fake):
+        outputs = engine.process_pages(pdf, [1, 2], config, dpi=72)
+
+    assert len(outputs) == 2
+    for po in outputs:
+        assert po.status == PageStatus.WARNING
+        assert po.audit_passed is False
+        assert po.failure_mode == FailureMode.CLI_ERROR
+        assert po.text.strip()
+        assert "CLI exited 2" in (po.error or "")
+        assert "worker crashed on flush" in (po.error or "")
+
+
+def test_process_pages_nonzero_exit_mixed_batch_frontmatter_sibling_still_demotes(tmp_path):
+    """GH-1458 (Fable/Astra P0): a frontmatter-only EMPTY_OUTPUT sibling on a
+    non-zero exit does NOT explain the crash — page 1 must be demoted to
+    WARNING / CLI_ERROR (keeping its text) while page 2 keeps EMPTY_OUTPUT + note."""
+    pdf = _make_pdf(tmp_path / "doc.pdf", n_pages=2)
+    engine = _CanonicalEngine()
+    config = PipelineConfig(timeout=30)
+
+    def fake(cmd, *args, **kwargs):
+        images_dir = Path(cmd[1])
+        out_dir = Path(cmd[cmd.index("-o") + 1])
+        for img in sorted(images_dir.glob("*.png")):
+            rel_key = relative_key(img, images_dir)
+            doc_dir = doc_dir_for(out_dir, rel_key)
+            doc_dir.mkdir(parents=True, exist_ok=True)
+            idx = int(img.stem.split("_")[-1])
+            body = assemble_pages(["Partial table 12.3"]) if idx == 1 else "---\ntitle: scan\n---\n"
+            markdown_path_for(doc_dir, rel_key).write_text(body, encoding="utf-8")
+        result = MagicMock()
+        result.returncode = 1
+        result.stdout = ""
+        result.stderr = "CUDA OOM mid-batch"
+        return result
+
+    with patch("socr.engines.base.subprocess.run", side_effect=fake):
+        outputs = engine.process_pages(pdf, [1, 2], config, dpi=72)
+
+    assert len(outputs) == 2
+    p1, p2 = outputs
+    assert p1.status == PageStatus.WARNING
+    assert p1.audit_passed is False
+    assert p1.failure_mode == FailureMode.CLI_ERROR
+    assert "Partial table 12.3" in p1.text
+    assert "CLI exited 1" in (p1.error or "")
+    assert p2.status == PageStatus.ERROR
+    assert p2.failure_mode == FailureMode.EMPTY_OUTPUT
+    assert "held no text after cleaning" in (p2.error or "")
+    assert "CLI exited 1" in (p2.error or "")
+
+
+def test_process_pages_nonzero_exit_mixed_batch_missing_sibling_still_demotes(tmp_path):
+    """GH-1458 (Fable P1): a missing output file for page 2 on a non-zero exit
+    does NOT explain the crash — page 1 must still be demoted to WARNING / CLI_ERROR."""
+    pdf = _make_pdf(tmp_path / "doc.pdf", n_pages=2)
+    engine = _CanonicalEngine()
+    config = PipelineConfig(timeout=30)
+
+    def fake(cmd, *args, **kwargs):
+        images_dir = Path(cmd[1])
+        out_dir = Path(cmd[cmd.index("-o") + 1])
+        first_img = sorted(images_dir.glob("*.png"))[0]
+        rel_key = relative_key(first_img, images_dir)
+        doc_dir = doc_dir_for(out_dir, rel_key)
+        doc_dir.mkdir(parents=True, exist_ok=True)
+        markdown_path_for(doc_dir, rel_key).write_text(
+            assemble_pages(["Truncated page 1"]), encoding="utf-8"
+        )
+        result = MagicMock()
+        result.returncode = 137
+        result.stdout = ""
+        result.stderr = "Killed"
+        return result
+
+    with patch("socr.engines.base.subprocess.run", side_effect=fake):
+        outputs = engine.process_pages(pdf, [1, 2], config, dpi=72)
+
+    assert len(outputs) == 2
+    p1, p2 = outputs
+    assert p1.status == PageStatus.WARNING
+    assert p1.audit_passed is False
+    assert p1.failure_mode == FailureMode.CLI_ERROR
+    assert "Truncated page 1" in p1.text
+    assert "CLI exited 137" in (p1.error or "")
+    assert p2.status == PageStatus.ERROR
+    assert p2.failure_mode == FailureMode.CLI_ERROR
+    assert "CLI exited 137" in (p2.error or "")
+
+
+def test_process_pages_placeholder_does_not_mask_signal_kill_on_sibling(tmp_path):
+    """GH-1458 (Astra P0): a CLI failure placeholder on page 1 must NOT mask a
+    later SIGKILL (exit 137) while page 2 is writing — page 2 must be demoted to
+    WARNING / CLI_ERROR / audit_passed=False with its text preserved."""
+    pdf = _make_pdf(tmp_path / "doc.pdf", n_pages=2)
+    engine = _CanonicalEngine()
+    config = PipelineConfig(timeout=30)
+
+    def fake(cmd, *args, **kwargs):
+        images_dir = Path(cmd[1])
+        out_dir = Path(cmd[cmd.index("-o") + 1])
+        for img in sorted(images_dir.glob("*.png")):
+            rel_key = relative_key(img, images_dir)
+            doc_dir = doc_dir_for(out_dir, rel_key)
+            doc_dir.mkdir(parents=True, exist_ok=True)
+            idx = int(img.stem.split("_")[-1])
+            body = (
+                "*[OCR failed for page 1]*"
+                if idx == 1
+                else assemble_pages(["Partial page 2 table 45.6"])
+            )
+            markdown_path_for(doc_dir, rel_key).write_text(body, encoding="utf-8")
+        result = MagicMock()
+        result.returncode = 137
+        result.stdout = ""
+        result.stderr = "Killed"
+        return result
+
+    with patch("socr.engines.base.subprocess.run", side_effect=fake):
+        outputs = engine.process_pages(pdf, [1, 2], config, dpi=72)
+
+    assert len(outputs) == 2
+    p1, p2 = outputs
+    assert p1.status == PageStatus.ERROR
+    assert p1.failure_mode == FailureMode.CLI_ERROR
+    assert p2.status == PageStatus.WARNING
+    assert p2.audit_passed is False
+    assert p2.failure_mode == FailureMode.CLI_ERROR
+    assert "Partial page 2 table 45.6" in p2.text
+    assert "CLI exited 137" in (p2.error or "")

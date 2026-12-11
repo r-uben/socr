@@ -50,7 +50,14 @@ _CANONICAL = "canonical"
 _ALTERNATE = "alternate"
 
 
-def _run_marker_with_output(tmp_path: Path, markdown: str, layout: str) -> PageOutput:
+def _run_marker_with_output(
+    tmp_path: Path,
+    markdown: str,
+    layout: str,
+    *,
+    returncode: int = 0,
+    stderr: str = "",
+) -> PageOutput:
     """Drive ``process_pages`` for one page; the fake CLI writes ``markdown`` at ``layout``."""
     engine = MarkerEngine()
     pdf = tmp_path / "doc.pdf"
@@ -65,7 +72,7 @@ def _run_marker_with_output(tmp_path: Path, markdown: str, layout: str) -> PageO
             target = out_dir / f"{stem}.md"
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(markdown, encoding="utf-8")
-        return MagicMock(returncode=0, stdout="", stderr="")
+        return MagicMock(returncode=returncode, stdout="", stderr=stderr)
 
     with patch("socr.engines.marker.subprocess.run", side_effect=fake_run):
         with patch("socr.core.pdf.open_pdf") as open_pdf:
@@ -112,3 +119,57 @@ def test_marker_blank_page_sentinel_is_not_failed_as_empty(tmp_path: Path, layou
     out = _run_marker_with_output(tmp_path, "[MISSING_PAGE_EMPTY:1]\n", layout)
     assert out.failure_mode is not FailureMode.EMPTY_OUTPUT
     assert out.status is not PageStatus.ERROR
+
+
+@pytest.mark.parametrize("layout", [_CANONICAL, _ALTERNATE])
+def test_marker_nonzero_exit_with_page_file_is_not_clean_success(
+    tmp_path: Path, layout: str
+) -> None:
+    """GH-1458: non-zero CLI exit with a non-empty page file must not ship clean SUCCESS."""
+    out = _run_marker_with_output(
+        tmp_path,
+        "Partial OCR text from marker",
+        layout,
+        returncode=1,
+        stderr="Surya CUDA OOM",
+    )
+    assert out.status is PageStatus.WARNING
+    assert out.audit_passed is False
+    assert out.failure_mode is FailureMode.CLI_ERROR
+    assert "Partial OCR text from marker" in out.text
+    assert "exit 1" in (out.error or "")
+    assert "Surya CUDA OOM" in (out.error or "")
+
+
+@pytest.mark.parametrize("layout", [_CANONICAL, _ALTERNATE])
+def test_marker_nonzero_exit_frontmatter_only_carries_cli_note(tmp_path: Path, layout: str) -> None:
+    """GH-1458: post-clean EMPTY_OUTPUT on a non-zero exit must name the CLI failure."""
+    out = _run_marker_with_output(
+        tmp_path,
+        "---\ntitle: scan\n---\n",
+        layout,
+        returncode=1,
+        stderr="Surya CUDA OOM",
+    )
+    assert out.status is PageStatus.ERROR
+    assert out.failure_mode is FailureMode.EMPTY_OUTPUT
+    assert out.audit_passed is False
+    assert "held no text after cleaning" in (out.error or "")
+    assert "exit 1" in (out.error or "")
+    assert "Surya CUDA OOM" in (out.error or "")
+
+
+@pytest.mark.parametrize("layout", [_CANONICAL, _ALTERNATE])
+def test_marker_nonzero_exit_blank_sentinel_is_cli_error(tmp_path: Path, layout: str) -> None:
+    """GH-1458: a blank-page sentinel from a crashed CLI run cannot ship as SUCCESS."""
+    out = _run_marker_with_output(
+        tmp_path,
+        "[MISSING_PAGE_EMPTY:1]\n",
+        layout,
+        returncode=1,
+        stderr="Surya CUDA OOM",
+    )
+    assert out.status is PageStatus.ERROR
+    assert out.failure_mode is FailureMode.CLI_ERROR
+    assert out.audit_passed is False
+    assert "Surya CUDA OOM" in (out.error or "")

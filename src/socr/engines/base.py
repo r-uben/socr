@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import time
 from abc import ABC, abstractmethod
+from dataclasses import replace
 from pathlib import Path
 
 from ocr_output_contract import (
@@ -62,6 +63,32 @@ CLI_FAILURE_PLACEHOLDERS: tuple[re.Pattern[str], ...] = (
 _EMPTY_RESPONSE_STDERR = re.compile(r"empty response", re.IGNORECASE)
 _FINISH_REASON = re.compile(r"finish_reason=(?:FinishReason\.)?(\w+)")
 _EMPTY_ANSWER_FINISH_REASONS = frozenset({"STOP", "FINISH_REASON_UNSPECIFIED"})
+
+
+def _apply_nonzero_cli_note(output: PageOutput, cli_note: str) -> PageOutput:
+    """Demote a SUCCESS PageOutput when an unexplained non-zero CLI exit occurred (#1458).
+
+    Non-empty cleaned text is preserved as WARNING / audit_passed=False / CLI_ERROR
+    with ``error=cli_note`` so agentic judges reject and escalate without losing
+    salvageable bytes on disk. An empty cleaned output (e.g. a blank-page sentinel)
+    cannot be trusted from a crashed CLI and fails as ERROR / CLI_ERROR.
+    """
+    if (output.text or "").strip():
+        return replace(
+            output,
+            status=PageStatus.WARNING,
+            failure_mode=FailureMode.CLI_ERROR,
+            audit_passed=False,
+            error=cli_note,
+        )
+    return replace(
+        output,
+        text="",
+        status=PageStatus.ERROR,
+        failure_mode=FailureMode.CLI_ERROR,
+        audit_passed=False,
+        error=f"CLI reported blank page on non-zero exit for page {output.page_num} ({cli_note})",
+    )
 
 
 def reports_empty_response(stderr: str, stem: str) -> bool:
@@ -444,6 +471,8 @@ class BaseEngine(ABC):
                     for pn in page_nums
                 ]
 
+            has_cli_reported_page_failure = False
+            has_unexplained_page_failure = False
             for page_num in page_nums:
                 stem = page_num_to_stem[page_num]
                 text = self._read_page_output(stem, cli_out, scan_root=images_dir)
@@ -458,6 +487,10 @@ class BaseEngine(ABC):
                 )
 
                 if empty_answer:
+                    if reports_empty_response(stderr_text, stem):
+                        has_cli_reported_page_failure = True
+                    else:
+                        has_unexplained_page_failure = True
                     logger.warning(
                         f"[{self.name}] page {page_num}: empty answer"
                         + (f" ({cli_error_note})" if cli_error_note else "")
@@ -482,6 +515,7 @@ class BaseEngine(ABC):
                     # GH-1020: the CLI reported this page as failed and wrote a marker
                     # instead of text. It is a failure, not content: no judge call, the
                     # ladder moves on, and the marker never reaches the output.
+                    has_cli_reported_page_failure = True
                     logger.warning(
                         f"[{self.name}] page {page_num}: CLI wrote a failure placeholder"
                         + (f" ({cli_error_note})" if cli_error_note else "")
@@ -507,6 +541,7 @@ class BaseEngine(ABC):
                     # The engine answered, but cleaning left nothing (a bare code fence,
                     # think tags, ...). Not an empty provider answer -- the provider said
                     # something -- and not a page: fail it, never SUCCESS with no text.
+                    has_unexplained_page_failure = True
                     outputs.append(
                         PageOutput(
                             page_num=page_num,
@@ -514,7 +549,10 @@ class BaseEngine(ABC):
                             engine=self.name,
                             failure_mode=FailureMode.EMPTY_OUTPUT,
                             audit_passed=False,
-                            error=f"answer for page {page_num} held no text after cleaning",
+                            error=(
+                                f"answer for page {page_num} held no text after cleaning"
+                                + (f" ({cli_error_note})" if cli_error_note else "")
+                            ),
                         )
                     )
                 elif text:
@@ -532,6 +570,7 @@ class BaseEngine(ABC):
                         )
                     )
                 elif recitation_in_stderr and stem in stderr_text:
+                    has_cli_reported_page_failure = True
                     outputs.append(
                         PageOutput(
                             page_num=page_num,
@@ -542,10 +581,12 @@ class BaseEngine(ABC):
                             error=(
                                 "model refused (RECITATION: copyright/recitation "
                                 "filter blocked verbatim output)"
+                                + (f" ({cli_error_note})" if cli_error_note else "")
                             ),
                         )
                     )
                 else:
+                    has_unexplained_page_failure = True
                     outputs.append(
                         PageOutput(
                             page_num=page_num,
@@ -565,6 +606,25 @@ class BaseEngine(ABC):
                             llm_output_tokens=out_tok,
                         )
                     )
+
+            # #1458: Under #40's uniform exit policy a multi-page batch can exit 1
+            # because the CLI explicitly reported a per-page failure (RECITATION,
+            # a CLI failure placeholder, or an empty-response line in stderr) with
+            # no unexplained missing/truncated pages, leaving valid siblings to be
+            # salvaged as SUCCESS. Signal kills (e.g. 137) or unexplained failures
+            # are never masked: demote every SUCCESS page in all other cases.
+            explained_partial_exit = (
+                result.returncode == 1
+                and has_cli_reported_page_failure
+                and not has_unexplained_page_failure
+            )
+            if cli_error_note and not explained_partial_exit:
+                outputs = [
+                    _apply_nonzero_cli_note(o, cli_error_note)
+                    if o.status == PageStatus.SUCCESS
+                    else o
+                    for o in outputs
+                ]
 
             return outputs
 
