@@ -523,9 +523,9 @@
       "page_marks": "function:66521043743100fbb5b96beda859fc6d21370bb8c5e183b2302dc04bd8640bbf",
       "panel_block": "function:c95ccac7923679b0f576a8d11a866f6d01037533dc9331ae05663cd00eeadefb",
       "read_bins": "function:6e70fb7bcb19c94ca2c001277a4b4576d2b40694b1d965080846c0fe46a6b21c",
-      "read_chart_page": "function:f82f2b6ee63a19b74e20948b7b8f23ccaa21d556ab74a00929c16488bb70fda6",
+      "read_chart_page": "function:ef224b53d0bd7534e6cdf28828d5bc07d0efbe1c2c5bfb3e944ddf25a5f9ed73",
       "read_dashed_series": "function:daa19c9c9043f68bbf9cd7d176b2ca724502123d5805c5f5094aed59083e84e2",
-      "read_legend": "function:4b80a906a2fdcb15f998e1eb8c5fd6d41565228a91e4aec69238493c1bae27a0",
+      "read_legend": "function:0d9a60346d5d0bf67859dfd3ce3209343cb1716f8c06805b367c8c395eb9ee37",
       "read_solid_series": "function:1eb4fe07d51c6cc5e037d7896106073c56c845570c948fcae37edf54f3cbbdbf",
       "region_word_rows": "function:21aaec80c1414d88062e909091cfb7839cd753c3229991d1833545d92f411c08",
       "verify_panel": "function:7642bd7d6b8699b3aeed20918d3132a2e29dc102a2dd3127f6a2484544789897"

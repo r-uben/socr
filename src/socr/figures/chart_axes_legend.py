@@ -204,7 +204,7 @@ def read_legend(frame: Frame, marks: list[Mark], rows: list[WordRow], bins: list
         if (m.x1 - m.x0) >= narrowest and any(m.x0 <= b.centre <= m.x1 for b in bins):
             continue
         style = SOLID_FILL if m.filled else (DASHED_STROKE if m.dashed else "")
-        if not style:
+        if not style and not shape_unreadable:
             continue
         # A candidate name is a row drawn to the swatch's right whose nearest
         # token to it is INSIDE the plot's horizontal span. A y tick label
