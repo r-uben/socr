@@ -125,12 +125,13 @@ class RepairCalibrator:
         Returns:
             Updated PipelineConfig (mutated in place and returned).
         """
-        if not report.profiles:
+        scored_profiles = [p for p in report.profiles if p.category_wer]
+        if not scored_profiles:
             return config
 
-        # Rank engines by their average WER across all categories (lower is better)
+        # Rank scored engines by their average WER across all categories (lower is better)
         ranked = sorted(
-            report.profiles,
+            scored_profiles,
             key=lambda p: _avg_wer(p),
         )
 
@@ -264,6 +265,8 @@ class RepairCalibrator:
         without_data: list[tuple[float, str]] = []
 
         for profile in profiles:
+            if not profile.category_wer:
+                continue
             wer = profile.category_wer.get(category)
             if wer is not None:
                 with_data.append((wer, profile.engine))
@@ -281,5 +284,5 @@ class RepairCalibrator:
 def _avg_wer(profile: EngineProfile) -> float:
     """Average WER across all categories for a profile."""
     if not profile.category_wer:
-        return 1.0
+        return float("inf")
     return sum(profile.category_wer.values()) / len(profile.category_wer)

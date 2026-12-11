@@ -162,12 +162,19 @@ def benchmark_binding_coverage(manifest_path: Path, pdf_root: Path, output_forma
     "apply_config",
     type=click.Path(path_type=Path),
     default=None,
-    help="Write calibrated config to this YAML path",
+    help="Write calibrated config to this YAML path (rewrites YAML without preserving comments)",
+)
+@click.option(
+    "--allow-empty-fallback",
+    is_flag=True,
+    default=False,
+    help="Allow replacing a non-empty fallback_chain with an empty one (single-engine calibration)",
 )
 def benchmark_calibrate(
     results_file: Path,
     output_path: Path | None,
     apply_config: Path | None,
+    allow_empty_fallback: bool,
 ) -> None:
     """Calibrate repair routing from benchmark results.
 
@@ -226,26 +233,26 @@ def benchmark_calibrate(
             except ValueError:
                 return False
 
-        has_valid_profile = any(_is_valid_engine(p.engine) for p in report.profiles)
-        has_valid_chain_engine = any(
-            _is_valid_engine(eng)
-            for chain in report.recommended_chain.values()
-            for eng in (chain or ())
+        has_valid_scored_profile = any(
+            _is_valid_engine(p.engine) and bool(p.category_wer) for p in report.profiles
         )
-        if not report.profiles or not has_valid_profile or not has_valid_chain_engine:
-            raise click.ClickException(
-                "No calibrated engine profiles or recommended chains available to apply."
-            )
+        if not has_valid_scored_profile:
+            raise click.ClickException("No calibrated scored engine profiles available to apply.")
 
         target_path = apply_config.resolve() if apply_config.is_symlink() else apply_config
         existing_mode: int | None = None
         if target_path.exists():
-            if target_path.is_dir():
-                raise click.ClickException(
-                    f"Config path is a directory, not a file: {apply_config}"
-                )
+            if not target_path.is_file():
+                raise click.ClickException(f"Config path is not a regular file: {apply_config}")
             try:
                 existing_mode = target_path.stat().st_mode & 0o777
+            except OSError as exc:
+                raise click.ClickException(
+                    f"Cannot read existing config {apply_config}: {exc}"
+                ) from exc
+            if (existing_mode & 0o222) == 0 or not os.access(target_path, os.W_OK):
+                raise click.ClickException(f"Config path is not writable: {apply_config}")
+            try:
                 raw_text = target_path.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError) as exc:
                 raise click.ClickException(
@@ -255,6 +262,8 @@ def benchmark_calibrate(
                 loaded = yaml.safe_load(raw_text)
             except yaml.YAMLError as exc:
                 raise click.ClickException(f"Invalid YAML in {apply_config}: {exc}") from exc
+            if loaded is None:
+                loaded = {}
             if not isinstance(loaded, dict):
                 raise click.ClickException(
                     f"Expected a YAML mapping in {apply_config}, got {type(loaded).__name__}"
@@ -266,8 +275,40 @@ def benchmark_calibrate(
         config = PipelineConfig()
         calibrator.apply_to_config(report, config)
 
-        config_data["primary_engine"] = config.primary_engine.value
-        config_data["fallback_chain"] = [e.value for e in config.fallback_chain]
+        old_primary = config_data.get("primary_engine")
+        new_primary = config.primary_engine.value
+        new_fallback = [e.value for e in config.fallback_chain]
+
+        if "fallback_chain" in config_data:
+            existing_fallback = config_data["fallback_chain"]
+            old_fallback_display = existing_fallback
+        elif config_data.get("fallback_engine"):
+            existing_fallback = [config_data["fallback_engine"]]
+            old_fallback_display = existing_fallback
+        else:
+            existing_fallback = []
+            old_fallback_display = "<unset>"
+
+        old_primary_display = old_primary if old_primary is not None else "<unset>"
+        console.print(
+            f"  primary_engine: {old_primary_display} -> {new_primary}",
+            markup=False,
+        )
+        console.print(
+            f"  fallback_chain: {old_fallback_display} -> {new_fallback}",
+            markup=False,
+        )
+
+        if existing_fallback and not new_fallback and not allow_empty_fallback:
+            raise click.ClickException(
+                "Refusing to replace non-empty fallback_chain with an empty chain "
+                "(single-engine calibration). Pass --allow-empty-fallback to allow."
+            )
+
+        console.print("[yellow]Note: --apply rewrites YAML without preserving comments.[/yellow]")
+
+        config_data["primary_engine"] = new_primary
+        config_data["fallback_chain"] = new_fallback
 
         target_path.parent.mkdir(parents=True, exist_ok=True)
         serialized = yaml.safe_dump(config_data, default_flow_style=False, sort_keys=False)
@@ -280,6 +321,10 @@ def benchmark_calibrate(
                 fh.write(serialized)
                 fh.flush()
                 os.fsync(fh.fileno())
+            try:
+                PipelineConfig.from_file(tmp_path)
+            except (ValueError, TypeError, KeyError, OSError, yaml.YAMLError) as exc:
+                raise click.ClickException(f"Calibrated config failed validation: {exc}") from exc
             if existing_mode is not None:
                 os.chmod(tmp_path, existing_mode)
             os.replace(tmp_path, target_path)
