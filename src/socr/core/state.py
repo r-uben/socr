@@ -230,6 +230,11 @@ class PageState:
     #: treated as a hit). See ``born_digital.GarbledMathSignals``.
     garbled_math_signals: dict[str, int] = field(default_factory=dict)
     garbled_math_scan_failed: bool = False
+    #: #1503: vector strikethrough hits, interleaved two-column prose switches, and whether
+    #: that scan failed (unknown, treated as a hit). See ``core/native_prose_layout.py``.
+    native_strikethrough_hits: int = 0
+    native_interleaved_columns: int = 0
+    native_prose_layout_scan_failed: bool = False
     #: GH-64: this page fell to native (``has_tables`` False, no lane reuse
     #: across data rows) but the restored pre-PP-6 heuristic
     #: (``_detect_columnar_numbers``) still recognises the borderless
@@ -1075,6 +1080,13 @@ class DocumentState:
                 )
                 ps.garbled_math_signals = dict(getattr(pa, "garbled_math_signals", None) or {})
                 ps.garbled_math_scan_failed = getattr(pa, "garbled_math_scan_failed", False)
+                ps.native_strikethrough_hits = int(getattr(pa, "native_strikethrough_hits", 0) or 0)
+                ps.native_interleaved_columns = int(
+                    getattr(pa, "native_interleaved_columns", 0) or 0
+                )
+                ps.native_prose_layout_scan_failed = bool(
+                    getattr(pa, "native_prose_layout_scan_failed", False)
+                )
                 ps.possible_table_structure_not_reconstructed = getattr(
                     pa, "possible_table_structure_not_reconstructed", False
                 )

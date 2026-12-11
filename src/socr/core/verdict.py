@@ -308,6 +308,11 @@ _MODE_CLAUSES: dict[FailureMode, tuple[Check, CheckResult, str]] = {
         CheckResult.FAIL,
         "the native text layer garbled this page's mathematics and no reading replaced it",
     ),
+    FailureMode.NATIVE_PROSE_LAYOUT_CORRUPT: (
+        Check.NATIVE_COVERAGE,
+        CheckResult.FAIL,
+        "the native text layer has interleaved columns or struck-through redlines and no reading replaced it",
+    ),
     FailureMode.NATIVE_MINUS_AS_DIGIT: (
         Check.NATIVE_GLYPHS,
         CheckResult.FAIL,

@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 
 from socr.core.audit_log import VISUAL_VALUES_NOT_TRANSCRIBED_KIND
 from socr.core.config import EngineType
-from socr.core.manifest import garbled_math_suspect
+from socr.core.manifest import garbled_math_suspect, native_prose_layout_suspect
 from socr.core.native_numeric_defects import has_unresolved_native_numeric_defect
 from socr.core.ollama_utils import DEFAULT_OLLAMA_HOST
 from socr.core.providers import is_cloud_model
@@ -169,6 +169,7 @@ class EquationLaneMixin:
             # math the layer garbled, the A/B found the hybrid unreadable and a whole-page
             # read correct (Pastel p4/p5/p10), so the whole page goes to OCR.
             and not garbled_math_suspect(ps)
+            and not native_prose_layout_suspect(ps)
             and not has_unresolved_native_numeric_defect(ps)
             and not ps.native_rotated_text_shredded
             and not self._page_has_tables(page_num, ps)

@@ -193,6 +193,7 @@ from socr.core.structure_selection import (
     kept_table_flag_note,
     kept_table_grid_defect,
     minus_as_digit_suspect,
+    native_prose_layout_suspect,
     table_not_reconstructed_suspect,
     text_coverage_unknown_suspect,
     text_ink_unread_suspect,
@@ -1466,6 +1467,7 @@ def _select_page_output_tagged(
             or minus_as_digit_suspect(p)
             or _invisible_text_suspect(p)
             or garbled_math_suspect(p)
+            or native_prose_layout_suspect(p)
         )
         # #263: same contradiction, for a rotated page whose native layer is
         # confetti -- but scoped to ``_NATIVE_TEXT_LANES`` rather than the
@@ -2342,6 +2344,9 @@ def _select_page_output_tagged(
         # #960: garbled math ships demoted whether or not a recovery attempt ran (a
         # providerless run, or a ladder that never started, leaves no attempts).
         garbled_math = garbled_math_suspect(p)
+        # #1503: same for corrupt native prose layout (strikethrough redlines or
+        # interleaved two-column prose).
+        native_prose_layout = native_prose_layout_suspect(p)
         numeric_defect = has_unresolved_native_numeric_defect(p)
         # #1050: a structure-class page skips the passing-best_output
         # short-circuit (native is distrusted for the GRID) and lands here.
@@ -2352,6 +2357,7 @@ def _select_page_output_tagged(
             or grid_rejected
             or table_flattened
             or garbled_math
+            or native_prose_layout
             or numeric_defect
             or coverage_unread
         )
@@ -2446,18 +2452,22 @@ def _select_page_output_tagged(
                         else (
                             FailureMode.NATIVE_GARBLED_MATH
                             if garbled_math
-                            else FailureMode.NATIVE_NUMERIC_DEFECT
-                            if numeric_defect
                             else (
-                                FailureMode.TABLE_NOT_RECONSTRUCTED
-                                if table_flattened
+                                FailureMode.NATIVE_PROSE_LAYOUT_CORRUPT
+                                if native_prose_layout
+                                else FailureMode.NATIVE_NUMERIC_DEFECT
+                                if numeric_defect
                                 else (
-                                    FailureMode.TEXT_COVERAGE_UNKNOWN
-                                    if text_coverage_unknown_suspect(p)
+                                    FailureMode.TABLE_NOT_RECONSTRUCTED
+                                    if table_flattened
                                     else (
-                                        FailureMode.TEXT_INK_UNREAD
-                                        if text_ink_unread_suspect(p)
-                                        else FailureMode.NONE
+                                        FailureMode.TEXT_COVERAGE_UNKNOWN
+                                        if text_coverage_unknown_suspect(p)
+                                        else (
+                                            FailureMode.TEXT_INK_UNREAD
+                                            if text_ink_unread_suspect(p)
+                                            else FailureMode.NONE
+                                        )
                                     )
                                 )
                             )
