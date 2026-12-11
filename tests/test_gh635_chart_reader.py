@@ -20,6 +20,7 @@ import pytest
 
 from socr.figures.chart_reader import (
     ACCEPT,
+    DASHED_STROKE,
     INTEGER,
     NO_OPINION,
     PRESENT,
@@ -945,12 +946,15 @@ def _assert_unresolved_legend_swatch(panel, unresolved_name: str) -> None:
     target = next((s for s in panel.series if s.name == unresolved_name), None)
     assert target is not None, f"{unresolved_name!r} vanished instead of being surfaced"
     assert target.presence == PRESENCE_UNRESOLVED
+    assert target.style == ""
+    assert target.style != DASHED_STROKE
     assert target.detail
 
     dumped = panel.to_dict()
     dumped_names = {s["name"]: s for s in dumped["series"]}
     assert unresolved_name in dumped_names, "unresolved series missing from to_dict() output"
     assert dumped_names[unresolved_name]["presence"] == PRESENCE_UNRESOLVED
+    assert dumped_names[unresolved_name]["style"] == ""
 
     md = panel_block(panel)
     assert unresolved_name in md

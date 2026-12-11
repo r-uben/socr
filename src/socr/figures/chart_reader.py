@@ -468,9 +468,7 @@ def read_chart_page(
             if name in named:
                 continue
             series.append(
-                SeriesReading(
-                    name=name, style=DASHED_STROKE, presence=PRESENCE_UNRESOLVED, detail=detail
-                )
+                SeriesReading(name=name, style="", presence=PRESENCE_UNRESOLVED, detail=detail)
             )
             named.add(name)
         if not any(s.presence == PRESENT for s in series):
