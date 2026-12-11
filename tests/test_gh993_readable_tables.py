@@ -485,3 +485,118 @@ def test_a_pdf_with_no_text_yet_is_counted_unknown(tmp_path: Path) -> None:
     summary = lib.refresh_index(cfg)
     assert summary["tables_unknown_documents"] == 1
     assert summary["tables_recorded_documents"] == 0
+
+
+@pytest.mark.parametrize(
+    "disk_state",
+    [
+        "{not json",
+        "[]",
+        '{"status": "success"}',
+        '{"page_num": 2, "status": "success"}',
+        None,
+    ],
+    ids=["invalid-json", "non-object", "no-winning-output", "page-num-no-winning", "missing"],
+)
+def test_count_from_sidecars_uses_override_when_disk_sidecar_corrupted_or_missing(
+    tmp_path: Path, disk_state: str | None
+) -> None:
+    """GH-1419: ``sidecar_overrides`` supersedes a corrupted or missing disk sidecar for its
+    page, while any other required page without an override still fails closed to ``None``."""
+    doc_dir = _sidecar_doc(tmp_path)
+    p2 = doc_dir / "pages" / "00002.json"
+    if disk_state is None:
+        p2.unlink()
+    else:
+        p2.write_text(disk_state, encoding="utf-8")
+
+    # Premise: without an override for page 2, counts are unknown.
+    assert count_from_sidecars(doc_dir) is None
+
+    demoted_p1 = {
+        "page_num": 1,
+        "status": "warning",
+        "failure_mode": "table_rejected",
+        "winning_output": {"page_num": 1, "text": _TABLE_MD},
+    }
+    # Overriding page 1 leaves corrupted/missing page 2 unrecovered -> still None.
+    assert count_from_sidecars(doc_dir, sidecar_overrides={1: demoted_p1}) is None
+
+    demoted_p2 = {
+        "page_num": 2,
+        "status": "warning",
+        "failure_mode": "table_rejected",
+        "winning_output": {"page_num": 2, "text": _TABLE_MD},
+    }
+    # Overriding page 2 succeeds and reflects the override's demoted status.
+    assert count_from_sidecars(doc_dir, sidecar_overrides={2: demoted_p2}) == TableCounts(
+        shipped_text=2,
+        verified_text=1,
+        unverified_text=0,
+        withheld=0,
+    )
+
+
+def test_count_from_sidecars_accepts_overrides_when_pages_dir_has_no_disk_sidecars(
+    tmp_path: Path,
+) -> None:
+    """GH-1419: when all wanted pages are supplied in ``sidecar_overrides``, an empty ``pages/``
+    directory still yields exact counts."""
+    doc_dir = tmp_path / "d"
+    (doc_dir / "pages").mkdir(parents=True)
+    (doc_dir / "metadata.json").write_text(json.dumps({"status": "completed", "pages": 1}))
+    override = {
+        "page_num": 1,
+        "status": "success",
+        "failure_mode": "none",
+        "winning_output": {"page_num": 1, "text": _TABLE_MD},
+    }
+    assert count_from_sidecars(doc_dir) is None
+    assert count_from_sidecars(doc_dir, sidecar_overrides={1: override}) == TableCounts(
+        shipped_text=1,
+        verified_text=1,
+        unverified_text=0,
+        withheld=0,
+    )
+
+
+def test_count_from_sidecars_fails_closed_on_duplicate_page_claim(tmp_path: Path) -> None:
+    """GH-1419 (Astra P0): two disk sidecars claiming the same required page_num
+    must fail closed (return None) rather than letting the later file overwrite
+    distrust/withheld events from the earlier file."""
+    doc_dir = tmp_path / "d"
+    pages_dir = doc_dir / "pages"
+    pages_dir.mkdir(parents=True)
+    (doc_dir / "metadata.json").write_text(json.dumps({"status": "completed", "pages": 2}))
+    (pages_dir / "00001.json").write_text(
+        json.dumps(
+            {
+                "page_num": 1,
+                "status": "warning",
+                "failure_mode": "table_rejected",
+                "winning_output": {"page_num": 1, "text": ""},
+                "audit_events": [{"kind": "table_withheld_for_unverified_content", "page_num": 1}],
+            }
+        )
+    )
+    (pages_dir / "00002.json").write_text(
+        json.dumps(
+            {
+                "page_num": 2,
+                "status": "success",
+                "failure_mode": "none",
+                "winning_output": {"page_num": 2, "text": _TABLE_MD},
+            }
+        )
+    )
+    (pages_dir / "00003.json").write_text(
+        json.dumps(
+            {
+                "page_num": 1,
+                "status": "success",
+                "failure_mode": "none",
+                "winning_output": {"page_num": 1, "text": _TABLE_MD},
+            }
+        )
+    )
+    assert count_from_sidecars(doc_dir) is None

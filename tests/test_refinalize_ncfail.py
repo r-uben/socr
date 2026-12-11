@@ -2456,3 +2456,69 @@ def test_legacy_missing_pages_count_preserves_not_success_note(tmp_path: Path) -
     meta = json.loads((doc_dir / "metadata.json").read_text(encoding="utf-8"))
     assert meta["status"] == "partial"
     assert meta.get("error") == initial_note
+
+
+def test_ncfail_clears_stale_root_only_tables_when_counts_unknown_and_converges(
+    tmp_path: Path,
+) -> None:
+    """GH-1419 (Fable + Astra): when metadata is otherwise synchronized, page
+    counts are unknown (corrupt sibling sidecar), and stale ``tables`` remains
+    only in the root index entry, ``ncfail`` clears it and a second run converges
+    with zero further changes."""
+    out, doc_dir = _make_run(tmp_path)
+    rdir = _write_readings(tmp_path)
+
+    # Start with a 2-page doc where page 1 is already cleanly synced and page 2's
+    # sidecar is corrupted on disk (so count_from_sidecars returns None).
+    sp1 = next((doc_dir / "pages").glob("*.json"))
+    sc1 = json.loads(sp1.read_text(encoding="utf-8"))
+    sc1["status"] = "success"
+    sc1["audit_passed"] = True
+    sc1["failure_mode"] = "none"
+    sc1["text_coverage"] = "verified_two_reader"
+    sc1["audit_events"] = [{"page_num": 1, "kind": ncfail.NATIVE_COVERAGE_TWO_READER_VERIFIED_KIND}]
+    sc1["verdict"] = {"page_num": 1, "clauses": []}
+    sc1["winning_output"]["status"] = "success"
+    sc1["winning_output"]["audit_passed"] = True
+    sp1.write_text(json.dumps(sc1, indent=2), encoding="utf-8")
+    # Page 2's sidecar is absent on disk while metadata declares pages=2,
+    # so count_from_sidecars returns None.
+
+    # Sync doc metadata (no "tables" key) and put stale "tables" ONLY in root entry.
+    meta = json.loads((doc_dir / "metadata.json").read_text(encoding="utf-8"))
+    meta["pages"] = 2
+    meta["status"] = "partial"
+    meta["pages_succeeded"] = 1
+    meta["pages_failed"] = 0
+    meta["pages_warning"] = 0
+    meta.pop("tables", None)
+    meta.pop("error", None)
+    (doc_dir / "metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+    root = json.loads((out / "metadata.json").read_text(encoding="utf-8"))
+    entry = root["files"][f"{_DOC}.pdf"]
+    entry["pages"] = 2
+    entry["status"] = "partial"
+    entry["pages_succeeded"] = 1
+    entry["pages_failed"] = 0
+    entry["pages_warning"] = 0
+    entry.pop("error", None)
+    entry["tables"] = {
+        "shipped_text": 1,
+        "verified_text": 1,
+        "unverified_text": 0,
+        "withheld": 0,
+    }
+    (out / "metadata.json").write_text(json.dumps(root, indent=2), encoding="utf-8")
+
+    # First apply clears stale root-only tables block.
+    ncfail.refinalize_document(doc_dir, rdir, apply=True)
+    root_after = json.loads((out / "metadata.json").read_text(encoding="utf-8"))
+    assert "tables" not in root_after["files"][f"{_DOC}.pdf"]
+    meta_after = json.loads((doc_dir / "metadata.json").read_text(encoding="utf-8"))
+    assert "tables" not in meta_after
+
+    # Second apply converges cleanly (no further sync needed, exact snapshot unchanged).
+    snap = _snapshot(out)
+    assert ncfail.refinalize_document(doc_dir, rdir, apply=True) == []
+    assert _snapshot(out) == snap
