@@ -743,6 +743,131 @@ def test_refinalize_unshipped_figures_demotes_completed_to_partial_and_recounts_
     assert writes_on_noop == []
 
 
+@pytest.mark.parametrize(
+    "p2_state",
+    ['{"page_num": 2, "status": "success"}', None],
+    ids=["corrupt-no-winning-output", "missing-sidecar"],
+)
+def test_refinalize_unshipped_figures_drops_stale_tables_when_recount_unknown(
+    tmp_path: Path, p2_state: str | None
+) -> None:
+    """GH-1419: when ``refinalize_unshipped_figures.refinalize_document`` demotes a table page
+    and another page's sidecar is corrupted or missing (so ``count_from_sidecars`` returns
+    ``None``), stale ``tables.verified_text >= 1`` must NOT survive in either doc
+    ``metadata.json`` or root ``metadata.json``."""
+    from test_gh1187_unshipped_figure_pages import _CAPTION, _PROSE, _pdf_with_a_figure, _run_dir
+
+    from socr import library as lib
+    from socr.refinalize import unshipped_figures as tool
+
+    pdf = _pdf_with_a_figure(tmp_path / "paper.pdf", draw_figure=False)
+    table = "| A | B |\n| --- | --- |\n| 1 | 2 |"
+    body = f"{_CAPTION}\n\n{table}\n\n{_PROSE}"
+    out, doc_dir = _run_dir(tmp_path, pdf, body)
+
+    # Declare a 2-page document where page 2's sidecar is corrupted or missing on disk,
+    # while both doc and root metadata carry stale tables.verified_text == 1.
+    if p2_state is not None:
+        (doc_dir / "pages" / "00002.json").write_text(p2_state, encoding="utf-8")
+
+    stale_tables = {"shipped_text": 1, "verified_text": 1, "unverified_text": 0, "withheld": 0}
+    meta_path = doc_dir / "metadata.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["pages"] = 2
+    meta["status"] = "completed"
+    meta["tables"] = dict(stale_tables)
+    meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+    root_path = out / "metadata.json"
+    root = {
+        "files": {
+            meta["key"]: {
+                "status": "completed",
+                "output_path": str(doc_dir / f"{pdf.stem}.md"),
+                "tables": dict(stale_tables),
+            }
+        }
+    }
+    root_path.write_text(json.dumps(root, indent=2), encoding="utf-8")
+
+    changes = tool.refinalize_document(doc_dir, pdf_dir=tmp_path)
+    assert len(changes) == 1
+
+    meta_after = json.loads(meta_path.read_text(encoding="utf-8"))
+    root_after = json.loads(root_path.read_text(encoding="utf-8"))
+    root_entry = root_after["files"][meta["key"]]
+
+    assert meta_after["status"] == "partial"
+    assert root_entry["status"] == "partial"
+    assert "tables" not in meta_after, f"stale tables kept in doc metadata: {meta_after}"
+    assert "tables" not in root_entry, f"stale tables kept in root metadata: {root_entry}"
+    assert lib.doc_tables(doc_dir) is None
+
+    # Idempotent rerun leaves metadata untouched and keeps unknown tables absent.
+    assert tool.refinalize_document(doc_dir, pdf_dir=tmp_path) == []
+
+
+def test_recount_tables_uses_override_for_corrupt_disk_sidecar_and_updates_both_indexes(
+    tmp_path: Path,
+) -> None:
+    """GH-1419: when the corrupted/missing disk sidecar IS the page in ``sidecar_overrides``,
+    ``recount_tables`` uses the override via ``count_from_sidecars`` and updates both doc
+    ``metadata.json`` and root ``metadata.json``."""
+    from socr.refinalize import recount_tables
+
+    out = tmp_path / "out"
+    doc_dir = out / "paper"
+    (doc_dir / "pages").mkdir(parents=True)
+    table_md = "| A | B |\n| --- | --- |\n| 1 | 2 |"
+    (doc_dir / "pages" / "00001.json").write_text(
+        json.dumps(
+            {
+                "page_num": 1,
+                "status": "success",
+                "failure_mode": "none",
+                "winning_output": {"page_num": 1, "text": table_md},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (doc_dir / "pages" / "00002.json").write_text("{not json", encoding="utf-8")
+
+    stale_tables = {"shipped_text": 2, "verified_text": 2, "unverified_text": 0, "withheld": 0}
+    meta_path = doc_dir / "metadata.json"
+    meta = {
+        "key": "paper.pdf",
+        "pages": 2,
+        "status": "completed",
+        "tables": dict(stale_tables),
+    }
+    meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+    root_path = out / "metadata.json"
+    root = {
+        "files": {
+            "paper.pdf": {
+                "status": "completed",
+                "tables": dict(stale_tables),
+            }
+        }
+    }
+    root_path.write_text(json.dumps(root, indent=2), encoding="utf-8")
+
+    demoted_p2 = {
+        "page_num": 2,
+        "status": "warning",
+        "failure_mode": "table_rejected",
+        "winning_output": {"page_num": 2, "text": table_md},
+    }
+    recount_tables(doc_dir, meta_path, meta, sidecar_overrides={2: demoted_p2})
+
+    expected = {"shipped_text": 2, "verified_text": 1, "unverified_text": 0, "withheld": 0}
+    assert json.loads(meta_path.read_text(encoding="utf-8"))["tables"] == expected
+    assert json.loads(root_path.read_text(encoding="utf-8"))["files"]["paper.pdf"]["tables"] == (
+        expected
+    )
+
+
 def test_refinalize_boilerplate_preserves_unrelated_md_and_does_not_recreate_doc_md_on_reocr(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

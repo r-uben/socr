@@ -1508,16 +1508,17 @@ def _metadata_needs_sync(doc_dir: Path, meta: dict, loaded: list[tuple[Path, dic
         )
         if any(entry.get(k) != v for k, v in expected_entry_summary.items()):
             return True
-    if "tables" in meta:
+    if "tables" in meta or (isinstance(entry, dict) and "tables" in entry):
         from socr.core.table_counts import count_from_sidecars
 
         counts = count_from_sidecars(doc_dir)
-        if counts is not None:
-            expected_tables = counts.to_dict()
-            if meta.get("tables") != expected_tables:
-                return True
-            if isinstance(entry, dict) and "tables" in entry and entry["tables"] != expected_tables:
-                return True
+        if counts is None:
+            return True
+        expected_tables = counts.to_dict()
+        if "tables" in meta and meta.get("tables") != expected_tables:
+            return True
+        if isinstance(entry, dict) and "tables" in entry and entry["tables"] != expected_tables:
+            return True
     return False
 
 

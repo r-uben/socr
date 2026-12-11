@@ -192,6 +192,15 @@ def _read_json(path: Path):
         return None
 
 
+def _sidecar_file_page_num(sidecar: Path) -> int | None:
+    """1-based page number parsed from a canonical ``NNNNN.json`` stem, or ``None``."""
+    stem = sidecar.stem
+    if not (stem.isascii() and stem.isdigit()):
+        return None
+    num = int(stem)
+    return num if num >= 1 else None
+
+
 def count_from_sidecars(
     doc_dir: Path,
     *,
@@ -207,11 +216,13 @@ def count_from_sidecars(
 
     ``sidecar_overrides`` maps 1-based page numbers to updated in-memory sidecar dicts
     so refinalizers can recount tables BEFORE writing sidecars last (keeping sidecars as
-    the crash-safe commit point).
+    the crash-safe commit point). An override supersedes the corresponding page's on-disk
+    sidecar even when that on-disk sidecar is missing or corrupted.
     """
     pages_dir = Path(doc_dir) / "pages"
     sidecars = page_sidecar_paths(pages_dir) if pages_dir.is_dir() else []
-    if not sidecars:
+    overrides = sidecar_overrides or {}
+    if not sidecars and not overrides:
         return None
     # The document's recorded page set. Reprocessing does not delete sidecars of pages
     # that are gone, so the glob alone can include strangers; and a recorded page with no
@@ -237,26 +248,51 @@ def count_from_sidecars(
                     trust_pages[int(num)] = list((rec or {}).get("reasons") or ["unspecified"])
                 except (TypeError, ValueError, AttributeError):
                     trust_known = False
-    per_page: list[TableCounts] = []
-    seen: set[int] = set()
+    page_records: dict[int, dict] = {}
+    for num, rec in overrides.items():
+        if num in wanted:
+            if not isinstance(rec, dict):
+                return None
+            page_records[num] = rec
+
     for sidecar in sidecars:
+        file_num = _sidecar_file_page_num(sidecar)
+        if file_num is not None and file_num in overrides:
+            # Apply the in-memory override before reading/failing on the disk sidecar.
+            continue
         rec = _read_json(sidecar)
-        win = rec.get("winning_output") if isinstance(rec, dict) else None
+        if not isinstance(rec, dict):
+            return None
+        win = rec.get("winning_output")
+        try:
+            raw_num = (
+                rec.get("page_num") or (win.get("page_num") if isinstance(win, dict) else None) or 0
+            )
+            num = int(raw_num)
+        except (TypeError, ValueError):
+            return None
+        if num in overrides:
+            continue
+        if num not in wanted:
+            continue
         if not isinstance(win, dict):
             # A skipped page would make every total a partial sum that reads as complete.
             return None
-        try:
-            num = int(rec.get("page_num") or win.get("page_num") or 0)
-        except (TypeError, ValueError):
+        if num in page_records:
+            # Duplicate disk sidecar claiming the same required page without an override:
+            # fail closed rather than letting a later file overwrite earlier distrust events.
             return None
-        if num not in wanted:
-            continue
-        if sidecar_overrides and num in sidecar_overrides:
-            rec = sidecar_overrides[num]
-            win = rec.get("winning_output") if isinstance(rec, dict) else None
-            if not isinstance(win, dict):
-                return None
-        seen.add(num)
+        page_records[num] = rec
+
+    if set(page_records) != wanted:
+        return None
+
+    per_page: list[TableCounts] = []
+    for num in sorted(wanted):
+        rec = page_records[num]
+        win = rec.get("winning_output")
+        if not isinstance(win, dict):
+            return None
         raw_events = rec.get("audit_events")
         if raw_events is None:
             raw_events = []  # absent or null: a legacy sidecar with no events
@@ -278,8 +314,6 @@ def count_from_sidecars(
                 withheld_events=withheld_events,
             )
         )
-    if seen != wanted:
-        return None
     total = sum_counts(per_page)
     if not trust_known:
         total = replace(total, verified_text=None, unverified_text=None)

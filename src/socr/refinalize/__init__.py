@@ -42,22 +42,33 @@ def recount_tables(
     sidecar_overrides: dict[int, dict] | None = None,
 ) -> None:
     """Recompute ``metadata.json``'s ``tables`` block from the sidecars as they now are,
-    in both the document record and the run's root index."""
+    in both the document record and the run's root index.
+
+    When ``count_from_sidecars`` returns ``None`` (counts unknown), fail closed by
+    removing ``tables`` from both records rather than keeping stale counts.
+    """
     from socr.core.table_counts import count_from_sidecars
 
-    if "tables" not in meta:
+    root_path = doc_dir.parent / "metadata.json"
+    root = read_json(root_path) if root_path.is_file() else None
+    entry = (root.get("files") or {}).get(meta.get("key")) if isinstance(root, dict) else None
+    has_meta_tables = "tables" in meta
+    has_entry_tables = isinstance(entry, dict) and "tables" in entry
+    if not has_meta_tables and not has_entry_tables:
         return
     counts = count_from_sidecars(doc_dir, sidecar_overrides=sidecar_overrides)
     if counts is None:
+        if has_meta_tables:
+            meta.pop("tables", None)
+            write_json(meta_path, meta)
+        if has_entry_tables:
+            entry.pop("tables", None)
+            write_json(root_path, root)
         return
     tables = counts.to_dict()
-    if meta.get("tables") != tables:
+    if has_meta_tables and meta.get("tables") != tables:
         meta["tables"] = tables
         write_json(meta_path, meta)
-    root_path = doc_dir.parent / "metadata.json"
-    if root_path.is_file():
-        root = read_json(root_path)
-        entry = (root.get("files") or {}).get(meta.get("key"))
-        if isinstance(entry, dict) and "tables" in entry and entry["tables"] != tables:
-            entry["tables"] = tables
-            write_json(root_path, root)
+    if has_entry_tables and entry["tables"] != tables:
+        entry["tables"] = tables
+        write_json(root_path, root)
