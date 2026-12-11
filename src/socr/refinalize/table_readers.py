@@ -425,18 +425,10 @@ def _find_dissenting_readers(
 
     dissents: list[dict[str, Any]] = []
     dissent_norms: list[tuple[str, str]] = []
-    has_third_independent_agree = False
     for key, cand_norm, cand_model in sorted(candidates, key=lambda item: item[0]):
         fwd = compare_readings(ship_norm, cand_norm, chart_picture=False)
         bwd = compare_readings(cand_norm, ship_norm, chart_picture=False)
         if fwd.outcome is Agreement.AGREE and bwd.outcome is Agreement.AGREE:
-            if (
-                pair_models
-                and len(pair_models) == 2
-                and _models_independent(cand_model, pair_models[0])
-                and _models_independent(cand_model, pair_models[1])
-            ):
-                has_third_independent_agree = True
             continue
         if Agreement.DISAGREE in (fwd.outcome, bwd.outcome):
             outcome = Agreement.DISAGREE.value
@@ -467,7 +459,10 @@ def _find_dissenting_readers(
                 "reason": f"dropped table(s): found {n_tables} < {max(1, min_tables)}",
             }
         )
-    if not dissents and not has_third_independent_agree:
+    # GH-1445: Deterministic separator-conflict evidence (same-column dot-decimal
+    # peer or on-disk dot-vs-comma swap) is page evidence, not a reader vote:
+    # run it even when a 3rd small VLM agrees (p00015).
+    if not dissents:
         sep_reason = _separator_ambiguity_reason(ship_norm, existing_text=existing_text)
         if sep_reason:
             dissents.append(

@@ -3404,8 +3404,10 @@ def test_gh1445_two_reader_decimal_separator_ambiguity_stays_warning_until_third
     assert res_swap[0].dissenting_count == 1
     assert json.loads((d_swap / "tables_trust.json").read_text())["untrusted_pages"] == [1]
 
-    # 3. Positive control A: when 3 independent readers (ocria + lighton + paddleocr) agree,
-    #    even with comma/dot peers, the page promotes to SUCCESS and clears tables_trust.json.
+    # 3. GH-1445 (gitty #1 / p00015): even when all 3 independent small VLMs
+    #    (ocria + lighton + paddleocr) agree on 9,399 next to dot-decimal peers
+    #    9.40 / 8.125, the deterministic page signal keeps the page at WARNING
+    #    and tables_trust.json unresolved rather than letting a 3rd reader override it.
     d_3rd = _make_finished_doc(
         tmp_path / "out_pos_3rd",
         "fed-gh1445-pos-3rd",
@@ -3446,10 +3448,10 @@ def test_gh1445_two_reader_decimal_separator_ambiguity_stays_warning_until_third
     res_3rd = refinalize_document(d_3rd, r_3rd, apply=True)
     assert len(res_3rd) == 1
     assert res_3rd[0].outcome == "verified"
-    assert res_3rd[0].after_status == "success"
-    assert res_3rd[0].dissenting_count == 0
-    assert json.loads((d_3rd / "tables_trust.json").read_text())["untrusted_pages"] == []
-    assert json.loads((d_3rd / "metadata.json").read_text())["status"] == "completed"
+    assert res_3rd[0].after_status == "warning"
+    assert res_3rd[0].dissenting_count == 1
+    assert json.loads((d_3rd / "tables_trust.json").read_text())["untrusted_pages"] == [1]
+    assert json.loads((d_3rd / "metadata.json").read_text())["status"] == "partial"
 
     # 4. Positive control B: clean 2-reader agreement with consistent dot decimals (9.399),
     #    distinct US-thousands count column (1,234 / 2,345) + Share % (12.5 / 23.4), or
@@ -3579,4 +3581,5 @@ def test_gh1445_separator_guard_pair_models_none_and_html_tables() -> None:
         pair_models=("llamaindex/OCRia-1", "lightonai/LightOnOCR-2-1B"),
     )
     assert contested_pair is False
-    assert dissents_pair == ()
+    assert len(dissents_pair) == 1
+    assert dissents_pair[0]["reader"] == "separator_guard"
