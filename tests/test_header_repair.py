@@ -191,6 +191,9 @@ class TestRepairCollapsedHeader:
         assert repaired[1] == ["Euro1", "1", "2", "16", "49", "23", "8", "1"]
 
     def test_three_line_split_range_header_real_geometry(self):
+        """Cleaned-up CE p.3 geometry (without subtitle row) still repairs;
+        see ``test_does_not_drop_unaccounted_subtitle_row_between_header_and_data``
+        for the full CE p.3 subtitle shape, which now abstains (GH-1455)."""
         page = _make_exchange_rate_table_page()
         words = page.get_text("words")
         from socr.tables.reconcile import find_table_blocks
@@ -360,19 +363,20 @@ class TestRepairCollapsedHeader:
         assert count == 0
         assert out == reused_md
 
-        # Single shared token ("to" appears in multiple native header columns) in col 0
-        # must also abstain (one token occurrence cannot represent a multi-column wrap).
-        single_shared_md = _md_table(
-            ["Currency", "-23% to -14% to -5% to +5% to +14% to +23% or more", "Side"],
-            [
-                ["to", "", ""],
-                ["Euro1", "1", "2", "16", "49", "23", "8", "1"],
-                ["Yen1", "0", "3", "15", "40", "29", "9", "4"],
-            ],
-        )
-        out_shared, count_shared = repair_table_headers_on_page(page, single_shared_md)
-        assert count_shared == 0
-        assert out_shared == single_shared_md
+        # Single shared token ("to") or repeated shared token ("to to") in col 0
+        # must also abstain (neither represents two distinct column headers).
+        for prefix_cell in ("to", "to to"):
+            shared_md = _md_table(
+                ["Currency", "-23% to -14% to -5% to +5% to +14% to +23% or more", "Side"],
+                [
+                    [prefix_cell, "", ""],
+                    ["Euro1", "1", "2", "16", "49", "23", "8", "1"],
+                    ["Yen1", "0", "3", "15", "40", "29", "9", "4"],
+                ],
+            )
+            out_shared, count_shared = repair_table_headers_on_page(page, shared_md)
+            assert count_shared == 0
+            assert out_shared == shared_md
 
     def test_declines_when_middle_header_lane_unrecoverable(self):
         """Faithfulness guard: do not emit blank-filled headers."""

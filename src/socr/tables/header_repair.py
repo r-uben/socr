@@ -1308,11 +1308,10 @@ def _header_prefix_accounted_for(
             )
             if not same_col:
                 # A single-cell collapsed continuation must contain at least two
-                # distinct token occurrences assignable to two different native
-                # header columns (e.g. a single shared token like "Total" or "to"
-                # alone never qualifies even if multiple columns contain it).
+                # DISTINCT tokens assignable to two different native header columns
+                # (a single shared token like "to" or repeated "to to" never qualifies).
                 has_two_col_tokens = len(toks) >= 2 and any(
-                    j1 != j2
+                    j1 != j2 and t1 != t2
                     for i1, t1 in enumerate(toks)
                     for j1, cc1 in enumerate(col_counts)
                     if t1 in cc1
