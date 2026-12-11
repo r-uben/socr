@@ -1341,6 +1341,7 @@ def _per_block_corroboration_evidence(
         out[blk_sha] = {
             "bound": rc.bound,
             "total": rc.total,
+            "clears": rc.clears,
             "extra_numbers": list(rc.extra_numbers),
             "skipped_native_rows": rc.skipped_native_rows,
             "unbound_rows": list(rc.unbound_rows[0]) if rc.unbound_rows else [],
@@ -1684,6 +1685,12 @@ def _reconcile_saved_body_corroboration(
             extra_numbers = list(entry.get("extra_numbers") or ())
             skipped_native_rows = int(entry.get("skipped_native_rows") or 0)
             unbound_rows = [list(entry.get("unbound_rows") or ())]
+            if "clears" in entry:
+                subset_clears = entry["clears"]
+                subset_joint_measured = True
+            else:
+                subset_clears = None
+                subset_joint_measured = False
         elif admissible_words:
             from socr.tables.row_corroboration import corroborate_rows
 
@@ -1755,11 +1762,11 @@ def _reconcile_saved_body_corroboration(
             ev_data["provider_id"] = src["provider_id"]
             ev_data["provider_model"] = src["provider_model"]
             ev_data["provider_backend"] = src["provider_backend"]
-        if "clears" in src_ev_data:
+        if "clears" in src_ev_data or subset_clears is not None:
             ev_data["clears"] = subset_clears
         if "edited_saved_body" in src_ev_data:
             ev_data["edited_saved_body"] = src_ev_data["edited_saved_body"]
-        if "joint_measured" in src_ev_data:
+        if "joint_measured" in src_ev_data or subset_joint_measured is not None:
             ev_data["joint_measured"] = subset_joint_measured
         return {
             **src,
@@ -1828,15 +1835,62 @@ def _reconcile_saved_body_corroboration(
         else None
     )
     page_obj = (getattr(state, "pages", None) or {}).get(page_num)
+    page_admissible_words = (
+        getattr(page_obj, "native_words", None)
+        if (page_obj is not None and layer_is_admissible_evidence(page_obj))
+        else None
+    )
+    bboxes = getattr(page_obj, "detected_table_bboxes", None) or ()
+    live_region = _union_bbox(bboxes) if bboxes else None
+
+    def _measured_clean_block_digests(text: str) -> set[str]:
+        """GH-1473: return table block digests from *text* when every block passes
+        ``structure_check`` and the attempt's tables jointly clear live row
+        corroboration against admissible ``native_words`` using the same
+        ``REGION_COVERAGE_MIN_SHARE`` bbox-to-page fallback the producer uses.
+        Without admissible words, returns empty (fail closed)."""
+        if not page_admissible_words or not text:
+            return set()
+        from socr.tables.reconcile import find_table_blocks
+        from socr.tables.row_corroboration import corroborate_rows
+        from socr.tables.structure_check import check_markdown, structural_gate_fires
+
+        blocks = find_table_blocks(text)
+        if not blocks:
+            return set()
+        lines = text.splitlines()
+        blk_mds: list[str] = []
+        digests: set[str] = set()
+        for blk in blocks:
+            blk_md = "\n".join(
+                line.replace("<!-- row unverified -->", "").rstrip()
+                for line in lines[blk.start : blk.end + 1]
+            )
+            if structural_gate_fires(check_markdown(blk_md)):
+                return set()
+            blk_mds.append(blk_md)
+            digests.add(hashlib.sha256(blk_md.encode("utf-8")).hexdigest()[:24])
+        joint_md = "\n\n".join(blk_mds)
+        rc = corroborate_rows(page_admissible_words, joint_md, live_region)
+        if (
+            live_region is not None
+            and rc.total > 0
+            and (rc.native_numeric_rows / rc.total) < REGION_COVERAGE_MIN_SHARE
+        ):
+            rc = corroborate_rows(page_admissible_words, joint_md, None)
+        return digests if rc.clears is True else set()
+
     clean_selected_blocks = set(selected_blocks) if selected_src is None else set()
-    clean_candidate_blocks = set(clean_selected_blocks)
+    clean_candidate_blocks = (
+        _measured_clean_block_digests(selected_text) if selected_src is None else set()
+    )
     for att in getattr(page_obj, "attempts", None) or ():
         if (
             getattr(att, "audit_passed", False)
             and getattr(att, "table_corroboration", None) is None
         ):
             clean_candidate_blocks.update(
-                _corroborated_table_block_digests(getattr(att, "text", "") or "")
+                _measured_clean_block_digests(getattr(att, "text", "") or "")
             )
 
     block_matches: list[dict | None] = []
