@@ -3110,3 +3110,473 @@ def test_finish_reason_allowlist_fails_closed_on_non_stop_values(tmp_path: Path)
             rec["finish_reason"] = good_fr
         p.write_text(json.dumps(rec), encoding="utf-8")
         assert refinalize_document(doc_dir, r, apply=False)[0].outcome == "verified", repr(good_fr)
+
+
+def test_gh1445_two_reader_decimal_separator_ambiguity_stays_warning_until_third_reader(
+    tmp_path: Path, capsys
+) -> None:
+    """#1445: two readers agreeing on a comma-misread ``9,399`` (off by 1000x) with no
+    3rd independent agreeing reader must NOT ship as ``success`` or clear ``tables_trust.json``
+    when dot-decimal peers or existing ``9.399`` disagree on separator semantics."""
+    withheld_page_text = (
+        "[page 1 failed: unverifiable table — see image]\n\n"
+        "![Failed table page 1](figures/failed_table_p1.png)"
+    )
+    comma_vs_dot_peers = (
+        "| Series | Rate |\n| --- | --- |\n| Alpha | 9.40 |\n| Beta | 8.125 |\n| Gamma | 9,399 |"
+    )
+    comma_vs_dot_html = (
+        "<table>"
+        "<tr><th>Series</th><th>Rate</th></tr>"
+        "<tr><td>Alpha</td><td>9.40</td></tr>"
+        "<tr><td>Beta</td><td>8.125</td></tr>"
+        "<tr><td>Gamma</td><td>9,399</td></tr>"
+        "</table>"
+    )
+
+    # 1. Withheld page: ocria + lighton agree on "9,399" alongside 9.40 / 8.125, while the
+    #    3rd independent reader is missing, truncated (finish_reason="length"), or only a
+    #    same-family reader (qwen3vl sharing Qwen with ocria) -> stays WARNING + unresolved.
+    for variant in ("missing_3rd", "truncated_3rd", "same_family_qwen_3rd"):
+        doc_name = f"fed-gh1445-{variant}"
+        out_root = tmp_path / f"out_{variant}"
+        doc_dir = _make_finished_doc(
+            out_root,
+            doc_name,
+            page_text=withheld_page_text,
+            status="error",
+            failure_mode="table_withheld",
+            clauses=[
+                {
+                    "check": "table_structure",
+                    "result": "FAIL",
+                    "scope": "table",
+                    "reason": "withheld",
+                }
+            ],
+            audit_events=[
+                {"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}}
+            ],
+            trust_reasons=["table_ladder_withheld"],
+        )
+        readings = tmp_path / f"r_{variant}"
+        _write_reading(
+            readings,
+            "out_ocria",
+            doc_name,
+            1,
+            text=comma_vs_dot_html,
+            model="llamaindex/OCRia-1",
+        )
+        _write_reading(
+            readings,
+            "out_lighton",
+            doc_name,
+            1,
+            text=comma_vs_dot_peers,
+            model="lightonai/LightOnOCR-2-1B",
+        )
+        if variant == "truncated_3rd":
+            _write_reading(
+                readings,
+                "out_paddleocr",
+                doc_name,
+                1,
+                text=comma_vs_dot_peers,
+                model="PaddlePaddle/PaddleOCR-VL-1.8",
+                finish_reason="length",
+            )
+        elif variant == "same_family_qwen_3rd":
+            _write_reading(
+                readings,
+                "out_qwen3vl",
+                doc_name,
+                1,
+                text=comma_vs_dot_peers,
+                model="Qwen/Qwen3-VL-30B-A3B-Instruct",
+            )
+
+        rc = main([str(out_root), "--readings-dir", str(readings), "--apply"])
+        assert rc == 0, variant
+        cli_out = capsys.readouterr().out
+        assert "with dissenting reader(s) (marked warning): 1" in cli_out, variant
+        assert "status error -> success" not in cli_out, variant
+
+        sc = json.loads((doc_dir / "pages" / "00001.json").read_text(encoding="utf-8"))
+        assert sc["status"] == "warning", variant
+        assert sc["audit_passed"] is False, variant
+        assert sc["failure_mode"] == "second_reader_unusable", variant
+        assert sc["table_ladder_disposition"] == "table_unverified", variant
+        assert sc["disposition"]["primary_reason"] == "two_reader_table_verified_with_dissent"
+        assert any(
+            c.get("check") == "second_reader_numbers" and c.get("result") == "UNKNOWN"
+            for c in sc["verdict"]["clauses"]
+        ), variant
+
+        frag = (doc_dir / "pages" / "00001.md").read_text(encoding="utf-8")
+        assert "second_reader_numbers=UNKNOWN" in frag, variant
+        assert "figures/failed_table_p1.png" in frag, variant
+
+        trust = json.loads((doc_dir / "tables_trust.json").read_text(encoding="utf-8"))
+        assert trust["untrusted_pages"] == [1], variant
+        assert trust["resolved_by_escalation"] == [], variant
+
+        meta = json.loads((doc_dir / "metadata.json").read_text(encoding="utf-8"))
+        assert meta["status"] != "completed", variant
+        assert meta["tables"]["verified_text"] == 0, variant
+
+    # 2. Unverified page where existing native text on disk has "9.399" (no vision identity)
+    #    and only two readers agree on "9,399" (even without other dot-decimal peers) ->
+    #    stays WARNING and keeps tables_trust.json unresolved.
+    native_existing_md = (
+        "> [page 1 unchecked: source_evidence=UNKNOWN; scope=table:1; reason=unverified]\n\n"
+        "| Series | Rate |\n"
+        "| --- | --- |\n"
+        "| Gamma | 9.399 |"
+    )
+    pair_comma_only = "| Series | Rate |\n| --- | --- |\n| Gamma | 9,399 |"
+    d_native = _make_finished_doc(
+        tmp_path / "out_native_conflict",
+        "fed-gh1445-native-conflict",
+        page_text=native_existing_md,
+        status="warning",
+        failure_mode="table_unverified",
+        clauses=[
+            {
+                "check": "source_evidence",
+                "result": "UNKNOWN",
+                "scope": "table:1",
+                "reason": "unverified",
+            }
+        ],
+        audit_events=[
+            {"page_num": 1, "kind": "table_ladder_unverified", "data": {"table_id": "t0"}}
+        ],
+        trust_reasons=["table_ladder_unverified"],
+        tables_meta={"shipped_text": 1, "verified_text": 0, "unverified_text": 1, "withheld": 0},
+        engine="native",
+    )
+    r_native = tmp_path / "r_native_conflict"
+    _write_reading(
+        r_native,
+        "out_ocria",
+        "fed-gh1445-native-conflict",
+        1,
+        text=pair_comma_only,
+        model="llamaindex/OCRia-1",
+    )
+    _write_reading(
+        r_native,
+        "out_lighton",
+        "fed-gh1445-native-conflict",
+        1,
+        text=pair_comma_only,
+        model="lightonai/LightOnOCR-2-1B",
+    )
+    res_native = refinalize_document(d_native, r_native, apply=True)
+    assert len(res_native) == 1
+    assert res_native[0].outcome == "verified"
+    assert res_native[0].after_status == "warning"
+    sc_native = json.loads((d_native / "pages" / "00001.json").read_text(encoding="utf-8"))
+    assert sc_native["status"] == "warning"
+    assert sc_native["failure_mode"] == "second_reader_unusable"
+    assert any(
+        c.get("check") == "second_reader_numbers" and c.get("result") == "UNKNOWN"
+        for c in sc_native["verdict"]["clauses"]
+    )
+    trust_native = json.loads((d_native / "tables_trust.json").read_text(encoding="utf-8"))
+    assert trust_native["untrusted_pages"] == [1]
+
+    # 2b. Fable P0 #A: running --apply a SECOND time on the same document (whose text on
+    #     disk now has "9,399" and second_reader_numbers=UNKNOWN) must be idempotent and
+    #     must NOT flip status to success or clear tables_trust.json.
+    snap_before_reapply = _snapshot_tree(d_native)
+    res_native_2 = refinalize_document(d_native, r_native, apply=True)
+    assert res_native_2 == []
+    assert _snapshot_tree(d_native) == snap_before_reapply
+    sc_native_2 = json.loads((d_native / "pages" / "00001.json").read_text(encoding="utf-8"))
+    assert sc_native_2["status"] == "warning"
+    assert sc_native_2["audit_passed"] is False
+    assert any(
+        c.get("check") == "second_reader_numbers" and c.get("result") == "UNKNOWN"
+        for c in sc_native_2["verdict"]["clauses"]
+    )
+    trust_native_2 = json.loads((d_native / "tables_trust.json").read_text(encoding="utf-8"))
+    assert trust_native_2["untrusted_pages"] == [1]
+
+    # 2c. Astra P0 #1: a 1,234.56 token in the same column must NOT exempt 9,399 from
+    #     same-column dot-decimal peers (9.40) -> stays WARNING / unresolved.
+    us_thousands_plus_decimal = (
+        "| Series | Value |\n"
+        "| --- | --- |\n"
+        "| Total | 1,234.56 |\n"
+        "| Alpha | 9.40 |\n"
+        "| Gamma | 9,399 |"
+    )
+    d_us_mix = _make_finished_doc(
+        tmp_path / "out_us_mix",
+        "fed-gh1445-us-mix",
+        page_text=withheld_page_text,
+        status="error",
+        failure_mode="table_withheld",
+        clauses=[],
+        audit_events=[{"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}}],
+        trust_reasons=["table_ladder_withheld"],
+    )
+    r_us_mix = tmp_path / "r_us_mix"
+    _write_reading(
+        r_us_mix,
+        "out_ocria",
+        "fed-gh1445-us-mix",
+        1,
+        text=us_thousands_plus_decimal,
+        model="llamaindex/OCRia-1",
+    )
+    _write_reading(
+        r_us_mix,
+        "out_lighton",
+        "fed-gh1445-us-mix",
+        1,
+        text=us_thousands_plus_decimal,
+        model="lightonai/LightOnOCR-2-1B",
+    )
+    res_us_mix = refinalize_document(d_us_mix, r_us_mix, apply=True)
+    assert len(res_us_mix) == 1
+    assert res_us_mix[0].after_status == "warning"
+    assert res_us_mix[0].dissenting_count == 1
+    assert json.loads((d_us_mix / "tables_trust.json").read_text())["untrusted_pages"] == [1]
+
+    # 2d. Astra P0 #2: two single-value tables swapping 9.399 and 9,399 have identical
+    #     page-wide token counts; per-cell comparison must catch the swap -> WARNING.
+    swap_existing_md = (
+        "> [page 1 unchecked: source_evidence=UNKNOWN; scope=table:1; reason=unverified]\n\n"
+        "| Series | Rate |\n"
+        "| --- | --- |\n"
+        "| Alpha | 9.399 |\n\n"
+        "| Series | Households |\n"
+        "| --- | --- |\n"
+        "| Beta | 9,399 |"
+    )
+    swap_pair_md = (
+        "| Series | Rate |\n"
+        "| --- | --- |\n"
+        "| Alpha | 9,399 |\n\n"
+        "| Series | Households |\n"
+        "| --- | --- |\n"
+        "| Beta | 9.399 |"
+    )
+    d_swap = _make_finished_doc(
+        tmp_path / "out_swap",
+        "fed-gh1445-swap",
+        page_text=swap_existing_md,
+        status="warning",
+        failure_mode="table_unverified",
+        clauses=[
+            {
+                "check": "source_evidence",
+                "result": "UNKNOWN",
+                "scope": "table:1",
+                "reason": "unverified",
+            }
+        ],
+        audit_events=[
+            {"page_num": 1, "kind": "table_ladder_unverified", "data": {"table_id": "t0"}}
+        ],
+        trust_reasons=["table_ladder_unverified"],
+        tables_meta={"shipped_text": 2, "verified_text": 0, "unverified_text": 2, "withheld": 0},
+        engine="native",
+    )
+    r_swap = tmp_path / "r_swap"
+    _write_reading(
+        r_swap, "out_ocria", "fed-gh1445-swap", 1, text=swap_pair_md, model="llamaindex/OCRia-1"
+    )
+    _write_reading(
+        r_swap,
+        "out_lighton",
+        "fed-gh1445-swap",
+        1,
+        text=swap_pair_md,
+        model="lightonai/LightOnOCR-2-1B",
+    )
+    res_swap = refinalize_document(d_swap, r_swap, apply=True)
+    assert len(res_swap) == 1
+    assert res_swap[0].after_status == "warning"
+    assert res_swap[0].dissenting_count == 1
+    assert json.loads((d_swap / "tables_trust.json").read_text())["untrusted_pages"] == [1]
+
+    # 3. Positive control A: when 3 independent readers (ocria + lighton + paddleocr) agree,
+    #    even with comma/dot peers, the page promotes to SUCCESS and clears tables_trust.json.
+    d_3rd = _make_finished_doc(
+        tmp_path / "out_pos_3rd",
+        "fed-gh1445-pos-3rd",
+        page_text=withheld_page_text,
+        status="error",
+        failure_mode="table_withheld",
+        clauses=[
+            {"check": "table_structure", "result": "FAIL", "scope": "table", "reason": "withheld"}
+        ],
+        audit_events=[{"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}}],
+        trust_reasons=["table_ladder_withheld"],
+    )
+    r_3rd = tmp_path / "r_pos_3rd"
+    _write_reading(
+        r_3rd,
+        "out_ocria",
+        "fed-gh1445-pos-3rd",
+        1,
+        text=comma_vs_dot_html,
+        model="llamaindex/OCRia-1",
+    )
+    _write_reading(
+        r_3rd,
+        "out_lighton",
+        "fed-gh1445-pos-3rd",
+        1,
+        text=comma_vs_dot_peers,
+        model="lightonai/LightOnOCR-2-1B",
+    )
+    _write_reading(
+        r_3rd,
+        "out_paddleocr",
+        "fed-gh1445-pos-3rd",
+        1,
+        text=comma_vs_dot_peers,
+        model="PaddlePaddle/PaddleOCR-VL-1.8",
+    )
+    res_3rd = refinalize_document(d_3rd, r_3rd, apply=True)
+    assert len(res_3rd) == 1
+    assert res_3rd[0].outcome == "verified"
+    assert res_3rd[0].after_status == "success"
+    assert res_3rd[0].dissenting_count == 0
+    assert json.loads((d_3rd / "tables_trust.json").read_text())["untrusted_pages"] == []
+    assert json.loads((d_3rd / "metadata.json").read_text())["status"] == "completed"
+
+    # 4. Positive control B: clean 2-reader agreement with consistent dot decimals (9.399),
+    #    distinct US-thousands count column (1,234 / 2,345) + Share % (12.5 / 23.4), or
+    #    unrelated 3-digit dot-decimal column (Share % = 12.500 / 23.400) alongside
+    #    Households = 9,399 / 10,450 (same-column peer check only) verifies cleanly.
+    clean_dot_table = (
+        "| Series | Rate |\n| --- | --- |\n| Alpha | 9.40 |\n| Beta | 8.125 |\n| Gamma | 9.399 |"
+    )
+    clean_us_thousands = (
+        "| Group | Households | Share (%) |\n"
+        "| --- | --- | --- |\n"
+        "| A | 1,234 | 12.5 |\n"
+        "| B | 2,345 | 23.4 |"
+    )
+    clean_cross_col_3digit = (
+        "| Group | Households | Share (%) |\n"
+        "| --- | --- | --- |\n"
+        "| A | 9,399 | 12.500 |\n"
+        "| B | 10,450 | 23.400 |"
+    )
+    for label, table_md in (
+        ("dot_9399", clean_dot_table),
+        ("us_thousands", clean_us_thousands),
+        ("cross_col_3digit", clean_cross_col_3digit),
+    ):
+        doc_c = f"fed-gh1445-clean-{label}"
+        d_clean = _make_finished_doc(
+            tmp_path / f"out_clean_{label}",
+            doc_c,
+            page_text=withheld_page_text,
+            status="error",
+            failure_mode="table_withheld",
+            clauses=[],
+            audit_events=[
+                {"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}}
+            ],
+            trust_reasons=["table_ladder_withheld"],
+        )
+        r_clean = tmp_path / f"r_clean_{label}"
+        _write_reading(r_clean, "out_ocria", doc_c, 1, text=table_md, model="llamaindex/OCRia-1")
+        _write_reading(
+            r_clean, "out_lighton", doc_c, 1, text=table_md, model="lightonai/LightOnOCR-2-1B"
+        )
+        res_clean = refinalize_document(d_clean, r_clean, apply=True)
+        assert len(res_clean) == 1
+        assert res_clean[0].after_status == "success", label
+        assert res_clean[0].dissenting_count == 0, label
+        assert json.loads((d_clean / "tables_trust.json").read_text())["untrusted_pages"] == []
+
+    # 5. --native-only remains completely untouched even when readings carry separator conflicts.
+    d_no = _make_finished_doc(
+        tmp_path / "out_native_only_gh1445",
+        "fed-gh1445-native-only",
+        page_text=native_existing_md,
+        status="warning",
+        failure_mode="table_unverified",
+        clauses=[],
+        audit_events=[
+            {"page_num": 1, "kind": "table_ladder_unverified", "data": {"table_id": "t0"}}
+        ],
+        trust_reasons=["table_ladder_unverified"],
+        tables_meta={"shipped_text": 1, "verified_text": 0, "unverified_text": 1, "withheld": 0},
+        extra_meta={"native_only": True},
+    )
+    r_no = tmp_path / "r_native_only_gh1445"
+    _write_reading(
+        r_no,
+        "out_ocria",
+        "fed-gh1445-native-only",
+        1,
+        text=comma_vs_dot_peers,
+        model="llamaindex/OCRia-1",
+    )
+    _write_reading(
+        r_no,
+        "out_lighton",
+        "fed-gh1445-native-only",
+        1,
+        text=comma_vs_dot_peers,
+        model="lightonai/LightOnOCR-2-1B",
+    )
+    before_no = _snapshot_tree(d_no)
+    skipped_no: Counter = Counter()
+    assert refinalize_document(d_no, r_no, apply=True, skipped=skipped_no) == []
+    assert skipped_no["document was run with --native-only"] == 1
+    assert _snapshot_tree(d_no) == before_no
+
+
+def test_gh1445_separator_guard_pair_models_none_and_html_tables() -> None:
+    """Fable P1: ``pair_models=None`` fails closed (never credits an agreeing candidate as
+    an independent third reader) and ``_table_separator_ambiguity_reason`` handles HTML
+    ``<table>`` input directly."""
+    from socr.refinalize.table_readers import (
+        _find_dissenting_readers,
+        _table_separator_ambiguity_reason,
+    )
+
+    html_table = (
+        "<table>"
+        "<tr><th>Series</th><th>Rate</th></tr>"
+        "<tr><td>Alpha</td><td>9.40</td></tr>"
+        "<tr><td>Gamma</td><td>9,399</td></tr>"
+        "</table>"
+    )
+    reason = _table_separator_ambiguity_reason(html_table)
+    assert "9,399" in reason
+    assert "9.40" in reason
+
+    md_table = "| Series | Rate |\n| --- | --- |\n| Alpha | 9.40 |\n| Gamma | 9,399 |"
+    loaded = {
+        "paddleocr": (md_table, md_table, "PaddlePaddle/PaddleOCR-VL-1.8"),
+    }
+    contested_none, dissents_none = _find_dissenting_readers(
+        md_table,
+        loaded,
+        used_keys=frozenset({"ocria", "lighton"}),
+        pair_models=None,
+    )
+    assert contested_none is False
+    assert len(dissents_none) == 1
+    assert dissents_none[0]["reader"] == "separator_guard"
+
+    contested_pair, dissents_pair = _find_dissenting_readers(
+        md_table,
+        loaded,
+        used_keys=frozenset({"ocria", "lighton"}),
+        pair_models=("llamaindex/OCRia-1", "lightonai/LightOnOCR-2-1B"),
+    )
+    assert contested_pair is False
+    assert dissents_pair == ()
