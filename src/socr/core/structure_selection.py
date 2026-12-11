@@ -1844,12 +1844,14 @@ def _reconcile_saved_body_corroboration(
     live_region = _union_bbox(bboxes) if bboxes else None
 
     def _measured_clean_block_digests(text: str) -> set[str]:
-        """GH-1473: return table block digests from *text* when every block passes
-        ``structure_check`` and the attempt's tables jointly clear live row
-        corroboration against admissible ``native_words`` using the same
-        ``REGION_COVERAGE_MIN_SHARE`` bbox-to-page fallback the producer uses.
-        Without admissible words, returns empty (fail closed)."""
-        if not page_admissible_words or not text:
+        """GH-1473 / GH-1484: return table block digests from *text* when every
+        block passes ``structure_check``, ``live_region`` is present, and the
+        attempt's tables jointly clear live row corroboration against admissible
+        ``native_words`` using the same ``REGION_COVERAGE_MIN_SHARE`` bbox-to-page
+        fallback the producer uses. Only blocks that themselves contribute
+        measured numeric rows (``total > 0``) are certified clean; without
+        admissible words or a detected table bbox, returns empty (fail closed)."""
+        if not page_admissible_words or live_region is None or not text:
             return set()
         from socr.tables.reconcile import find_table_blocks
         from socr.tables.row_corroboration import corroborate_rows
@@ -1860,7 +1862,7 @@ def _reconcile_saved_body_corroboration(
             return set()
         lines = text.splitlines()
         blk_mds: list[str] = []
-        digests: set[str] = set()
+        blk_digests: list[str] = []
         for blk in blocks:
             blk_md = "\n".join(
                 line.replace("<!-- row unverified -->", "").rstrip()
@@ -1869,16 +1871,24 @@ def _reconcile_saved_body_corroboration(
             if structural_gate_fires(check_markdown(blk_md)):
                 return set()
             blk_mds.append(blk_md)
-            digests.add(hashlib.sha256(blk_md.encode("utf-8")).hexdigest()[:24])
+            blk_digests.append(hashlib.sha256(blk_md.encode("utf-8")).hexdigest()[:24])
         joint_md = "\n\n".join(blk_mds)
-        rc = corroborate_rows(page_admissible_words, joint_md, live_region)
+        region: tuple[float, float, float, float] | None = live_region
+        rc = corroborate_rows(page_admissible_words, joint_md, region)
         if (
-            live_region is not None
+            region is not None
             and rc.total > 0
             and (rc.native_numeric_rows / rc.total) < REGION_COVERAGE_MIN_SHARE
         ):
+            region = None
             rc = corroborate_rows(page_admissible_words, joint_md, None)
-        return digests if rc.clears is True else set()
+        if rc.clears is not True:
+            return set()
+        return {
+            digest
+            for blk_md, digest in zip(blk_mds, blk_digests)
+            if corroborate_rows(page_admissible_words, blk_md, region).total > 0
+        }
 
     clean_selected_blocks = set(selected_blocks) if selected_src is None else set()
     clean_candidate_blocks = (
