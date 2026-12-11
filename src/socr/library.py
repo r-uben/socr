@@ -407,7 +407,8 @@ def doc_status(cfg: LibraryConfig, doc_dir: Path) -> dict[str, Any]:
             if (
                 file_num is not None
                 and page_status == _CLEAN_PAGE_STATUS
-                and rec.get("failure_mode", _CLEAN_FAILURE_MODE) == _CLEAN_FAILURE_MODE
+                and isinstance(failure_mode, str)
+                and failure_mode == _CLEAN_FAILURE_MODE
                 and audit_passed is True
             ):
                 valid_pages.add(file_num)

@@ -1278,7 +1278,14 @@ def _completed_doc(
     (d / "metadata.json").write_text(json.dumps({"status": "completed", "pages": page_count}))
     for n in range(1, page_count + 1) if present_pages is None else present_pages:
         (d / "pages" / f"{n:05d}.json").write_text(
-            json.dumps({"page_num": n, "status": "success", "audit_passed": audit_passed})
+            json.dumps(
+                {
+                    "page_num": n,
+                    "status": "success",
+                    "failure_mode": "none",
+                    "audit_passed": audit_passed,
+                }
+            )
         )
     return d
 
@@ -1553,7 +1560,15 @@ def test_completed_doc_clean_control_clears_unverified_index_and_manifest(tmp_pa
     d = _completed_doc(cfg, "doc", page_count=2)
     for n in (1, 2):
         (d / "pages" / f"{n:05d}.json").write_text(
-            json.dumps({"page_num": n, "status": "success", "audit_passed": True, "terminal": True})
+            json.dumps(
+                {
+                    "page_num": n,
+                    "status": "success",
+                    "failure_mode": "none",
+                    "audit_passed": True,
+                    "terminal": True,
+                }
+            )
         )
     cfg.index_dir.mkdir(parents=True, exist_ok=True)
     cfg.unverified.write_text("doc\n")
@@ -1589,6 +1604,7 @@ def test_completed_doc_clean_control_clears_unverified_index_and_manifest(tmp_pa
             {"page_num": 1, "status": "success", "failure_mode": None, "audit_passed": True},
             lib.UNVERIFIED,
         ),
+        ({"page_num": 1, "status": "success", "audit_passed": True}, lib.UNVERIFIED),
         ({"page_num": 1, "status": "success"}, lib.UNVERIFIED),
         ({"page_num": 1, "status": "success", "audit_passed": None}, lib.UNVERIFIED),
         ({"page_num": 1, "status": "success", "audit_passed": "yes"}, lib.UNVERIFIED),
@@ -1605,6 +1621,7 @@ def test_completed_doc_clean_control_clears_unverified_index_and_manifest(tmp_pa
         "failure_mode_text_ink_unread",
         "failure_mode_non_string",
         "failure_mode_none_literal",
+        "missing_failure_mode",
         "missing_audit_passed",
         "audit_passed_none",
         "audit_passed_non_bool",
@@ -1710,3 +1727,23 @@ def test_completed_doc_with_absent_or_null_pages_and_no_sidecars_stays_unverifie
     lib.refresh_index(cfg, frozenset({"doc"}))
     assert "doc" in cfg.unverified.read_text().split()
     assert json.loads(cfg.manifest.read_text())["documents"]["doc"]["state"] == lib.UNVERIFIED
+
+
+def test_completed_doc_with_missing_failure_mode_stays_unverified(tmp_path):
+    """GH-1459: absence of failure_mode is absence of clean evidence, not 'none'."""
+    cfg = lib.load_library_config(_write_cfg(tmp_path))
+    d = _completed_doc(cfg, "doc", page_count=1)
+    (d / "pages" / "00001.json").write_text(
+        json.dumps({"page_num": 1, "status": "success", "audit_passed": True})
+    )
+    cfg.index_dir.mkdir(parents=True, exist_ok=True)
+    cfg.unverified.write_text("doc\n")
+
+    info = lib.doc_status(cfg, d)
+    assert info["state"] == lib.UNVERIFIED
+
+    summary = lib.refresh_index(cfg, frozenset({"doc"}))
+    assert "doc" in summary["unverified"]
+    assert "doc" in cfg.unverified.read_text().split()
+    manifest_doc = json.loads(cfg.manifest.read_text())["documents"]["doc"]
+    assert manifest_doc["state"] == lib.UNVERIFIED
