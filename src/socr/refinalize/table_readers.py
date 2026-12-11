@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from socr.core.html_tables import convert_html_tables
 from socr.core.table_counts import carries_withheld_marker
 from socr.core.tables_trust import NON_RESOLVABLE_DISTRUST_KINDS
 from socr.refinalize import read_json as _read_json
@@ -89,6 +91,149 @@ _MODEL_FAMILY_MAP: tuple[tuple[str, str], ...] = (
     ("gpt", "openai"),
     ("openai", "openai"),
 )
+
+_MD_SEP_CELL_RE = re.compile(r"^:?-{2,}:?$")
+_YEAR_LABEL_RE = re.compile(r"\b((?:19|20)\d{2})\b")
+_YEAR_RANGE_RE = re.compile(r"\b(?:19|20)\d{2}\s*[-–—/]\s*\d{2,4}\b")
+_PERIOD_SUFFIX_PAT = (
+    r"(?:\s*(?:[.,:;]|\^\{?[^}\s]+\}?|<su[bp]>[^<]*</su[bp]>|"
+    r"[*†‡§\u00b2\u00b3\u00b9\u2070-\u207f\u1d43-\u1dbf]+|\([^)]*\)|\[[^\]]*\]))*"
+)
+_QUARTER_PERIOD_RE = re.compile(rf"^\s*Q([1-4]){_PERIOD_SUFFIX_PAT}\s*$", re.IGNORECASE)
+_HALF_PERIOD_RE = re.compile(rf"^\s*H([12]){_PERIOD_SUFFIX_PAT}\s*$", re.IGNORECASE)
+_MONTH_ORDINALS: dict[str, int] = {
+    "jan": 1,
+    "january": 1,
+    "feb": 2,
+    "february": 2,
+    "mar": 3,
+    "march": 3,
+    "apr": 4,
+    "april": 4,
+    "may": 5,
+    "jun": 6,
+    "june": 6,
+    "jul": 7,
+    "july": 7,
+    "aug": 8,
+    "august": 8,
+    "sep": 9,
+    "sept": 9,
+    "september": 9,
+    "oct": 10,
+    "october": 10,
+    "nov": 11,
+    "november": 11,
+    "dec": 12,
+    "december": 12,
+}
+_MONTH_NAMES_PAT = "|".join(sorted(_MONTH_ORDINALS, key=len, reverse=True))
+_MONTH_PERIOD_RE = re.compile(rf"^\s*({_MONTH_NAMES_PAT}){_PERIOD_SUFFIX_PAT}\s*$", re.IGNORECASE)
+
+
+def _split_md_cells(line: str) -> list[str] | None:
+    stripped = line.strip()
+    if not stripped.startswith("|") or stripped.count("|") < 2:
+        return None
+    inner = stripped[1:]
+    if inner.endswith("|"):
+        inner = inner[:-1]
+    return [c.strip() for c in re.split(r"(?<!\\)\|", inner)]
+
+
+def _is_md_separator_row(cells: list[str]) -> bool:
+    return bool(cells) and all(_MD_SEP_CELL_RE.match(c) for c in cells if c) and any(cells)
+
+
+def _extract_spanning_year(cell: str) -> str | None:
+    text = cell.strip()
+    if not text or _YEAR_RANGE_RE.search(text):
+        return None
+    years = _YEAR_LABEL_RE.findall(text)
+    if len(years) != 1:
+        return None
+    return years[0]
+
+
+def _parse_period_ordinal(cell: str) -> tuple[str, int] | None:
+    text = cell.strip()
+    if not text:
+        return None
+    m_q = _QUARTER_PERIOD_RE.match(text)
+    if m_q:
+        return "quarter", int(m_q.group(1))
+    m_h = _HALF_PERIOD_RE.match(text)
+    if m_h:
+        return "half", int(m_h.group(1))
+    m_m = _MONTH_PERIOD_RE.match(text)
+    if m_m:
+        return "month", _MONTH_ORDINALS[m_m.group(1).lower()]
+    return None
+
+
+def _table_header_alignment_reason(ship_norm: str) -> str | None:
+    """Return a non-empty reason when any table grid in *ship_norm* has a spanning
+    4-digit year super-header whose sub-headers roll backward within the same period
+    granularity or span trailing blank columns."""
+    if not (ship_norm or "").strip():
+        return None
+    converted = convert_html_tables(ship_norm)
+    for block in extract_markdown_table_blocks(converted):
+        rows: list[list[str]] = []
+        for line in block.splitlines():
+            cells = _split_md_cells(line)
+            if cells is None or _is_md_separator_row(cells):
+                continue
+            rows.append(cells)
+        if len(rows) < 2:
+            continue
+        width = max(len(r) for r in rows)
+        padded = [r + [""] * (width - len(r)) for r in rows]
+        for header_idx in range(min(len(padded) - 1, 4)):
+            row0 = padded[header_idx]
+            row1 = padded[header_idx + 1]
+            data_rows = padded[header_idx + 2 :]
+
+            col = 0
+            while col < width:
+                year = _extract_spanning_year(row0[col])
+                if year is None:
+                    col += 1
+                    continue
+                c_end = col
+                while c_end + 1 < width and not row0[c_end + 1].strip():
+                    c_end += 1
+                if c_end > col:
+                    prev_gran: str | None = None
+                    prev_ord: int | None = None
+                    prev_label = ""
+                    has_period_sub = False
+                    for c in range(col, c_end + 1):
+                        label = row1[c].strip()
+                        parsed = _parse_period_ordinal(label)
+                        if parsed is None:
+                            continue
+                        has_period_sub = True
+                        gran, ordinal = parsed
+                        if gran == prev_gran and prev_ord is not None and ordinal <= prev_ord:
+                            return (
+                                f"spanning year '{year}' rolls backward across sub-headers "
+                                f"'{prev_label}' -> '{label}'"
+                            )
+                        prev_gran = gran
+                        prev_ord = ordinal
+                        prev_label = label
+
+                    if has_period_sub:
+                        trailing_blank = 0
+                        for c in range(c_end, col - 1, -1):
+                            if row1[c].strip() or any(r[c].strip() for r in data_rows):
+                                break
+                            trailing_blank += 1
+                        if trailing_blank > 0:
+                            return f"spanning year '{year}' spans trailing blank column(s)"
+                col = c_end + 1
+    return None
 
 
 @dataclass(frozen=True)
@@ -276,6 +421,17 @@ def _find_dissenting_readers(
                 "outcome": Agreement.UNKNOWN.value,
                 "diff_count": 0,
                 "reason": f"dropped table(s): found {n_tables} < {max(1, min_tables)}",
+            }
+        )
+    header_alignment_reason = _table_header_alignment_reason(ship_norm)
+    if header_alignment_reason:
+        dissents.append(
+            {
+                "reader": "header_alignment_guard",
+                "model": "deterministic",
+                "outcome": Agreement.UNKNOWN.value,
+                "diff_count": 0,
+                "reason": header_alignment_reason,
             }
         )
     dissents.sort(key=lambda item: str(item["reader"]))
