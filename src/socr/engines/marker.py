@@ -19,7 +19,12 @@ from pathlib import Path
 from socr.core.config import PipelineConfig
 from socr.core.normalizer import OutputNormalizer
 from socr.core.result import FailureMode, PageOutput, PageStatus
-from socr.engines.base import BaseEngine, is_cli_failure_placeholder, reports_empty_response
+from socr.engines.base import (
+    BaseEngine,
+    _apply_nonzero_cli_note,
+    is_cli_failure_placeholder,
+    reports_empty_response,
+)
 from socr.routing.cascade_policy import extract_cli_actionable_error
 
 logger = logging.getLogger(__name__)
@@ -199,21 +204,34 @@ class MarkerEngine(BaseEngine):
                             engine=self.name,
                             failure_mode=FailureMode.EMPTY_OUTPUT,
                             audit_passed=False,
-                            error=f"answer for page {page_num} held no text after cleaning",
+                            error=(
+                                f"answer for page {page_num} held no text after cleaning"
+                                + (f" ({cli_note})" if cli_note else "")
+                            ),
                         )
                     )
                     continue
 
                 text = cleaned
                 elapsed = time.time() - start
-                outputs.append(
-                    PageOutput(
-                        page_num=page_num,
-                        text=text,
-                        status=PageStatus.SUCCESS,
-                        engine=self.name,
-                        processing_time=elapsed / max(len(page_nums), 1),
-                        audit_passed=True,
-                    )
+                page_out = PageOutput(
+                    page_num=page_num,
+                    text=text,
+                    status=PageStatus.SUCCESS,
+                    engine=self.name,
+                    processing_time=elapsed / max(len(page_nums), 1),
+                    audit_passed=True,
                 )
+                if cli_note:
+                    # #1458: Marker runs one subprocess per single-page PDF, so any
+                    # non-zero exit belongs to this page. Never ship clean SUCCESS /
+                    # audit_passed=True when the CLI exited non-zero.
+                    logger.warning(
+                        "[%s] page %s: non-zero CLI exit with page file (%s)",
+                        self.name,
+                        page_num,
+                        cli_note,
+                    )
+                    page_out = _apply_nonzero_cli_note(page_out, cli_note)
+                outputs.append(page_out)
         return outputs
