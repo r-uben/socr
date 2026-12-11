@@ -347,12 +347,18 @@ def test_the_layer_never_rewrites_the_shipped_header() -> None:
     runs AND the page is accepted at confidence 1.0 with no judge consulted, so the
     unjudged ``EXACT_PASS`` ship is reachable after all. That is recorded in the log.
     """
-    from test_header_repair import _collapsed_exchange_rate_md, _make_probability_table_page
+    from test_header_repair import _make_probability_table_page, _md_table
 
     from socr.core.verdict import EXACT_PASS_ACCEPT_REASON
 
     page = _make_probability_table_page()
-    markdown = _collapsed_exchange_rate_md()
+    markdown = _md_table(
+        ["Currency", "-23% to -14% to -5% to +5% to +14% to +23% or more", "Side"],
+        [
+            ["Euro1", "1", "2", "16", "49", "23", "8", "1"],
+            ["Yen1", "0", "3", "15", "40", "29", "9", "4"],
+        ],
+    )
 
     clean, clean_out, clean_inner = _judge_arm(page, markdown, suspect=False, found=False)
     assert clean_out.text != markdown, (

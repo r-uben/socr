@@ -134,7 +134,6 @@ def _collapsed_exchange_rate_md() -> str:
     return _md_table(
         ["Currency", "-23% to -14% to -5% to +5% to +14% to +23% or more", "Appreciation"],
         [
-            ["(between survey date and end-Jan. 2025)", "", ""],
             ["-23% to -14% to -5% +5% +14% +23%", "", ""],
             ["or more to -22% to -13% +/-4% to +13% to +22% or more", "", ""],
             ["Euro1", "1", "2", "16", "49", "23", "8", "1"],
@@ -219,8 +218,161 @@ class TestRepairCollapsedHeader:
         repaired = repair_collapsed_header(grid, page.get_text("words"))
         assert repaired is not None
         body_col0 = [row[0] for row in repaired[1:]]
-        assert "(between survey date" not in " ".join(body_col0)
+        assert "-23% to -14%" not in " ".join(body_col0)
         assert "or more to -22%" not in " ".join(body_col0)
+
+    def test_does_not_drop_panel_label_row_above_first_numeric_row(self):
+        """GH-1455: a Panel A label row in grid[1:data_start] must never be dropped."""
+        page = _make_probability_table_page()
+        page.insert_text((_LABEL_X, 128), "Panel A", fontsize=9)
+        base_md = _md_table(
+            ["Currency", "-23% to -14% to -5% to +5% to +14% to +23% or more", "Side"],
+            [
+                ["Euro1", "1", "2", "16", "49", "23", "8", "1"],
+                ["Yen1", "0", "3", "15", "40", "29", "9", "4"],
+            ],
+        )
+        # Positive control: on the same modified page, without the Panel A row, repair fires.
+        _repaired_ctrl, ctrl_count = repair_table_headers_on_page(page, base_md)
+        assert ctrl_count == 1
+
+        collapsed_md = _md_table(
+            ["Currency", "-23% to -14% to -5% to +5% to +14% to +23% or more", "Side"],
+            [
+                ["Panel A", "", ""],
+                ["Euro1", "1", "2", "16", "49", "23", "8", "1"],
+                ["Yen1", "0", "3", "15", "40", "29", "9", "4"],
+            ],
+        )
+        from socr.tables.reconcile import find_table_blocks
+
+        grid = find_table_blocks(collapsed_md)[0].grid
+        assert repair_collapsed_header(grid, page.get_text("words")) is None
+
+        out, count = repair_table_headers_on_page(page, collapsed_md)
+        assert count == 0
+        assert out == collapsed_md
+        assert "Panel A" in out
+
+    def test_does_not_drop_units_row_above_first_numeric_row(self):
+        """GH-1455: a units row like '(in millions)' in grid[1:data_start] must not be dropped."""
+        page = _make_probability_table_page()
+        page.insert_text((_LABEL_X, 128), "(in millions)", fontsize=9)
+        base_md = _md_table(
+            ["Currency", "-23% to -14% to -5% to +5% to +14% to +23% or more", "Side"],
+            [
+                ["Euro1", "1", "2", "16", "49", "23", "8", "1"],
+                ["Yen1", "0", "3", "15", "40", "29", "9", "4"],
+            ],
+        )
+        # Positive control: on the same modified page, without the units row, repair fires.
+        _repaired_ctrl, ctrl_count = repair_table_headers_on_page(page, base_md)
+        assert ctrl_count == 1
+
+        collapsed_md = _md_table(
+            ["Currency", "-23% to -14% to -5% to +5% to +14% to +23% or more", "Side"],
+            [
+                ["(in millions)", "", ""],
+                ["Euro1", "1", "2", "16", "49", "23", "8", "1"],
+                ["Yen1", "0", "3", "15", "40", "29", "9", "4"],
+            ],
+        )
+        from socr.tables.reconcile import find_table_blocks
+
+        grid = find_table_blocks(collapsed_md)[0].grid
+        assert repair_collapsed_header(grid, page.get_text("words")) is None
+
+        out, count = repair_table_headers_on_page(page, collapsed_md)
+        assert count == 0
+        assert out == collapsed_md
+        assert "(in millions)" in out
+
+    def test_does_not_drop_unaccounted_subtitle_row_between_header_and_data(self):
+        """GH-1455: an unaccounted subtitle row in grid[1:data_start] causes abstention."""
+        page = _make_exchange_rate_table_page()
+        collapsed_md = _md_table(
+            ["Currency", "-23% to -14% to -5% to +5% to +14% to +23% or more", "Appreciation"],
+            [
+                ["(between survey date and end-Jan. 2025)", "", ""],
+                ["-23% to -14% to -5% +5% +14% +23%", "", ""],
+                ["or more to -22% to -13% +/-4% to +13% to +22% or more", "", ""],
+                ["Euro1", "1", "2", "16", "49", "23", "8", "1"],
+                ["Yen1", "0", "3", "15", "40", "29", "9", "4"],
+            ],
+        )
+        from socr.tables.reconcile import find_table_blocks
+
+        grid = find_table_blocks(collapsed_md)[0].grid
+        assert repair_collapsed_header(grid, page.get_text("words")) is None
+
+        out, count = repair_table_headers_on_page(page, collapsed_md)
+        assert count == 0
+        assert out == collapsed_md
+        assert "(between survey date and end-Jan. 2025)" in out
+
+    def test_does_not_drop_sparse_numeric_body_row_above_first_full_data_row(self):
+        """GH-1455: a sparse body row (<3 numeric cells) above data_start must not be dropped."""
+        page = _make_probability_table_page()
+        collapsed_md = _md_table(
+            ["Currency", "-23% to -14% to -5% to +5% to +14% to +23% or more", "Side"],
+            [
+                ["Mean", "1", "2"],
+                ["Euro1", "1", "2", "16", "49", "23", "8", "1"],
+                ["Yen1", "0", "3", "15", "40", "29", "9", "4"],
+            ],
+        )
+        from socr.tables.reconcile import find_table_blocks
+
+        grid = find_table_blocks(collapsed_md)[0].grid
+        assert repair_collapsed_header(grid, page.get_text("words")) is None
+
+        out, count = repair_table_headers_on_page(page, collapsed_md)
+        assert count == 0
+        assert out == collapsed_md
+        assert "| Mean | 1 | 2 |" in out
+
+    def test_does_not_drop_sparse_row_reusing_header_tokens_in_wrong_columns(self):
+        """GH-1455 (Astra P0): a sparse row reusing existing native header tokens
+        in different columns must cause abstention rather than being silently dropped."""
+        page = _make_probability_table_page()
+        base_md = _md_table(
+            ["Currency", "-23% to -14% to -5% to +5% to +14% to +23% or more", "Side"],
+            [
+                ["Euro1", "1", "2", "16", "49", "23", "8", "1"],
+                ["Yen1", "0", "3", "15", "40", "29", "9", "4"],
+            ],
+        )
+        # Positive control: without the sparse prefix row, the table repairs.
+        _repaired_ctrl, ctrl_count = repair_table_headers_on_page(page, base_md)
+        assert ctrl_count == 1
+
+        # Add a sparse row using ONLY existing native header tokens ("+23%" and "-23%")
+        # placed in columns 0 and 1 (wrong columns relative to the native header).
+        reused_md = _md_table(
+            ["Currency", "-23% to -14% to -5% to +5% to +14% to +23% or more", "Side"],
+            [
+                ["+23%", "-23%", ""],
+                ["Euro1", "1", "2", "16", "49", "23", "8", "1"],
+                ["Yen1", "0", "3", "15", "40", "29", "9", "4"],
+            ],
+        )
+        out, count = repair_table_headers_on_page(page, reused_md)
+        assert count == 0
+        assert out == reused_md
+
+        # Single shared token ("to" appears in multiple native header columns) in col 0
+        # must also abstain (one token occurrence cannot represent a multi-column wrap).
+        single_shared_md = _md_table(
+            ["Currency", "-23% to -14% to -5% to +5% to +14% to +23% or more", "Side"],
+            [
+                ["to", "", ""],
+                ["Euro1", "1", "2", "16", "49", "23", "8", "1"],
+                ["Yen1", "0", "3", "15", "40", "29", "9", "4"],
+            ],
+        )
+        out_shared, count_shared = repair_table_headers_on_page(page, single_shared_md)
+        assert count_shared == 0
+        assert out_shared == single_shared_md
 
     def test_declines_when_middle_header_lane_unrecoverable(self):
         """Faithfulness guard: do not emit blank-filled headers."""
