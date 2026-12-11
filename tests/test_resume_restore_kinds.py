@@ -120,9 +120,7 @@ EXPECTED_RESUME_KINDS = frozenset(
         "native_cell_check_contradicted",
         "native_cell_check_skipped",
         "native_cell_check_verified",
-        # #1361: the paid-reading-after-table-withhold lane's record. Emitted inside the page loop,
-        # which a terminal resumed page skips, and the only carrier of the fact that the shipped
-        # reading is a paid reader's and of the ladder verdicts it replaced.
+        # historical (pre-W5-02, #1361): kept in replay allowlist for pre-W5-02 resumed outputs.
         "paid_reading_after_table_withhold",
         "table_row_binding_contradicted",
         "table_row_binding_unverifiable",
@@ -258,6 +256,7 @@ def test_the_hard_coded_set_has_the_expected_size() -> None:
     # table_escalation_accepted, and recent page-loop/second-reader kinds.
     # 100 with table_two_reader_verified (RESOLVING_KINDS member for socr-refinalize-tables).
     # 101 with native_coverage_two_reader_verified (socr-refinalize-ncfail).
+    # (paid_reading_after_table_withhold kept as legacy replay entry after W5-02.)
     assert len(EXPECTED_RESUME_KINDS) == 101
 
 

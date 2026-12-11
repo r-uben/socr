@@ -76,18 +76,8 @@ def test_the_table_judge_gate_is_agentic_only() -> None:
                 and n.func.attr == "_run_table_judge_gate"
             ),
         )
-    # #1361: the paid-reading-after-withhold lane re-runs the gate on its candidate reading through
-    # ``_judge_paid_reading_tables``, a closure DEFINED INSIDE ``UnifiedPipeline._phase_agentic``
-    # and handed to the lane by it. Identifying callers by ``(module, class_chain, func_chain)``
-    # across the whole ``pipeline`` package ensures neither site can be satisfied by an unrelated
-    # function sharing the same bare name in another module or outside ``UnifiedPipeline``.
     expected = {
         ("orchestrator.py", ("UnifiedPipeline",), ("_phase_agentic",)),
-        (
-            "orchestrator.py",
-            ("UnifiedPipeline",),
-            ("_phase_agentic", "_judge_paid_reading_tables"),
-        ),
     }
     assert callers == expected, (
         f"the table judge gate is no longer agentic-only; called from {sorted(callers)}"

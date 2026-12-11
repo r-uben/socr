@@ -188,18 +188,6 @@ class _AbandonedEscalation:
     started: float
 
 
-#: #1361: the audit event of the paid-reading-after-table-withhold lane. One per page the lane
-#: considered; ``data["outcome"]`` is one of ``PAID_AFTER_WITHHOLD_OUTCOMES``.
-PAID_AFTER_TABLE_WITHHOLD_KIND = "paid_reading_after_table_withhold"
-PAID_AFTER_WITHHOLD_OUTCOMES = (
-    "accepted",
-    "rejected_by_page_checks",
-    "rejected_by_table_checks",
-    "unavailable",
-    "budget_exhausted",
-)
-
-
 #: #1187: re-exported from the lane's own module so the orchestrator, the replay allowlist,
 #: the document note and the CLI line all read one definition.
 UNSHIPPED_FIGURE_EVENT_KINDS: frozenset[str] = (
@@ -558,16 +546,6 @@ def native_cell_check_event_kinds() -> frozenset[str]:
 def row_binding_event_kinds() -> frozenset[str]:
     """Audit kinds emitted by ``_run_row_binding_check`` (#1267)."""
     return ROW_BINDING_EVENT_KINDS
-
-
-def _paid_lane_called(state: DocumentState, page_num: int) -> bool:
-    """Whether the #1361 lane sent this page to the paid reader (any outcome but budget)."""
-    return any(
-        e.page_num == page_num
-        and e.kind == PAID_AFTER_TABLE_WITHHOLD_KIND
-        and (e.data or {}).get("outcome") != "budget_exhausted"
-        for e in state.events
-    )
 
 
 def _coverage_apply_status(bo):

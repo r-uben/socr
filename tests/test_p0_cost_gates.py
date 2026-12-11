@@ -11,7 +11,7 @@ Covers four cost-governance defects surfaced by the 2026-11-27 audit:
 3. Blind-cell adjudication (``kimi-k2.6:cloud``, default $0) and cloud cell
    transcription (``glm-5.3-flash:cloud``) must refuse when ``--cost-budget``
    is exhausted or prior spend is unknown (verified at both real ``process()``
-   callers: ``_adjudicate_clamped_table`` and ``_repair_native_table_cells``);
+   caller: ``_repair_native_table_cells``);
    budget-skipped native cell repairs must record ``cell_repair_budget_skipped``
    without escalating to whole-page OCR; ``PageLadderBudget`` skips must not
    bill ``_record_call``; ``adjudicate`` must skip doomed cloud transcriptions
@@ -509,112 +509,6 @@ class TestCellGuardAndTranscriberBudgets:
         assert decision.disposition is GuardDisposition.NOT_CLEARED
         assert state.engine_runs == ()
         assert state.total_cost == 0.0
-
-    def test_process_clamped_adjudication_skips_transcriber_when_cost_budget_exhausted(
-        self, tmp_path: Path
-    ) -> None:
-        """Real ``process()`` caller test for ``_adjudicate_clamped_table._transcribe``.
-
-        Page 1 spends $0.05 on Gemini; page 2 has a row-shifted born-digital table
-        whose clamped adjudication would transcribe cell crops. Paired difference:
-        with ``cost_budget=0.05`` (exhausted), 0 transcriber calls run; with
-        ``cost_budget=1.00`` (open), the transcriber runs.
-        """
-        pdf = _two_page_spend_then_row_shift_pdf(tmp_path)
-
-        def _run_arm(tag: str, cost_budget: float) -> list[Path]:
-            cfg = PipelineConfig(
-                agentic=True,
-                native_first=True,
-                table_judge_ladder=True,
-                check_text_coverage=False,
-                describe_figure_crops=False,
-                save_figures=False,
-                write_manifest=False,
-                primary_engine=EngineType.QWEN,
-                local_engine=EngineType.QWEN,
-                enabled_engines=[EngineType.QWEN, EngineType.GEMINI],
-                judge_backend="heuristic",
-                cost_budget=cost_budget,
-                quiet=True,
-            )
-            pipe = UnifiedPipeline(cfg)
-            transcribe_calls: list[Path] = []
-
-            def _fake_route(page_num, ladder, run_provider, judge, **kwargs):
-                if page_num == 1:
-                    out = PageOutput(
-                        page_num=1,
-                        text="Paid page one text.",
-                        status=PageStatus.SUCCESS,
-                        engine="gemini",
-                        audit_passed=True,
-                        cost_usd=0.05,
-                    )
-                    att = ProviderAttempt(
-                        engine=EngineType.GEMINI,
-                        output=out,
-                        cost_usd=0.05,
-                        accepted=True,
-                        reason="ok",
-                        provider_id=PROFILE_GEMINI.id,
-                        model=PROFILE_GEMINI.model,
-                        backend=PROFILE_GEMINI.backend,
-                    )
-                    return PageDecision(page_num=1, final_output=out, attempts=[att], accepted=True)
-                out = PageOutput(
-                    page_num=2,
-                    text=_SHIFTED_MD,
-                    status=PageStatus.SUCCESS,
-                    engine="qwen",
-                    audit_passed=True,
-                    cost_usd=0.0,
-                )
-                att = ProviderAttempt(
-                    engine=EngineType.QWEN,
-                    output=out,
-                    cost_usd=0.0,
-                    accepted=True,
-                    reason="ok",
-                    provider_id=PROFILE_QWEN_LOCAL.id,
-                    model=PROFILE_QWEN_LOCAL.model,
-                    backend=PROFILE_QWEN_LOCAL.backend,
-                )
-                return PageDecision(page_num=2, final_output=out, attempts=[att], accepted=True)
-
-            def _accept_rung(crop_path, markdown, prior_findings):
-                return RungResult(
-                    rung="fake1",
-                    ok=True,
-                    verdict=TableJudgeVerdict(verdict="PASS", confidence="high", findings=[]),
-                )
-
-            _accept_rung.rung_id = "fake1"
-
-            def _transcribe(crop: Path) -> str:
-                transcribe_calls.append(crop)
-                return "RowB"
-
-            with (
-                patch("socr.pipeline.orchestrator.route_page", side_effect=_fake_route),
-                patch.object(
-                    pipe,
-                    "_available_engines_for_agentic",
-                    return_value=[PROFILE_QWEN_LOCAL, PROFILE_GEMINI],
-                ),
-                patch.object(pipe, "_resolve_judge_model", return_value=""),
-                patch.object(pipe, "_plan_native_table_first", return_value=None),
-                patch.object(pipe, "_withhold_contradicted_unverified_tables", return_value=None),
-                patch.object(pipe, "_build_table_judge_rungs", return_value=[_accept_rung]),
-                patch.object(pipe, "_transcribe_cell_token", side_effect=_transcribe),
-            ):
-                pipe.process(pdf, tmp_path / f"out_{tag}")
-            return transcribe_calls
-
-        exhausted_calls = _run_arm("exhausted", cost_budget=0.05)
-        open_calls = _run_arm("open", cost_budget=1.00)
-        assert exhausted_calls == [], "exhausted --cost-budget must skip clamped cell transcription"
-        assert len(open_calls) >= 1, "control: open --cost-budget still transcribes clamped cells"
 
     def test_process_native_cell_repair_budget_skip_blocks_transcriber_and_ocr_escalation(
         self, tmp_path: Path

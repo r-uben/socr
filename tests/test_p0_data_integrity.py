@@ -1,7 +1,7 @@
 """Hermetic regression guards for P0 silent-data-loss and crash-integrity fixes.
 
-Covers all 7 P0 bugs on ``fix/p0-data-integrity`` at real shipping boundaries:
-  1. Cross-document ``_paid_lane_undo`` isolation across ``process()`` / ``process_batch()``.
+Covers P0 bugs on ``fix/p0-data-integrity`` at real shipping boundaries:
+  (Item 1, ``_paid_lane_undo``, was retired with D1 in W5-02.)
   2. Resume replay of skipped-page ``TABLE_DISTRUST_KINDS``, ``table_escalation_accepted``,
      and recent PR kinds (with deduplication of analyze-time ``table_structure_failed``).
   3. Chronological resolution in ``build_tables_trust`` (earlier accept never erases later
@@ -84,70 +84,6 @@ def _hermetic_pipeline(**overrides) -> UnifiedPipeline:
     pipe._resolve_crop_vlm_model = lambda: None
     pipe._resolve_judge_model = lambda *a, **k: ""
     return pipe
-
-
-# ---------------------------------------------------------------------------
-# 1. Cross-document _paid_lane_undo isolation
-# ---------------------------------------------------------------------------
-
-
-def test_paid_lane_undo_does_not_leak_across_documents(tmp_path: Path) -> None:
-    """Doc A's undo entry must never overwrite Doc B, and running Doc B on the same pipeline
-    must not clear Doc A's active entry (keyed by ``(id(state), page_num)``)."""
-    pipe = _hermetic_pipeline()
-    pdf_a = _prose_pdf(tmp_path / "doc_a.pdf", "Document A confidential text.")
-    pdf_b = _prose_pdf(tmp_path / "doc_b.pdf", "Document B distinct text.")
-
-    state_a = DocumentState(handle=DocumentHandle.from_path(pdf_a))
-    free_a = PageOutput(
-        page_num=1, text="DOC_A_FREE_TEXT", status=PageStatus.WARNING, engine="qwen"
-    )
-    paid_a = PageOutput(
-        page_num=1, text="DOC_A_PAID_TEXT", status=PageStatus.SUCCESS, engine="gemini"
-    )
-    entry_a = {
-        "state": state_a,
-        "free": free_a,
-        "paid": paid_a,
-        "events_before": [AuditEvent(page_num=1, kind="table_ladder_withheld", detail="doc A")],
-        "trial": [],
-        "commit_len": 0,
-        "accepted_event": AuditEvent(page_num=1, kind="paid_reading_after_table_withhold"),
-        "snapshot": PageState(page_num=1),
-        "kept_fields": frozenset(),
-    }
-    pipe._paid_lane_undo[(id(state_a), 1)] = entry_a
-
-    # Direct cross-state call must refuse Doc A's undo record for Doc B's state,
-    # and must leave Doc A's own entry intact for concurrent execution.
-    state_b = DocumentState(handle=DocumentHandle.from_path(pdf_b))
-    ps_b = state_b.pages[1]
-    out_b = PageOutput(page_num=1, text="DOC_B_OWN_TEXT", status=PageStatus.WARNING, engine="qwen")
-    ps_b.best_output = out_b
-    state_b.events.append(AuditEvent(page_num=1, kind="native_fallback", detail="doc B event"))
-
-    undone = pipe._undo_paid_after_table_withhold(state_b, 1, ps_b, "late table withhold")
-    assert undone is None
-    assert ps_b.best_output is out_b
-    assert ps_b.best_output.text == "DOC_B_OWN_TEXT"
-    assert [e.detail for e in state_b.events] == ["doc B event"]
-    assert pipe._paid_lane_undo.get((id(state_a), 1)) is entry_a
-
-    # Running process() on Doc B must neither leak Doc A's entry nor wipe Doc A's active entry.
-    out_dir = tmp_path / "out"
-    res = pipe.process(pdf_b, output_dir=out_dir)
-    assert res.status is DocumentStatus.SUCCESS
-    assert pipe._paid_lane_undo.get((id(state_a), 1)) is entry_a
-    assert "DOC_A_FREE_TEXT" not in res.pages[0].text
-    assert "Document B distinct text." in res.pages[0].text
-
-    # Doc A can still undo its own page 1 cleanly after Doc B finished.
-    ps_a = state_a.pages[1]
-    ps_a.best_output = paid_a
-    restored_a = pipe._undo_paid_after_table_withhold(state_a, 1, ps_a, "late table withhold")
-    assert restored_a is free_a
-    assert ps_a.best_output is free_a
-    assert (id(state_a), 1) not in pipe._paid_lane_undo
 
 
 # ---------------------------------------------------------------------------

@@ -151,15 +151,11 @@ def test_the_production_sites_are_the_ones_being_described() -> None:
     # GH-169 is about. Round 4 deleted the site after measuring the claim in the page
     # BODY only; round 5 measured the SIDECAR and put it back, now over every attempt
     # rather than the winner alone, because the claim is a page-level statement.
-    # #1361 adds a FOURTH site, surfaced by this enumeration as #1203's was: the paid reading the
-    # table-withhold lane takes is a fresh output that never passes the per-attempt loop above, so
-    # it records the verdict its own single-rung ``route_page`` gave it. It copies the reason of
-    # that rung, unconditionally, and invents none -- the property GH-169 is about.
     # GH-1468 / W5-01 retired `_rejudge_crop_patched_page`, removing the
-    # `decision.reason or ''` site.
+    # `decision.reason or ''` site. W5-02 retired `_paid_reading_after_table_withhold`,
+    # removing the `decision.attempts[0].reason or ''` site.
     assert other_rhs == [
         "_SETTLED_TABLE_CLAIM_RE.sub('', _reason).strip('; ')",
-        "decision.attempts[0].reason or ''",
     ], f"unexpected judge_reason assignment site(s) in the pipeline: {other_rhs}"
     assigns = [attempt_assign]
     rhs = ast.unparse(assigns[0].value)

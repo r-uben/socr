@@ -311,8 +311,9 @@ def test_budget_exhaustion_demotes_page_and_document_through_process(tmp_path):
 
 
 def test_exhausted_cell_transcriber_cannot_lift_the_binding_clamp(tmp_path):
-    """A shifted table gets a high PASS; only the transcriber could lift the clamp.
-    With the budget spent it is not called and the table stays UNVERIFIED."""
+    """W5-02 pin: live GH-367 clamped adjudication is retired, so a shifted table with a
+    high PASS never calls ``transcribe_cell`` under any budget (tight or 60s) and stays
+    clamped at TABLE_UNVERIFIED / AUDIT_FAILED."""
     text = {CLEAN_PAGE: CLEAN_MD, SHIFT_PAGE: SHIFT_SHIFTED_MD}
 
     def run(name, budget):
@@ -329,16 +330,17 @@ def test_exhausted_cell_transcriber_cannot_lift_the_binding_clamp(tmp_path):
             )
         return asked, result, state, out
 
-    asked, result, state, out = run("tight", SLOW / 3)
-    assert asked == [], "an exhausted budget must not reach the transcriber"
-    assert state.pages[SHIFT_PAGE].table_ladder_disposition == FailureMode.TABLE_UNVERIFIED
-    assert result.status == DocumentStatus.AUDIT_FAILED
-    assert _winning(out, SHIFT_PAGE)["status"] == PageStatus.WARNING.value
-    assert _budget_events(state)
+    asked_tight, result_tight, state_tight, out_tight = run("tight", SLOW / 3)
+    assert asked_tight == [], "retired D2 must never reach the cell transcriber (tight budget)"
+    assert state_tight.pages[SHIFT_PAGE].table_ladder_disposition == FailureMode.TABLE_UNVERIFIED
+    assert result_tight.status == DocumentStatus.AUDIT_FAILED
+    assert _winning(out_tight, SHIFT_PAGE)["status"] == PageStatus.WARNING.value
 
-    asked_loose, _, loose_state, _ = run("loose", 60.0)
-    assert asked_loose, "control: with budget the transcriber is reached"
-    assert loose_state.pages[SHIFT_PAGE].table_ladder_disposition == FailureMode.TABLE_UNVERIFIED
+    asked_loose, result_loose, state_loose, out_loose = run("loose", 60.0)
+    assert asked_loose == [], "retired D2 must never reach the cell transcriber (loose budget)"
+    assert state_loose.pages[SHIFT_PAGE].table_ladder_disposition == FailureMode.TABLE_UNVERIFIED
+    assert result_loose.status == DocumentStatus.AUDIT_FAILED
+    assert _winning(out_loose, SHIFT_PAGE)["status"] == PageStatus.WARNING.value
 
 
 # -- resume: an explicit budget is fingerprinted, the default is not -------------
