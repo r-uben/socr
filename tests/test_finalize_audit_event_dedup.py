@@ -2424,3 +2424,226 @@ def test_remeasure_subset_preserves_optional_corroboration_metadata(
         row_corroborated_pages=row_corroborated_pages_from_records(recs_sub_2),
     )
     assert trust.to_dict()["row_corroboration_failed_pages"] == [1]
+
+
+def test_gh1473_unmeasured_attempt_does_not_clear_saved_body_corroboration(
+    tmp_path: Path,
+) -> None:
+    """GH-1473 (1): an earlier ``audit_passed`` attempt with ``table_corroboration=None``
+    that has no measurement evidence (no admissible ``native_words``, no clean resolver
+    event) must NOT clear corroboration distrust when ``saved_body`` matches its tables."""
+    from dataclasses import replace as _replace
+    from socr.core.tables_trust import row_corroborated_pages_from_records
+
+    state = _row_corroborated_state(tmp_path, text=RAGGED_GOOD_MD)
+    rec_a = finalized_page_record(state, 1)
+    assert rec_a.output.table_corroboration is not None
+
+    unmeasured_b = PageOutput(
+        page_num=1,
+        text=COMPLETE_MD,
+        status=PageStatus.SUCCESS,
+        engine="gemini",
+        audit_passed=True,
+        confidence=0.95,
+        table_corroboration=None,
+    )
+    # Keep corroborated A as the selected output while native_words are absent,
+    # with unmeasured B as an earlier audit_passed attempt AND an unrelated
+    # same-engine event (Astra P0: must never be mistaken for a resolver).
+    selected_a = _replace(rec_a.output, audit_passed=True)
+    state.pages[1].best_output = selected_a
+    state.pages[1].attempts = [unmeasured_b, selected_a]
+    state.pages[1].native_words = []
+    state.events.append(
+        AuditEvent(page_num=1, kind="figure_presence_pass", engine="gemini", detail="unrelated")
+    )
+
+    recs = finalized_page_records(state, saved_body=f"## Page 1\n\n{COMPLETE_MD}")
+    assert recs[0].output.table_corroboration is not None, (
+        "GH-1473: unmeasured audit_passed attempt silently cleared table_corroboration"
+    )
+    trust = build_tables_trust(
+        "doc.pdf",
+        state.events,
+        row_corroborated_pages=row_corroborated_pages_from_records(recs),
+    )
+    assert 1 in trust.pages
+
+    # Positive control on the SAME fixture: admissible native_words + unmodified COMPLETE_MD
+    # DOES clear table_corroboration (proving the negative cases below are non-vacuous and
+    # a "never clear" mutant dies).
+    pos_dir = tmp_path / "pos"
+    pos_dir.mkdir()
+    state_pos = _row_corroborated_state(pos_dir, text=RAGGED_GOOD_MD)
+    rec_pos = finalized_page_record(state_pos, 1)
+    selected_pos = _replace(rec_pos.output, audit_passed=True)
+    state_pos.pages[1].best_output = selected_pos
+    state_pos.pages[1].attempts = [unmeasured_b, selected_pos]
+    recs_pos = finalized_page_records(state_pos, saved_body=f"## Page 1\n\n{COMPLETE_MD}")
+    assert recs_pos[0].output.table_corroboration is None, (
+        "Positive control: admissible words + clearing COMPLETE_MD must clear corroboration"
+    )
+
+    # Fable/Astra check: a NON-ADMISSIBLE text layer (prior_ocr_layer_suspect=True)
+    # whose words would otherwise clear COMPLETE_MD must STILL not clear distrust.
+    suspect_dir = tmp_path / "suspect"
+    suspect_dir.mkdir()
+    state_suspect = _row_corroborated_state(suspect_dir, text=RAGGED_GOOD_MD)
+    rec_s = finalized_page_record(state_suspect, 1)
+    selected_s = _replace(rec_s.output, audit_passed=True)
+    state_suspect.pages[1].best_output = selected_s
+    state_suspect.pages[1].attempts = [unmeasured_b, selected_s]
+    state_suspect.pages[1].prior_ocr_layer_suspect = True
+    recs_s = finalized_page_records(state_suspect, saved_body=f"## Page 1\n\n{COMPLETE_MD}")
+    assert recs_s[0].output.table_corroboration is not None, (
+        "GH-1473: non-admissible prior-OCR layer must not certify an unmeasured attempt clean"
+    )
+
+    # Fable/Astra P0 check: even when unmeasured B IS the selected output (selected_src is None)
+    # after an earlier corroborated event, with native_words absent it must NOT clear distrust.
+    sel_dir = tmp_path / "sel_unmeasured"
+    sel_dir.mkdir()
+    state_sel = _row_corroborated_state(sel_dir, text=RAGGED_GOOD_MD)
+    rec_sel_a = finalized_page_record(state_sel, 1)
+    assert rec_sel_a.output.table_corroboration is not None
+    state_sel.pages[1].best_output = unmeasured_b
+    state_sel.pages[1].attempts = [rec_sel_a.output, unmeasured_b]
+    state_sel.pages[1].native_words = []
+    recs_sel = finalized_page_records(state_sel, saved_body=f"## Page 1\n\n{COMPLETE_MD}")
+    assert recs_sel[0].output.table_corroboration is not None, (
+        "GH-1473: unmeasured selected output with no native_words must not clear earlier distrust"
+    )
+    trust_sel = build_tables_trust(
+        "doc.pdf",
+        state_sel.events,
+        row_corroborated_pages=row_corroborated_pages_from_records(recs_sel),
+    )
+    assert 1 in trust_sel.pages
+
+    # Fable check: an admissible layer where corroborate_rows(att_text).clears is False
+    # must NOT clear distrust (even when audit_passed=True and table_corroboration=None).
+    bad_b = PageOutput(
+        page_num=1,
+        text=COMPLETE_MD.replace("20.0", "999.9", 1),
+        status=PageStatus.SUCCESS,
+        engine="gemini",
+        audit_passed=True,
+        confidence=0.95,
+        table_corroboration=None,
+    )
+    bad_dir = tmp_path / "bad"
+    bad_dir.mkdir()
+    state_bad = _row_corroborated_state(bad_dir, text=RAGGED_GOOD_MD)
+    rec_bad = finalized_page_record(state_bad, 1)
+    selected_bad = _replace(rec_bad.output, audit_passed=True)
+    state_bad.pages[1].best_output = selected_bad
+    state_bad.pages[1].attempts = [bad_b, selected_bad]
+    recs_bad = finalized_page_records(state_bad, saved_body=f"## Page 1\n\n{bad_b.text}")
+    assert recs_bad[0].output.table_corroboration is not None, (
+        "GH-1473: attempt failing live corroborate_rows must not clear table_corroboration"
+    )
+
+
+def test_gh1473_remeasure_subset_per_block_does_not_inherit_joint_clears(
+    tmp_path: Path,
+) -> None:
+    """GH-1473 (2): when ``_remeasure_subset`` takes the ``per_block_evidence`` branch
+    for a 1-table subset of a 2-table source, it must NOT inherit the 2-table source's
+    joint ``clears`` / ``joint_measured`` metadata."""
+    from socr.core.structure_selection import _per_block_corroboration_evidence
+
+    subset_md = RAGGED_GOOD_MD.replace("20.0", "999.9", 1)
+    two_table_md = f"{subset_md}\n\n{RAGGED_ALT_MD}"
+    state = _row_corroborated_state(tmp_path, text=RAGGED_GOOD_MD)
+    recs_two = finalized_page_records(state, saved_body=f"## Page 1\n\n{two_table_md}")
+    assert recs_two[0].output.table_corroboration is not None
+
+    # Record per_block_evidence on the 2-table event (as multi-table candidates carry),
+    # set joint clears=True / joint_measured=True, strip per-block "clears" to exercise
+    # the legacy per-block branch, then drop native_words and ship ONLY table 1.
+    per_block = _per_block_corroboration_evidence(state, 1, two_table_md, "page")
+    assert len(per_block) == 2
+    for entry in per_block.values():
+        entry.pop("clears", None)
+
+    corrob_evs = [ev for ev in state.events if ev.kind == "structure_class_row_corroborated"]
+    assert corrob_evs
+    corrob_evs[-1].data["clears"] = True
+    corrob_evs[-1].data["joint_measured"] = True
+    corrob_evs[-1].data["per_block_evidence"] = per_block
+
+    clean_b = PageOutput(
+        page_num=1,
+        text=COMPLETE_MD,
+        status=PageStatus.SUCCESS,
+        engine="gemini",
+        audit_passed=True,
+    )
+    state.pages[1].attempts.append(clean_b)
+    state.pages[1].best_output = clean_b
+    state.pages[1].native_words = []
+    recs = finalized_page_records(state, saved_body=f"## Page 1\n\n{subset_md}")
+    assert recs[0].output.table_corroboration is not None
+    sub_evs = [ev for ev in state.events if ev.kind == "structure_class_row_corroborated"]
+    sub_data = sub_evs[-1].data
+    assert sub_data.get("clears") is None, (
+        f"GH-1473: 1-table subset inherited joint clears={sub_data.get('clears')!r}"
+    )
+    assert sub_data.get("joint_measured") is False, (
+        f"GH-1473: 1-table subset inherited joint_measured={sub_data.get('joint_measured')!r}"
+    )
+
+
+def test_gh1473_remeasure_subset_per_block_preserves_measured_false_without_parent_clears(
+    tmp_path: Path,
+) -> None:
+    """GH-1473 (Astra P1 + Fable #1): ``_per_block_corroboration_evidence`` stores per-block
+    ``clears``, and ``_remeasure_subset`` serializes that measured ``False`` even when the
+    parent 2-table event has no top-level ``clears`` key (or has ``clears=True``), so
+    ``tables_trust`` still flags the page in ``row_corroboration_failed_pages``."""
+    from socr.core.structure_selection import _per_block_corroboration_evidence
+    from socr.core.tables_trust import row_corroborated_pages_from_records
+
+    subset_md = RAGGED_GOOD_MD.replace("20.0", "999.9", 1)
+    two_table_md = f"{subset_md}\n\n{RAGGED_ALT_MD}"
+    state = _row_corroborated_state(tmp_path, text=RAGGED_GOOD_MD)
+    recs_two = finalized_page_records(state, saved_body=f"## Page 1\n\n{two_table_md}")
+    assert recs_two[0].output.table_corroboration is not None
+
+    per_block = _per_block_corroboration_evidence(state, 1, two_table_md, "page")
+    assert len(per_block) == 2
+    assert all("clears" in entry for entry in per_block.values())
+    # Block 1 has the corrupted 999.9 cell -> its per-block clears must be False.
+    block_1_entry = next(e for e in per_block.values() if e["clears"] is False)
+    assert block_1_entry["clears"] is False
+
+    corrob_evs = [ev for ev in state.events if ev.kind == "structure_class_row_corroborated"]
+    assert corrob_evs
+    # Parent carries NO top-level "clears" or "joint_measured" (normal multi-table producer).
+    corrob_evs[-1].data.pop("clears", None)
+    corrob_evs[-1].data.pop("joint_measured", None)
+    corrob_evs[-1].data["per_block_evidence"] = per_block
+
+    clean_b = PageOutput(
+        page_num=1,
+        text=COMPLETE_MD,
+        status=PageStatus.SUCCESS,
+        engine="gemini",
+        audit_passed=True,
+    )
+    state.pages[1].attempts.append(clean_b)
+    state.pages[1].best_output = clean_b
+    state.pages[1].native_words = []
+
+    recs = finalized_page_records(state, saved_body=f"## Page 1\n\n{subset_md}")
+    assert recs[0].output.table_corroboration is not None
+    sub_data = [ev for ev in state.events if ev.kind == "structure_class_row_corroborated"][-1].data
+    assert sub_data.get("clears") is False
+    assert sub_data.get("joint_measured") is True
+    trust = build_tables_trust(
+        "doc.pdf",
+        state.events,
+        row_corroborated_pages=row_corroborated_pages_from_records(recs),
+    )
+    assert trust.to_dict()["row_corroboration_failed_pages"] == [1]
