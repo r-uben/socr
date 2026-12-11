@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
+import re
 from typing import Any
 
+from socr.core.html_tables import convert_html_tables
+from socr.core.marks import SOCR_MARKER_RE
 from socr.core.table_counts import carries_withheld_marker
 from socr.core.tables_trust import NON_RESOLVABLE_DISTRUST_KINDS
 from socr.refinalize import read_json as _read_json
+from socr.refinalize.assets import _IMAGE_REF_RE
 from socr.refinalize.table_preservation import (
     _clean_reading_for_ship,
     _corroborates_non_table_content,
@@ -219,6 +224,176 @@ def _has_competing_independent_pair(dissent_norms: list[tuple[str, str]]) -> boo
     return False
 
 
+#: Separator-ambiguous numeric token (e.g. ``9,399`` or ``9.399``) where swapping
+#: ``,`` <-> ``.`` changes magnitude by 1000x. Excludes multi-separator values such
+#: as ``1,234.56`` or ``1,234,567`` and post-letter stops such as ``foo.123``.
+_SEP_AMBIGUOUS_RE = re.compile(r"(?<![\d.,A-Za-z])(\d+)([,.])(\d{3})(?![\d.,])")
+#: Plain decimal-dot token (e.g. ``9.40``, ``8.125``, ``.40``), excluding mixed
+#: thousands+decimal values such as ``1,234.56`` and post-letter stops.
+_DOT_DECIMAL_RE = re.compile(r"(?<![\d.,A-Za-z])(\d+\.\d+|\.\d+)(?![\d.,])")
+_MD_SEP_CELL_RE = re.compile(r"^:?-{2,}:?$")
+
+
+def _parse_md_table_grid(block: str) -> tuple[list[list[str]], int]:
+    """Parse one Markdown pipe-table block into ``(rows, body_start_idx)``."""
+    rows: list[list[str]] = []
+    body_start = 0
+    for line in block.splitlines():
+        s = line.strip()
+        if not s.startswith("|") or s.count("|") < 2:
+            continue
+        inner = s[1:-1] if s.endswith("|") else s[1:]
+        cells = [c.strip() for c in re.split(r"(?<!\\)\|", inner)]
+        if cells and all(_MD_SEP_CELL_RE.match(c) for c in cells if c) and any(cells):
+            body_start = len(rows)
+            continue
+        rows.append(cells)
+    return rows, body_start
+
+
+def _is_similar_decimal_scale(p_str: str, as_decimal: float, as_thousands: float) -> bool:
+    """True when *p_str* is closer on a log (ratio) scale to *as_decimal* than to *as_thousands*.
+
+    Uses the geometric mean ``sqrt(as_decimal * as_thousands)`` (returning ``True`` when
+    ``p == 0.0`` or ``as_decimal <= 0.0``).
+    """
+    p = float(p_str)
+    if p == 0.0 or as_decimal <= 0.0:
+        return True
+    # Geometric mean between as_decimal and as_thousands (1000x as_decimal): p^2 < as_decimal * as_thousands.
+    return p * p < as_decimal * as_thousands
+
+
+def _strip_existing_scaffolding(text: str) -> str:
+    """Strip socr warning banners, inline marks, and image links from *text*."""
+    lines = [ln for ln in (text or "").splitlines() if not ln.lstrip().startswith("> [")]
+    return _IMAGE_REF_RE.sub(" ", SOCR_MARKER_RE.sub(" ", "\n".join(lines)))
+
+
+def _table_grids(text: str) -> list[list[list[str]]]:
+    """Extract parsed cell grids from Markdown or HTML tables in *text*."""
+    if not text.strip():
+        return []
+    md_text = convert_html_tables(text)
+    grids: list[list[list[str]]] = []
+    for block in extract_markdown_table_blocks(md_text):
+        rows, _body_start = _parse_md_table_grid(block)
+        if rows:
+            grids.append(rows)
+    return grids
+
+
+def _tables_align(ship_grids: list[list[list[str]]], old_grids: list[list[list[str]]]) -> bool:
+    """True when both sides have >= 1 table with identical table, row, and column counts."""
+    if not ship_grids or len(ship_grids) != len(old_grids):
+        return False
+    for ship_rows, old_rows in zip(ship_grids, old_grids, strict=True):
+        if len(ship_rows) != len(old_rows):
+            return False
+        if any(len(s_row) != len(o_row) for s_row, o_row in zip(ship_rows, old_rows, strict=True)):
+            return False
+    return True
+
+
+def _sep_swap_conflict(ship_text: str, old_text: str, *, positional: bool = False) -> str:
+    """Return a conflict message if *ship_text* swaps ``.`` <-> ``,`` relative to *old_text*."""
+    ship_tokens = _SEP_AMBIGUOUS_RE.findall(ship_text)
+    if not ship_tokens:
+        return ""
+    old_tokens = _SEP_AMBIGUOUS_RE.findall(old_text)
+    if not old_tokens:
+        return ""
+    if (
+        positional
+        and len(ship_tokens) == len(old_tokens)
+        and [(i, f) for i, _s, f in ship_tokens] == [(i, f) for i, _s, f in old_tokens]
+    ):
+        for (int_part, sep, frac_part), (_oi, old_sep, _of) in zip(
+            ship_tokens, old_tokens, strict=True
+        ):
+            if sep != old_sep:
+                return (
+                    f"existing reading has {int_part}{old_sep}{frac_part} "
+                    f"where consensus pair has {int_part}{sep}{frac_part}"
+                )
+    ship_counts = Counter(ship_tokens)
+    old_counts = Counter(old_tokens)
+    for (int_part, sep, frac_part), ship_n in sorted(ship_counts.items()):
+        swapped = "." if sep == "," else ","
+        if (
+            ship_n > old_counts[(int_part, sep, frac_part)]
+            and old_counts[(int_part, swapped, frac_part)]
+            > ship_counts[(int_part, swapped, frac_part)]
+        ):
+            return (
+                f"existing reading has {int_part}{swapped}{frac_part} "
+                f"where consensus pair has {int_part}{sep}{frac_part}"
+            )
+    return ""
+
+
+def _existing_sep_conflict_reason(ship_norm: str, existing_text: str) -> str:
+    """Detect when *existing_text* on disk disagrees with *ship_norm* on ``.`` vs ``,``.
+
+    Compares cell-by-cell when existing and shipped tables align (same table count and
+    per-row dimensions), falling back to a page-wide multiset check otherwise.
+    """
+    if not existing_text.strip() or not ship_norm.strip():
+        return ""
+    ship_cleaned = convert_html_tables(_strip_existing_scaffolding(ship_norm))
+    old_cleaned = convert_html_tables(_strip_existing_scaffolding(existing_text))
+    ship_grids = _table_grids(ship_cleaned)
+    old_grids = _table_grids(old_cleaned)
+    if _tables_align(ship_grids, old_grids):
+        for ship_rows, old_rows in zip(ship_grids, old_grids, strict=True):
+            for s_row, o_row in zip(ship_rows, old_rows, strict=True):
+                for s_cell, o_cell in zip(s_row, o_row, strict=True):
+                    reason = _sep_swap_conflict(s_cell, o_cell, positional=True)
+                    if reason:
+                        return reason
+        return ""
+    return _sep_swap_conflict(ship_cleaned, old_cleaned)
+
+
+def _table_separator_ambiguity_reason(ship_norm: str) -> str:
+    """Detect ``d,ddd`` values in *ship_norm* that conflict with same-column dot-decimal peers."""
+    for rows in _table_grids(ship_norm):
+        col_dots: dict[int, list[str]] = {}
+        for row in rows:
+            for c_idx, cell in enumerate(row):
+                dots = _DOT_DECIMAL_RE.findall(cell)
+                if dots:
+                    col_dots.setdefault(c_idx, []).extend(dots)
+
+        for row in rows:
+            for c_idx, cell in enumerate(row):
+                for m in _SEP_AMBIGUOUS_RE.finditer(cell):
+                    if m.group(2) != ",":
+                        continue
+                    int_part, frac_part = m.group(1), m.group(3)
+                    token_str = f"{int_part},{frac_part}"
+                    if int_part == "0":
+                        return (
+                            f"separator-ambiguous value {token_str!r} has leading zero before comma"
+                        )
+                    as_decimal = float(f"{int_part}.{frac_part}")
+                    as_thousands = float(f"{int_part}{frac_part}")
+                    for p_str in col_dots.get(c_idx, ()):
+                        if _is_similar_decimal_scale(p_str, as_decimal, as_thousands):
+                            return (
+                                f"separator-ambiguous value {token_str!r} "
+                                f"in column with dot-decimal peer {p_str!r}"
+                            )
+    return ""
+
+
+def _separator_ambiguity_reason(ship_norm: str, *, existing_text: str = "") -> str:
+    """Return a non-empty reason when *ship_norm* has an unresolved ``.`` vs ``,`` conflict."""
+    return _existing_sep_conflict_reason(
+        ship_norm, existing_text
+    ) or _table_separator_ambiguity_reason(ship_norm)
+
+
 def _find_dissenting_readers(
     ship_norm: str,
     loaded: dict[str, tuple[str, str, str]],
@@ -228,9 +403,15 @@ def _find_dissenting_readers(
     existing_identity: str = "",
     shortfall_readers: dict[str, tuple[str, int]] | None = None,
     min_tables: int = 1,
+    pair_models: tuple[str, str] | None = None,
+    existing_text: str = "",
 ) -> tuple[bool, tuple[dict[str, Any], ...]]:
     """Compare *ship_norm* against every other valid loaded vision reading (and an
     existing vision reading when replacing it) plus clean table-shortfall readers.
+
+    When only two independent readers agree (no third independent agreeing reader and no
+    prior dissenting reader), also guards against separator-ambiguous ``d,ddd`` / ``d.ddd``
+    values conflicting with dot-decimal table peers or the existing reading on disk.
 
     Returns ``(contested, dissents)``. When ``contested`` is ``True``, the dissenting
     readers contain an independent bidirectionally agreeing pair of their own (a 2-vs-2
@@ -278,6 +459,21 @@ def _find_dissenting_readers(
                 "reason": f"dropped table(s): found {n_tables} < {max(1, min_tables)}",
             }
         )
+    # GH-1445: Deterministic separator-conflict evidence (same-column dot-decimal
+    # peer or on-disk dot-vs-comma swap) is page evidence, not a reader vote:
+    # run it even when a 3rd small VLM agrees (p00015).
+    if not dissents:
+        sep_reason = _separator_ambiguity_reason(ship_norm, existing_text=existing_text)
+        if sep_reason:
+            dissents.append(
+                {
+                    "reader": "separator_guard",
+                    "model": "deterministic",
+                    "outcome": Agreement.UNKNOWN.value,
+                    "diff_count": 0,
+                    "reason": sep_reason,
+                }
+            )
     dissents.sort(key=lambda item: str(item["reader"]))
     return False, tuple(dissents)
 
@@ -399,6 +595,8 @@ def verify_page_from_readings(
             existing_identity=existing_identity,
             shortfall_readers=shortfall,
             min_tables=min_tables,
+            pair_models=(ship_model, partner_model),
+            existing_text=old_text,
         )
         if contested:
             return None
@@ -451,6 +649,8 @@ def verify_page_from_readings(
             used_keys=frozenset({"existing", reader_key}),
             shortfall_readers=shortfall,
             min_tables=min_tables,
+            pair_models=(existing_identity, mk),
+            existing_text=old_text,
         )
         if contested:
             return None

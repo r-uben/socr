@@ -921,7 +921,7 @@
       "_edge_lines": "function:2c68f6485e02bcc7d7e9f2b505cd866dd926b9c5f9247d8f8258d50bc81c6789",
       "_existing_vision_identity": "function:a8b251119ab6c5cc9cff4af46ba54e5d536c04c91a2c8335e73a73cf898acfb6",
       "_extract_non_table_text": "function:92451f04b94d67d60c71bbea25341f33a2c4e9f71714cbd174e884392f0f215e",
-      "_find_dissenting_readers": "function:e36c7c0e859c5bc54d38d3974b2b225409d1973c4b8746e2d9b7bc5c58413faf",
+      "_find_dissenting_readers": "function:230cfec8f3ea3797bd51492b14b5e96b8a55c61c4887a7bc564d706cee9a06e0",
       "_find_table_spans": "function:88f3575c9e5e158b227f98eca01529d609d24a3b2a9887a1e80798303613f45c",
       "_furniture_residue_skeleton": "function:9c28513e9ba0e200d932256312eae133749de4be6201c85c0f0bccc94c9d8e46",
       "_has_competing_independent_pair": "function:88e152059b544907d232bc329fe1940967d5bbe4f9c561b271074a7c5a219a67",
@@ -952,7 +952,7 @@
       "main": "function:83c68e1afedbb82dabaec652bb48b6a9cb6d8cfbb8a4e80f2aee0d9c7a364b00",
       "refinalize_document": "function:e4cc6cf20c3adb98bb8e07564654895a6fb8774d1ee18464b5b09af6ce0baa18",
       "selects": "function:46109a62b892950b35e4548a57329a496b703eb0529218010c14ff759e8237b2",
-      "verify_page_from_readings": "function:999a9925bae18ffdfe2c5aa825ff312582a847b00ae4c2ef3906bbbec7879908"
+      "verify_page_from_readings": "function:50483a66b647cc552c1551e690ea33e7c02ccd5c7ff9bd695781a51c2193a24b"
     },
     "src/socr/tables/binding.py": {
       "BindingResult.fully_checked": "function:97c379be35d3a4170c67b19481ebe7e31d0c292c66dcc027dd793d1b2d089b10",
