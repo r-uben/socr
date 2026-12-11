@@ -1844,9 +1844,11 @@ def _reconcile_saved_body_corroboration(
     live_region = _union_bbox(bboxes) if bboxes else None
 
     def _measured_clean_block_digests(text: str) -> set[str]:
-        """GH-1473: return table block digests from *text* that individually clear
-        live row corroboration against admissible ``native_words`` (total > 0 and
-        ``clears is True``). Without admissible words, returns empty (fail closed)."""
+        """GH-1473: return table block digests from *text* when every block passes
+        ``structure_check`` and the attempt's tables jointly clear live row
+        corroboration against admissible ``native_words`` using the same
+        ``REGION_COVERAGE_MIN_SHARE`` bbox-to-page fallback the producer uses.
+        Without admissible words, returns empty (fail closed)."""
         if not page_admissible_words or not text:
             return set()
         from socr.tables.reconcile import find_table_blocks
@@ -1857,18 +1859,26 @@ def _reconcile_saved_body_corroboration(
         if not blocks:
             return set()
         lines = text.splitlines()
-        cleaned: set[str] = set()
+        blk_mds: list[str] = []
+        digests: set[str] = set()
         for blk in blocks:
             blk_md = "\n".join(
                 line.replace("<!-- row unverified -->", "").rstrip()
                 for line in lines[blk.start : blk.end + 1]
             )
             if structural_gate_fires(check_markdown(blk_md)):
-                continue
-            rc = corroborate_rows(page_admissible_words, blk_md, live_region)
-            if rc.total > 0 and rc.clears:
-                cleaned.add(hashlib.sha256(blk_md.encode("utf-8")).hexdigest()[:24])
-        return cleaned
+                return set()
+            blk_mds.append(blk_md)
+            digests.add(hashlib.sha256(blk_md.encode("utf-8")).hexdigest()[:24])
+        joint_md = "\n\n".join(blk_mds)
+        rc = corroborate_rows(page_admissible_words, joint_md, live_region)
+        if (
+            live_region is not None
+            and rc.total > 0
+            and (rc.native_numeric_rows / rc.total) < REGION_COVERAGE_MIN_SHARE
+        ):
+            rc = corroborate_rows(page_admissible_words, joint_md, None)
+        return digests if rc.clears is True else set()
 
     clean_selected_blocks = set(selected_blocks) if selected_src is None else set()
     clean_candidate_blocks = (
