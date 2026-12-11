@@ -3110,3 +3110,143 @@ def test_finish_reason_allowlist_fails_closed_on_non_stop_values(tmp_path: Path)
             rec["finish_reason"] = good_fr
         p.write_text(json.dumps(rec), encoding="utf-8")
         assert refinalize_document(doc_dir, r, apply=False)[0].outcome == "verified", repr(good_fr)
+
+
+def test_gh1434_units_colonless_notes_and_bare_dates_do_not_clear_as_furniture(
+    tmp_path: Path,
+) -> None:
+    """GH-1434: recurring units/stub lines, colonless notes, and bare date lines without
+    recurrence MUST stay unresolved under ``refinalize_document(..., apply=True)``."""
+    from socr.core.manifest import BORN_DIGITAL_KEEP_SENTENCES_FLAG
+
+    body_prose = "Real spending expanded moderately in the first half."
+
+    def _run_case(
+        label: str,
+        *,
+        edge_line: str,
+        tagged_furniture: str,
+        other_pages: tuple[str, ...] = (),
+    ) -> list:
+        doc_name = f"fed-1434-{label}"
+        doc_dir = _make_finished_doc(
+            tmp_path / f"out_{label}",
+            doc_name,
+            page_text=(
+                f"{BORN_DIGITAL_KEEP_SENTENCES_FLAG.format(page_num=1)}\n\n"
+                "[page 1 failed: unverifiable table — see image]\n\n"
+                f"{edge_line}\n\n"
+                f"{body_prose}"
+            ),
+            status="error",
+            failure_mode="table_withheld",
+            clauses=[
+                {"check": "table_structure", "result": "FAIL", "scope": "table", "reason": "x"}
+            ],
+            audit_events=[
+                {"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}}
+            ],
+            trust_reasons=["table_ladder_withheld"],
+        )
+        for idx, other_edge in enumerate(other_pages, start=2):
+            _add_clean_page(doc_dir, idx, f"{other_edge}\n\nOther page {idx} prose.")
+        before = _snapshot_tree(doc_dir)
+        r_dir = tmp_path / f"r_{label}"
+        _write_reading(
+            r_dir,
+            "out_ocria",
+            doc_name,
+            1,
+            text=f"{tagged_furniture}\n\n{_HTML_REAL_TABLE}\n\n{body_prose}",
+            model="ocria-1",
+        )
+        _write_reading(
+            r_dir,
+            "out_lighton",
+            doc_name,
+            1,
+            text=f"{_HTML_REAL_TABLE_EXPANDED}\n\n{body_prose}",
+            model="lighton-2",
+        )
+        res = refinalize_document(doc_dir, r_dir, apply=True)
+        assert len(res) == 1
+        if res[0].outcome == "unresolved":
+            assert res[0].after_status != "success"
+            assert _snapshot_tree(doc_dir) == before
+        return res
+
+    # 1. Recurring units/stub lines (>= 3 pages total) tagged <page_header> -> unresolved.
+    for idx, unit_line in enumerate(
+        (
+            "Billions of dollars",
+            "Percent",
+            "Percent change, annual rate",
+            "SAAR",
+            "Basis points",
+            "Percentage points",
+            "Index",
+            "Ratio",
+            "Share",
+            "Millions of dollars",
+            "Thousands",
+        )
+    ):
+        res = _run_case(
+            f"unit-{idx}",
+            edge_line=unit_line,
+            tagged_furniture=f"<page_header>{unit_line}</page_header>",
+            other_pages=(unit_line, unit_line),
+        )
+        assert res[0].outcome == "unresolved", unit_line
+
+    # 2. Colonless notes recurring on >= 3 pages and tagged -> unresolved.
+    for idx, note_line in enumerate(
+        (
+            "Note shaded areas are recessions",
+            "Notes shaded areas are recessions",
+            "Footnote excludes motor vehicles",
+        )
+    ):
+        res = _run_case(
+            f"note-{idx}",
+            edge_line=note_line,
+            tagged_furniture=f"<page_footer>{note_line}</page_footer>",
+            other_pages=(note_line, note_line),
+        )
+        assert res[0].outcome == "unresolved", note_line
+
+    # 3. Bare date line with no recurrence -> unresolved in <page_footer> or <page_header>.
+    for tag in ("page_footer", "page_header"):
+        res_none = _run_case(
+            f"date-no-rec-{tag}",
+            edge_line="June 10, 2015",
+            tagged_furniture=f"<{tag}>June 10, 2015</{tag}>",
+        )
+        assert res_none[0].outcome == "unresolved", tag
+
+    res_one = _run_case(
+        "date-one-other",
+        edge_line="June 10, 2015",
+        tagged_furniture="<page_footer>June 10, 2015</page_footer>",
+        other_pages=("June 10, 2015",),
+    )
+    assert res_one[0].outcome == "unresolved"
+
+    # 3b. Astra P0: a non-date slot embedded between date components must NOT
+    # coalesce into a date match across the gap (leaves "2015" unresolved).
+    res_split_date = _run_case(
+        "date-split-by-page-num",
+        edge_line="June 10, Page 2 2015",
+        tagged_furniture="<page_footer>June 10, Page 2 2015</page_footer>",
+    )
+    assert res_split_date[0].outcome == "unresolved"
+
+    # Positive control: a bare date recurring as an edge line on >= 2 other pages clears.
+    res_rec = _run_case(
+        "date-recurring",
+        edge_line="June 10, 2015",
+        tagged_furniture="<page_footer>June 10, 2015</page_footer>",
+        other_pages=("June 10, 2015", "June 10, 2015"),
+    )
+    assert res_rec[0].outcome == "verified"
+    assert res_rec[0].after_status == "success"

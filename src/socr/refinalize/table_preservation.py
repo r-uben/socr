@@ -56,22 +56,48 @@ _WORD_RE = re.compile(r"[A-Za-z]{4,}")
 #: same document as an edge line and carries no caption/source/note markers or non-slot digits.
 _FURNITURE_CONTENT_DISQUALIFIER_RE = re.compile(
     r"\b(?:foot)?notes?\s*[:.]"
+    r"|^\s*(?:foot)?notes?\b"
     r"|\bsources?\s*:"
-    r"|^\s*[*†‡§]\s+",
+    r"|^\s*[*†‡§]\s+"
+    r"|\b(?:"
+    r"percent(?:age(?:\s+points?)?)?"
+    r"|per\s+cent"
+    r"|billions?"
+    r"|millions?"
+    r"|thousands?"
+    r"|trillions?"
+    r"|dollars?"
+    r"|index(?:es)?"
+    r"|indices"
+    r"|annual\s+rates?"
+    r"|saar"
+    r"|nsa"
+    r"|seasonally\s+adjusted"
+    r"|basis\s+points?"
+    r"|ratios?"
+    r"|shares?"
+    r")\b",
     re.IGNORECASE,
 )
-_FURNITURE_SLOT_RE = re.compile(
+_FURNITURE_DATE_SLOT_PATTERN = (
+    r"\b(?:January|February|March|April|May|June|July|August|September|October|November|December"
+    r"|Jan\.?|Feb\.?|Mar\.?|Apr\.?|Jun\.?|Jul\.?|Aug\.?|Sept?\.?|Oct\.?|Nov\.?|Dec\.?)"
+    r"\s+\d{1,2}(?:\s*[-–—]\s*\d{1,2})?(?:,\s*(?:19|20)\d{2})?\b"
+)
+_FURNITURE_NON_DATE_SLOT_PATTERN = (
     r"\bPage\s+\d+(?:\s+of\s+\d+)?\b"
     r"|\b(?:[IVX]{1,5}|[A-Z])-\d+\b"
     r"|^\s*-?\s*\d+\s*-?\s*$"
-    r"|\b(?:January|February|March|April|May|June|July|August|September|October|November|December"
-    r"|Jan\.?|Feb\.?|Mar\.?|Apr\.?|Jun\.?|Jul\.?|Aug\.?|Sept?\.?|Oct\.?|Nov\.?|Dec\.?)"
-    r"\s+\d{1,2}(?:\s*[-–—]\s*\d{1,2})?(?:,\s*(?:19|20)\d{2})?\b"
     r"|\bClass\s+[IVX0-9]+\s+FOMC\b"
     r"|\b(?:Part|Section|Class|Volume|Vol\.|Chapter|Appendix)\s+(?:\d+|[IVX]{1,5})\b"
     r"|\bAuthorized\s+for\s+Public\s+Release\b"
     r"|\bRestricted\s*\(FR\)"
-    r"|\b(?:Strictly\s+)?Confidential(?:\s*\(FR\))?\b",
+    r"|\b(?:Strictly\s+)?Confidential(?:\s*\(FR\))?\b"
+)
+_FURNITURE_DATE_SLOT_RE = re.compile(_FURNITURE_DATE_SLOT_PATTERN, re.IGNORECASE)
+_FURNITURE_NON_DATE_SLOT_RE = re.compile(_FURNITURE_NON_DATE_SLOT_PATTERN, re.IGNORECASE)
+_FURNITURE_SLOT_RE = re.compile(
+    f"(?P<nondate>{_FURNITURE_NON_DATE_SLOT_PATTERN})|(?P<date>{_FURNITURE_DATE_SLOT_PATTERN})",
     re.IGNORECASE,
 )
 _PAGE_NUMBER_BLOCK_RE = re.compile(r"<page_number(?:\s[^>]*)?>.*?</page_number>", re.I | re.S)
@@ -194,19 +220,37 @@ def _furniture_residue_skeleton(text: str, *, raw_block: str = "") -> tuple[bool
     Returns ``(digits_ok, matched_slot, skeleton)`` where ``digits_ok`` is False if any
     digit survives outside recognized slots (page numbers, section-page codes, full
     calendar dates, structural Part/Section/Class labels, or FOMC release stamps).
+    Pure-date-only lines (matching a calendar date slot with no non-date furniture slot
+    and no alphabetic residue) are assigned a ``__date__:...`` skeleton so they must
+    still satisfy edge-line + multi-page recurrence rather than clearing on a 1-page doc.
     """
     inner = _FURNITURE_TAG_RE.sub("", text).strip()
-    residual, slot_hits = _FURNITURE_SLOT_RE.subn("", inner)
-    matched_slot = slot_hits > 0
+    non_date_hits = 0
+    date_hits = 0
+
+    def _consume_slot(match: re.Match[str]) -> str:
+        nonlocal non_date_hits, date_hits
+        if match.group("nondate") is not None:
+            non_date_hits += 1
+        elif match.group("date") is not None:
+            date_hits += 1
+        return " "
+
+    residual = _FURNITURE_SLOT_RE.sub(_consume_slot, inner)
+    matched_non_date_slot = non_date_hits > 0
+    matched_slot = matched_non_date_slot or date_hits > 0
     if raw_block and re.search(r"\d", residual):
         for pn_m in _PAGE_NUMBER_BLOCK_RE.finditer(raw_block):
             pn_val = _FURNITURE_TAG_RE.sub("", pn_m.group(0)).strip()
             if _SIMPLE_PAGE_NUM_RE.fullmatch(pn_val):
                 residual = residual.replace(pn_val, "", 1)
                 matched_slot = True
+                matched_non_date_slot = True
     if re.search(r"\d", residual):
         return False, matched_slot, ""
     skeleton = " ".join(re.findall(r"[a-z]+", residual.lower()))
+    if not skeleton and date_hits > 0 and not matched_non_date_slot:
+        skeleton = f"__date__:{' '.join(re.findall(r'[a-z0-9]+', inner.lower()))}"
     return True, matched_slot, skeleton
 
 
@@ -238,11 +282,11 @@ def _safe_stripped_furniture_text(
     :func:`_clean_reading_for_ship`.
 
     Fail-closed requirements on every candidate furniture block:
-      * single line with no caption/source/note/bullet markers and no non-slot digits;
-      * either pure page-number/date/release-stamp furniture (empty non-slot alphabetic
-        residue with at least one matched slot), OR its exact non-slot skeleton matches
-        an edge line of *old_prose* AND recurs as an edge line on >= 2 other pages of
-        the same document.
+      * single line with no caption/source/note/units/bullet markers and no non-slot digits;
+      * either pure non-date slot furniture (page-number/release-stamp with empty non-slot
+        alphabetic residue and at least one non-date slot), OR its exact skeleton (including
+        pure-date-only ``__date__:...``) matches an edge line of *old_prose* AND recurs as
+        an edge line on >= 2 other pages of the same document.
     """
     if not raw_text:
         return ""
