@@ -15,10 +15,13 @@ import fitz
 import pytest
 
 from socr.core import text_coverage
+from socr.core.audit_log import AuditEvent, RunAudit
 from socr.core.config import EngineType, PipelineConfig
 from socr.core.marks import Check, CheckResult, page_unchecked_clause_mark
 from socr.core.providers import PROFILE_QWEN_LOCAL
+from socr.core.refinalize_parity import pages_not_success_note
 from socr.core.result import FailureMode
+from socr.core.tables_trust import build_tables_trust, trust_note
 from socr.pipeline.orchestrator import UnifiedPipeline
 from socr.refinalize import ncfail
 
@@ -1095,11 +1098,11 @@ def test_incomplete_document_stays_partial(tmp_path: Path, retry: bool, blocker:
         ncfail.refinalize_document(doc, readings, apply=True)
     meta_path = doc / "metadata.json"
     meta = json.loads(meta_path.read_text())
-    if blocker in ("missing", "missing-with-error", "audit", "non-terminal"):
+    if blocker in ("missing", "missing-with-error", "audit", "non-terminal", "trust"):
         meta["pages"] = 2
     if blocker in ("error", "missing-with-error"):
         meta["error"] = "missing page"
-    if blocker in ("audit", "non-terminal"):
+    if blocker in ("audit", "non-terminal", "trust"):
         sibling = {
             "page_num": 2,
             "terminal": blocker != "non-terminal",
@@ -1124,7 +1127,7 @@ def test_incomplete_document_stays_partial(tmp_path: Path, retry: bool, blocker:
         (doc / "tables_trust.json").mkdir()
     if blocker == "trust":
         (doc / "tables_trust.json").write_text(
-            json.dumps({"untrusted_pages": [1], "pages": {"1": {"reasons": ["disputed table"]}}})
+            json.dumps({"untrusted_pages": [2], "pages": {"2": {"reasons": ["disputed table"]}}})
         )
     meta_path.write_text(json.dumps(meta))
 
@@ -1165,3 +1168,1291 @@ def test_asset_target_normalization_is_shared() -> None:
     from socr.refinalize import tables
 
     assert ncfail._normalize_asset_target is tables._normalize_figure_target
+
+
+@pytest.mark.parametrize(
+    "initial_error",
+    [
+        (
+            "page(s) 1 did not finish with status success and a passing audit; "
+            "untrusted tables on 1 page(s), 1 flag(s) (see tables_trust.json)"
+        ),
+        "page(s) 1 produced no usable output",
+    ],
+)
+def test_resolved_ncfail_page_clears_stale_error_and_tables_trust_to_completed(
+    tmp_path: Path, initial_error: str
+) -> None:
+    """GH-1462: a doc whose only failure was the ncfail page (with stale ``meta['error']``
+    and stale ``tables_trust.json`` entry on that page) becomes ``completed`` with empty error."""
+    out, doc_dir = _make_run(tmp_path)
+    rdir = _write_readings(tmp_path)
+
+    alog = json.loads((doc_dir / "audit_log.json").read_text(encoding="utf-8"))
+    alog["events"].insert(
+        0, {"page_num": 1, "kind": "table_structure_failed", "detail": "native split"}
+    )
+    (doc_dir / "audit_log.json").write_text(json.dumps(alog, indent=2), encoding="utf-8")
+
+    (doc_dir / "tables_trust.json").write_text(
+        json.dumps(
+            {
+                "pdf_filename": f"{_DOC}.pdf",
+                "untrusted_page_count": 1,
+                "untrusted_pages": [1],
+                "table_flags_n": 1,
+                "counts_by_kind": {"table_structure_failed": 1},
+                "resolved_by_escalation": [],
+                "patch_eligible_pages": [],
+                "pages": {
+                    "1": {
+                        "flagged": True,
+                        "reasons": ["table_structure_failed"],
+                        "patch_eligible": False,
+                        "details": ["table_structure_failed: native split"],
+                    }
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    for p in (doc_dir / "metadata.json", out / "metadata.json"):
+        data = json.loads(p.read_text(encoding="utf-8"))
+        target = data["files"][f"{_DOC}.pdf"] if "files" in data else data
+        target["error"] = initial_error
+        target["tables"] = {
+            "shipped_text": 0,
+            "verified_text": 0,
+            "unverified_text": 0,
+            "withheld": 0,
+        }
+        p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    res = ncfail.refinalize_document(doc_dir, rdir, apply=True)
+    assert [r.outcome for r in res] == ["verified"]
+
+    meta = json.loads((doc_dir / "metadata.json").read_text(encoding="utf-8"))
+    root_entry = json.loads((out / "metadata.json").read_text(encoding="utf-8"))["files"][
+        f"{_DOC}.pdf"
+    ]
+    assert meta["status"] == "completed"
+    assert not meta.get("error")
+    assert root_entry["status"] == "completed"
+    assert not root_entry.get("error")
+    assert meta["tables"] == {
+        "shipped_text": 1,
+        "verified_text": 1,
+        "unverified_text": 0,
+        "withheld": 0,
+    }
+
+    trust = json.loads((doc_dir / "tables_trust.json").read_text(encoding="utf-8"))
+    assert trust["untrusted_pages"] == []
+    assert trust["untrusted_page_count"] == 0
+    assert trust["table_flags_n"] == 0
+    assert trust["counts_by_kind"] == {}
+    assert trust["pages"] == {}
+
+    # Subsequent apply is an exact 0-byte no-op.
+    after = _snapshot(out)
+    assert ncfail.refinalize_document(doc_dir, rdir, apply=True) == []
+    assert _snapshot(out) == after
+
+
+def test_unresolved_sibling_or_other_page_trust_stays_partial_with_error_and_trust_intact(
+    tmp_path: Path,
+) -> None:
+    """GH-1462: a doc with a second unresolved failure or an untrusted table on another page
+    stays ``partial`` with its unresolved error and non-rebuilt trust entry intact."""
+    # Case A: page 1 verified by ncfail; page 2 has an unresolved warning + unshipped figure note.
+    out_a, doc_a = _make_run(tmp_path / "unresolved_p2")
+    p2_sidecar = {
+        "page_num": 2,
+        "terminal": True,
+        "status": "warning",
+        "failure_mode": "audit_failed",
+        "audit_passed": False,
+        "engine": "native",
+        "winning_output": {"page_num": 2, "text": "Page 2 text", "status": "warning"},
+    }
+    (doc_a / "pages" / "00002.json").write_text(json.dumps(p2_sidecar, indent=2), encoding="utf-8")
+    (doc_a / "pages" / "00002.md").write_text("Page 2 text", encoding="utf-8")
+    (doc_a / f"{_DOC}.md").write_text(
+        f"## Page 1\n\n{_BROKEN_NATIVE}\n\n## Page 2\n\nPage 2 text\n", encoding="utf-8"
+    )
+    for p in (doc_a / "metadata.json", out_a / "metadata.json"):
+        data = json.loads(p.read_text(encoding="utf-8"))
+        target = data["files"][f"{_DOC}.pdf"] if "files" in data else data
+        target["pages"] = 2
+        target["pages_warned"] = 2
+        target["error"] = (
+            "page(s) 1, 2 did not finish with status success and a passing audit; "
+            "unshipped figures on page 2"
+        )
+        p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    rdir_a = _write_readings(tmp_path / "unresolved_p2")
+    res_a = ncfail.refinalize_document(doc_a, rdir_a, apply=True)
+    assert [r.outcome for r in res_a] == ["verified"]
+
+    meta_a = json.loads((doc_a / "metadata.json").read_text(encoding="utf-8"))
+    root_a = json.loads((out_a / "metadata.json").read_text(encoding="utf-8"))["files"][
+        f"{_DOC}.pdf"
+    ]
+    expected_err_a = (
+        "page(s) 2 did not finish with status success and a passing audit; "
+        "unshipped figures on page 2"
+    )
+    assert meta_a["status"] == "partial"
+    assert meta_a["error"] == expected_err_a
+    assert root_a["status"] == "partial"
+    assert root_a["error"] == expected_err_a
+
+    # Case B: page 1 verified by ncfail; page 2 is clean success in sidecar, but carries an
+    # untrusted table in tables_trust.json. Page 1 trust clears, page 2 trust stays intact.
+    out_b, doc_b = _make_run(tmp_path / "trust_p2")
+    p2_clean = {
+        "page_num": 2,
+        "terminal": True,
+        "status": "success",
+        "failure_mode": "none",
+        "audit_passed": True,
+        "engine": "qwen",
+        "winning_output": {"page_num": 2, "text": "Page 2 table", "status": "success"},
+    }
+    (doc_b / "pages" / "00002.json").write_text(json.dumps(p2_clean, indent=2), encoding="utf-8")
+    (doc_b / "pages" / "00002.md").write_text("Page 2 table", encoding="utf-8")
+    (doc_b / f"{_DOC}.md").write_text(
+        f"## Page 1\n\n{_BROKEN_NATIVE}\n\n## Page 2\n\nPage 2 table\n", encoding="utf-8"
+    )
+    alog_b = json.loads((doc_b / "audit_log.json").read_text(encoding="utf-8"))
+    alog_b["events"].insert(
+        0, {"page_num": 1, "kind": "table_structure_failed", "detail": "native split"}
+    )
+    (doc_b / "audit_log.json").write_text(json.dumps(alog_b, indent=2), encoding="utf-8")
+    (doc_b / "tables_trust.json").write_text(
+        json.dumps(
+            {
+                "pdf_filename": f"{_DOC}.pdf",
+                "untrusted_page_count": 2,
+                "untrusted_pages": [1, 2],
+                "table_flags_n": 2,
+                "counts_by_kind": {"table_structure_failed": 1, "dualpass_flagged": 1},
+                "resolved_by_escalation": [],
+                "patch_eligible_pages": [2],
+                "pages": {
+                    "1": {
+                        "flagged": True,
+                        "reasons": ["table_structure_failed"],
+                        "patch_eligible": False,
+                        "details": ["table_structure_failed: native split"],
+                    },
+                    "2": {
+                        "flagged": True,
+                        "reasons": ["dualpass_flagged"],
+                        "patch_eligible": True,
+                        "details": ["dualpass_flagged: number mismatch"],
+                    },
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    for p in (doc_b / "metadata.json", out_b / "metadata.json"):
+        data = json.loads(p.read_text(encoding="utf-8"))
+        target = data["files"][f"{_DOC}.pdf"] if "files" in data else data
+        target["pages"] = 2
+        target["pages_succeeded"] = 1
+        target["pages_warned"] = 1
+        target["error"] = (
+            "page(s) 1 did not finish with status success and a passing audit; "
+            "untrusted tables on 2 page(s), 2 flag(s) (see tables_trust.json)"
+        )
+        p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    rdir_b = _write_readings(tmp_path / "trust_p2")
+    res_b = ncfail.refinalize_document(doc_b, rdir_b, apply=True)
+    assert [r.outcome for r in res_b] == ["verified"]
+
+    meta_b = json.loads((doc_b / "metadata.json").read_text(encoding="utf-8"))
+    root_b = json.loads((out_b / "metadata.json").read_text(encoding="utf-8"))["files"][
+        f"{_DOC}.pdf"
+    ]
+    expected_err_b = "untrusted tables on 1 page(s), 1 flag(s) (see tables_trust.json)"
+    assert meta_b["status"] == "partial"
+    assert meta_b["error"] == expected_err_b
+    assert root_b["status"] == "partial"
+    assert root_b["error"] == expected_err_b
+
+    trust_b = json.loads((doc_b / "tables_trust.json").read_text(encoding="utf-8"))
+    assert trust_b["untrusted_pages"] == [2]
+    assert trust_b["untrusted_page_count"] == 1
+    assert trust_b["table_flags_n"] == 1
+    assert trust_b["counts_by_kind"] == {"dualpass_flagged": 1}
+    assert trust_b["patch_eligible_pages"] == [2]
+    assert list(trust_b["pages"]) == ["2"]
+
+
+def test_crash_recovery_heals_stale_tables_trust_and_error_note(tmp_path: Path) -> None:
+    """GH-1462: when sidecar 1 was already committed with ``native_coverage_two_reader_verified``
+    but ``tables_trust.json`` and ``metadata.json`` still carry stale pre-commit entries,
+    dry-run writes nothing and ``apply=True`` heals trust, error, and status."""
+    out, doc_dir = _make_run(tmp_path)
+    rdir = _write_readings(tmp_path)
+    alog = json.loads((doc_dir / "audit_log.json").read_text(encoding="utf-8"))
+    alog["events"].insert(
+        0, {"page_num": 1, "kind": "table_structure_failed", "detail": "native split"}
+    )
+    (doc_dir / "audit_log.json").write_text(json.dumps(alog, indent=2), encoding="utf-8")
+    assert [r.outcome for r in ncfail.refinalize_document(doc_dir, rdir, apply=True)] == [
+        "verified"
+    ]
+
+    # Simulate pre-sync crash state after sidecar commit.
+    (doc_dir / "tables_trust.json").write_text(
+        json.dumps(
+            {
+                "pdf_filename": f"{_DOC}.pdf",
+                "untrusted_page_count": 1,
+                "untrusted_pages": [1],
+                "table_flags_n": 1,
+                "counts_by_kind": {"table_structure_failed": 1},
+                "pages": {"1": {"flagged": True, "reasons": ["table_structure_failed"]}},
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    for p in (doc_dir / "metadata.json", out / "metadata.json"):
+        data = json.loads(p.read_text(encoding="utf-8"))
+        target = data["files"][f"{_DOC}.pdf"] if "files" in data else data
+        target["status"] = "partial"
+        target["error"] = (
+            "page(s) 1 did not finish with status success and a passing audit; "
+            "untrusted tables on 1 page(s), 1 flag(s) (see tables_trust.json)"
+        )
+        p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    before_dry = _snapshot(out)
+    assert ncfail.refinalize_document(doc_dir, rdir, apply=False) == []
+    assert _snapshot(out) == before_dry
+
+    assert ncfail.refinalize_document(doc_dir, rdir, apply=True) == []
+    meta = json.loads((doc_dir / "metadata.json").read_text(encoding="utf-8"))
+    root_entry = json.loads((out / "metadata.json").read_text(encoding="utf-8"))["files"][
+        f"{_DOC}.pdf"
+    ]
+    trust = json.loads((doc_dir / "tables_trust.json").read_text(encoding="utf-8"))
+    assert meta["status"] == "completed" and not meta.get("error")
+    assert root_entry["status"] == "completed" and not root_entry.get("error")
+    assert trust["untrusted_pages"] == []
+    assert trust["pages"] == {}
+
+
+@pytest.mark.parametrize("fail_target", [ncfail.LOG_NAME, "00001.json"])
+def test_crash_before_sidecar_commit_leaves_tables_trust_intact_and_recovers(
+    tmp_path: Path, monkeypatch, fail_target: str
+) -> None:
+    """Blocker #1: crashing after ``audit_log.json`` write and before/at sidecar commit must
+    NOT prune ``tables_trust.json``; rerun recovers cleanly and prunes only after commit."""
+    out, doc_dir = _make_run(tmp_path)
+    rdir = _write_readings(tmp_path)
+
+    alog = json.loads((doc_dir / "audit_log.json").read_text(encoding="utf-8"))
+    alog["events"].insert(
+        0, {"page_num": 1, "kind": "table_structure_failed", "detail": "native split"}
+    )
+    (doc_dir / "audit_log.json").write_text(json.dumps(alog, indent=2), encoding="utf-8")
+
+    trust_payload = {
+        "pdf_filename": f"{_DOC}.pdf",
+        "untrusted_page_count": 1,
+        "untrusted_pages": [1],
+        "table_flags_n": 1,
+        "counts_by_kind": {"table_structure_failed": 1},
+        "resolved_by_escalation": [],
+        "patch_eligible_pages": [],
+        "pages": {
+            "1": {
+                "flagged": True,
+                "reasons": ["table_structure_failed"],
+                "patch_eligible": False,
+                "details": ["table_structure_failed: native split"],
+            }
+        },
+    }
+    (doc_dir / "tables_trust.json").write_text(
+        json.dumps(trust_payload, indent=2), encoding="utf-8"
+    )
+    for p in (doc_dir / "metadata.json", out / "metadata.json"):
+        data = json.loads(p.read_text(encoding="utf-8"))
+        target = data["files"][f"{_DOC}.pdf"] if "files" in data else data
+        target["error"] = (
+            "page(s) 1 did not finish with status success and a passing audit; "
+            "untrusted tables on 1 page(s), 1 flag(s) (see tables_trust.json)"
+        )
+        p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    old_sidecar_bytes = (doc_dir / "pages" / "00001.json").read_bytes()
+    old_trust_bytes = (doc_dir / "tables_trust.json").read_bytes()
+    real_write_json = ncfail.write_json
+
+    def crash_before_sidecar(path: Path, data: dict) -> None:
+        if path.name == fail_target:
+            raise OSError(f"simulated crash writing {fail_target}")
+        real_write_json(path, data)
+
+    with monkeypatch.context() as m:
+        m.setattr(ncfail, "write_json", crash_before_sidecar)
+        rc = ncfail.main([str(out), "--readings-dir", str(rdir), "--apply"])
+    assert rc == 1
+
+    # audit_log.json was already updated, yet sidecar and tables_trust.json remain intact.
+    alog_mid = json.loads((doc_dir / "audit_log.json").read_text(encoding="utf-8"))
+    assert any(
+        e.get("kind") == ncfail.NATIVE_COVERAGE_TWO_READER_VERIFIED_KIND for e in alog_mid["events"]
+    )
+    assert (doc_dir / "pages" / "00001.json").read_bytes() == old_sidecar_bytes
+    assert (doc_dir / "tables_trust.json").read_bytes() == old_trust_bytes
+
+    # Rerun without the fault: commits sidecar, then prunes tables_trust.json & heals metadata.
+    assert ncfail.main([str(out), "--readings-dir", str(rdir), "--apply"]) == 0
+    sc = json.loads((doc_dir / "pages" / "00001.json").read_text(encoding="utf-8"))
+    assert sc["status"] == "success" and sc["audit_passed"] is True
+    trust_after = json.loads((doc_dir / "tables_trust.json").read_text(encoding="utf-8"))
+    assert trust_after["untrusted_pages"] == [] and trust_after["pages"] == {}
+    meta_after = json.loads((doc_dir / "metadata.json").read_text(encoding="utf-8"))
+    assert meta_after["status"] == "completed" and not meta_after.get("error")
+    alog_after = json.loads((doc_dir / "audit_log.json").read_text(encoding="utf-8"))
+    assert (
+        sum(
+            1
+            for e in alog_after["events"]
+            if e.get("kind") == ncfail.NATIVE_COVERAGE_TWO_READER_VERIFIED_KIND
+        )
+        == 1
+    )
+
+
+@pytest.mark.parametrize(
+    "trust_text",
+    [
+        json.dumps({"pages": "damaged", "untrusted_pages": []}),
+        json.dumps({"pages": []}),
+        json.dumps({}),
+        json.dumps({"pages": {}, "untrusted_pages": [], "untrusted_page_count": 1}),
+        json.dumps(
+            {
+                "pages": {},
+                "untrusted_pages": [],
+                "counts_by_kind": {"table_structure_failed": 1},
+                "patch_eligible_pages": [2],
+            }
+        ),
+        json.dumps(
+            {
+                "pages": {"1": {"reasons": ["table_structure_failed"]}},
+                "untrusted_pages": [1],
+                "counts_by_kind": {},
+            }
+        ),
+        json.dumps(
+            {
+                "pages": {"1": {"reasons": ["table_structure_failed"]}},
+                "untrusted_pages": [1],
+                "patch_eligible_pages": [2],
+            }
+        ),
+        json.dumps(
+            {
+                "pages": {"1": {"reasons": ["table_structure_failed"]}},
+                "untrusted_pages": [1],
+                "patch_eligible_pages": [0],
+            }
+        ),
+        json.dumps(
+            {
+                "pages": {"1": {"reasons": ["table_structure_failed"]}},
+                "untrusted_pages": [1],
+                "counts_by_kind": {"table_structure_failed": -1},
+            }
+        ),
+        json.dumps(
+            {
+                "pages": {
+                    "1": {"reasons": ["table_structure_failed"]},
+                    "2": {"reasons": ["dualpass_flagged"], "row_corroboration_failed": False},
+                },
+                "untrusted_pages": [1, 2],
+                "row_corroboration_failed_pages": [2],
+            }
+        ),
+        json.dumps(
+            {
+                "pages": {
+                    "1": {"reasons": ["table_structure_failed"]},
+                    "2": {"reasons": ["dualpass_flagged"], "patch_eligible": False},
+                },
+                "untrusted_pages": [1, 2],
+                "patch_eligible_pages": [2],
+            }
+        ),
+        None,
+    ],
+    ids=[
+        "pages-str",
+        "pages-list",
+        "empty-dict",
+        "mismatched-count",
+        "contradictory-empty-with-counts-and-patch-eligible",
+        "contradictory-nonempty-with-zero-counts",
+        "contradictory-patch-eligible-not-subset",
+        "contradictory-patch-eligible-non-positive",
+        "contradictory-negative-count",
+        "contradictory-row-corroboration-failed-bool",
+        "contradictory-patch-eligible-bool",
+        "missing-file",
+    ],
+)
+def test_malformed_or_missing_tables_trust_preserves_file_note_and_partial_status(
+    tmp_path: Path, trust_text: str | None
+) -> None:
+    """Blocker #2: missing or structurally malformed ``tables_trust.json`` must NEVER drop an
+    existing trust warning note or promote the document to ``completed``."""
+    out, doc_dir = _make_run(tmp_path)
+    rdir = _write_readings(tmp_path)
+    trust_note_str = "untrusted tables on 1 page(s), 1 flag(s) (see tables_trust.json)"
+    for p in (doc_dir / "metadata.json", out / "metadata.json"):
+        data = json.loads(p.read_text(encoding="utf-8"))
+        target = data["files"][f"{_DOC}.pdf"] if "files" in data else data
+        target["error"] = (
+            f"page(s) 1 did not finish with status success and a passing audit; {trust_note_str}"
+        )
+        p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    trust_path = doc_dir / "tables_trust.json"
+    if trust_text is not None:
+        trust_path.write_text(trust_text, encoding="utf-8")
+
+    res = ncfail.refinalize_document(doc_dir, rdir, apply=True)
+    assert [r.outcome for r in res] == ["verified"]
+
+    if trust_text is not None:
+        assert trust_path.read_text(encoding="utf-8") == trust_text
+    else:
+        assert not trust_path.exists()
+
+    meta = json.loads((doc_dir / "metadata.json").read_text(encoding="utf-8"))
+    root_entry = json.loads((out / "metadata.json").read_text(encoding="utf-8"))["files"][
+        f"{_DOC}.pdf"
+    ]
+    assert meta["status"] == "partial"
+    assert meta.get("error") == trust_note_str
+    assert root_entry["status"] == "partial"
+    assert root_entry.get("error") == trust_note_str
+
+    # Re-applying is a 0-byte no-op and still preserves file, warning note, and partial status.
+    snap = _snapshot(out)
+    assert ncfail.refinalize_document(doc_dir, rdir, apply=True) == []
+    assert _snapshot(out) == snap
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "sidecar_distrust_after_verified",
+        "audit_log_distrust_without_verified",
+        "audit_log_distrust_after_verified",
+        "missing_audit_log",
+        "empty_audit_log",
+        "sibling_only_verified_in_audit_log",
+    ],
+)
+def test_distrust_after_verified_or_unlogged_verification_never_prunes_tables_trust(
+    tmp_path: Path, case: str
+) -> None:
+    """Blocker #3 + Astra P0: ``_verified_ncfail_pages`` must fail closed unless verification
+    for the page itself supersedes distrust in both sidecar and ``audit_log.json``."""
+    out, doc_dir = _make_run(tmp_path)
+    rdir = _write_readings(tmp_path)
+    assert [r.outcome for r in ncfail.refinalize_document(doc_dir, rdir, apply=True)] == [
+        "verified"
+    ]
+
+    distrust_ev = {
+        "page_num": 1,
+        "kind": "table_structure_failed",
+        "detail": "late table distrust",
+    }
+    verified_ev = {
+        "page_num": 1,
+        "kind": ncfail.NATIVE_COVERAGE_TWO_READER_VERIFIED_KIND,
+        "engine": ncfail.TOOL,
+        "detail": "verified",
+    }
+
+    sc_path = doc_dir / "pages" / "00001.json"
+    sc = json.loads(sc_path.read_text(encoding="utf-8"))
+    alog_path = doc_dir / "audit_log.json"
+    if case == "sidecar_distrust_after_verified":
+        sc["audit_events"].append(distrust_ev)
+        sc_path.write_text(json.dumps(sc, indent=2), encoding="utf-8")
+    elif case == "audit_log_distrust_without_verified":
+        alog_path.write_text(json.dumps({"events": [distrust_ev]}, indent=2), encoding="utf-8")
+    elif case == "audit_log_distrust_after_verified":
+        alog_path.write_text(
+            json.dumps({"events": [verified_ev, distrust_ev]}, indent=2), encoding="utf-8"
+        )
+    elif case == "missing_audit_log":
+        alog_path.unlink()
+    elif case == "empty_audit_log":
+        alog_path.write_text(json.dumps({"events": []}, indent=2), encoding="utf-8")
+    elif case == "sibling_only_verified_in_audit_log":
+        sib_verified = {**verified_ev, "page_num": 2}
+        alog_path.write_text(
+            json.dumps({"events": [distrust_ev, sib_verified]}, indent=2), encoding="utf-8"
+        )
+
+    trust_payload = {
+        "pdf_filename": f"{_DOC}.pdf",
+        "untrusted_page_count": 1,
+        "untrusted_pages": [1],
+        "table_flags_n": 1,
+        "counts_by_kind": {"table_structure_failed": 1},
+        "pages": {"1": {"flagged": True, "reasons": ["table_structure_failed"]}},
+    }
+    (doc_dir / "tables_trust.json").write_text(
+        json.dumps(trust_payload, indent=2), encoding="utf-8"
+    )
+    trust_note_str = "untrusted tables on 1 page(s), 1 flag(s) (see tables_trust.json)"
+    for p in (doc_dir / "metadata.json", out / "metadata.json"):
+        data = json.loads(p.read_text(encoding="utf-8"))
+        target = data["files"][f"{_DOC}.pdf"] if "files" in data else data
+        target["status"] = "partial"
+        target["error"] = trust_note_str
+        p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    old_trust_bytes = (doc_dir / "tables_trust.json").read_bytes()
+    assert ncfail.refinalize_document(doc_dir, rdir, apply=True) == []
+
+    assert (doc_dir / "tables_trust.json").read_bytes() == old_trust_bytes
+    meta = json.loads((doc_dir / "metadata.json").read_text(encoding="utf-8"))
+    root_entry = json.loads((out / "metadata.json").read_text(encoding="utf-8"))["files"][
+        f"{_DOC}.pdf"
+    ]
+    assert meta["status"] == "partial" and meta.get("error") == trust_note_str
+    assert root_entry["status"] == "partial" and root_entry.get("error") == trust_note_str
+
+
+@pytest.mark.parametrize("trigger", ["only_stale_error", "only_stale_trust"])
+def test_isolated_recovery_triggers_heal_stale_error_or_stale_trust(
+    tmp_path: Path, trigger: str
+) -> None:
+    """Blocker #4: when page counts and ``status='completed'`` are already current and ONLY a
+    stale error note OR ONLY stale ``tables_trust.json`` remains, ``apply=True`` heals it."""
+    out, doc_dir = _make_run(tmp_path)
+    rdir = _write_readings(tmp_path)
+    alog = json.loads((doc_dir / "audit_log.json").read_text(encoding="utf-8"))
+    alog["events"].insert(
+        0, {"page_num": 1, "kind": "table_structure_failed", "detail": "native split"}
+    )
+    (doc_dir / "audit_log.json").write_text(json.dumps(alog, indent=2), encoding="utf-8")
+    assert [r.outcome for r in ncfail.refinalize_document(doc_dir, rdir, apply=True)] == [
+        "verified"
+    ]
+
+    if trigger == "only_stale_error":
+        for p in (doc_dir / "metadata.json", out / "metadata.json"):
+            data = json.loads(p.read_text(encoding="utf-8"))
+            target = data["files"][f"{_DOC}.pdf"] if "files" in data else data
+            assert target["status"] == "completed" and target["pages_succeeded"] == 1
+            target["error"] = "page(s) 1 did not finish with status success and a passing audit"
+            p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    else:
+        (doc_dir / "tables_trust.json").write_text(
+            json.dumps(
+                {
+                    "pdf_filename": f"{_DOC}.pdf",
+                    "untrusted_page_count": 1,
+                    "untrusted_pages": [1],
+                    "table_flags_n": 1,
+                    "counts_by_kind": {"table_structure_failed": 1},
+                    "pages": {"1": {"flagged": True, "reasons": ["table_structure_failed"]}},
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+    before_dry = _snapshot(out)
+    assert ncfail.refinalize_document(doc_dir, rdir, apply=False) == []
+    assert _snapshot(out) == before_dry
+
+    assert ncfail.refinalize_document(doc_dir, rdir, apply=True) == []
+    meta = json.loads((doc_dir / "metadata.json").read_text(encoding="utf-8"))
+    root_entry = json.loads((out / "metadata.json").read_text(encoding="utf-8"))["files"][
+        f"{_DOC}.pdf"
+    ]
+    assert meta["status"] == "completed" and not meta.get("error")
+    assert root_entry["status"] == "completed" and not root_entry.get("error")
+    if trigger == "only_stale_trust":
+        trust = json.loads((doc_dir / "tables_trust.json").read_text(encoding="utf-8"))
+        assert trust["untrusted_pages"] == [] and trust["pages"] == {}
+
+    after = _snapshot(out)
+    assert ncfail.refinalize_document(doc_dir, rdir, apply=True) == []
+    assert _snapshot(out) == after
+
+
+@pytest.mark.parametrize(
+    ("reasons", "pre_distrust_kinds", "expected_reasons"),
+    [
+        (["disputed table"], [], ["disputed table"]),
+        (["disputed table"], ["table_structure_failed"], ["disputed table"]),
+        (["dualpass_flagged"], ["table_structure_failed"], ["dualpass_flagged"]),
+        (
+            ["table_structure_failed", "disputed table"],
+            ["table_structure_failed"],
+            ["disputed table"],
+        ),
+    ],
+    ids=[
+        "disputed-table-no-log-distrust",
+        "disputed-table-with-unrelated-log-distrust",
+        "unbacked-kind-with-other-log-distrust",
+        "mixed-prunes-only-backed-reason",
+    ],
+)
+def test_unexplained_or_unbacked_trust_reasons_stay_partial(
+    tmp_path: Path,
+    reasons: list[str],
+    pre_distrust_kinds: list[str],
+    expected_reasons: list[str],
+) -> None:
+    """Fable P0: only reasons backed by pre-verification ``TABLE_DISTRUST_KINDS`` events in
+    ``audit_log.json`` may be pruned; unexplained reasons (e.g. ``'disputed table'``) remain
+    and keep the document ``partial``."""
+    out, doc_dir = _make_run(tmp_path)
+    rdir = _write_readings(tmp_path)
+    alog = json.loads((doc_dir / "audit_log.json").read_text(encoding="utf-8"))
+    for kind in pre_distrust_kinds:
+        alog["events"].insert(0, {"page_num": 1, "kind": kind, "detail": f"{kind} detail"})
+    (doc_dir / "audit_log.json").write_text(json.dumps(alog, indent=2), encoding="utf-8")
+
+    trust_payload = {
+        "pdf_filename": f"{_DOC}.pdf",
+        "untrusted_page_count": 1,
+        "untrusted_pages": [1],
+        "table_flags_n": len(reasons),
+        "counts_by_kind": {r: 1 for r in reasons},
+        "pages": {
+            "1": {
+                "flagged": True,
+                "reasons": list(reasons),
+                "details": [f"{r}: detail" for r in reasons],
+            }
+        },
+    }
+    (doc_dir / "tables_trust.json").write_text(
+        json.dumps(trust_payload, indent=2), encoding="utf-8"
+    )
+    trust_note_str = (
+        f"untrusted tables on 1 page(s), {len(reasons)} flag(s) (see tables_trust.json)"
+    )
+    for p in (doc_dir / "metadata.json", out / "metadata.json"):
+        data = json.loads(p.read_text(encoding="utf-8"))
+        target = data["files"][f"{_DOC}.pdf"] if "files" in data else data
+        target["error"] = f"{pages_not_success_note([1])}; {trust_note_str}"
+        p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    before_trust_bytes = (doc_dir / "tables_trust.json").read_bytes()
+    res = ncfail.refinalize_document(doc_dir, rdir, apply=True)
+    assert [r.outcome for r in res] == ["verified"]
+
+    if expected_reasons == reasons:
+        assert (doc_dir / "tables_trust.json").read_bytes() == before_trust_bytes
+    trust_after = json.loads((doc_dir / "tables_trust.json").read_text(encoding="utf-8"))
+    assert trust_after["untrusted_pages"] == [1]
+    assert trust_after["pages"]["1"]["reasons"] == expected_reasons
+    assert trust_after["table_flags_n"] == len(expected_reasons)
+    assert trust_after["counts_by_kind"] == {r: 1 for r in expected_reasons}
+
+    meta = json.loads((doc_dir / "metadata.json").read_text(encoding="utf-8"))
+    root_entry = json.loads((out / "metadata.json").read_text(encoding="utf-8"))["files"][
+        f"{_DOC}.pdf"
+    ]
+    expected_note = (
+        f"untrusted tables on 1 page(s), {len(expected_reasons)} flag(s) (see tables_trust.json)"
+    )
+    assert meta["status"] == "partial" and meta.get("error") == expected_note
+    assert root_entry["status"] == "partial" and root_entry.get("error") == expected_note
+
+
+@pytest.mark.parametrize(
+    ("trust_payload", "pre_distrust"),
+    [
+        (
+            {
+                "untrusted_pages": [1],
+                "untrusted_page_count": 1,
+                "table_flags_n": 1,
+                "counts_by_kind": {"table_structure_failed": 1},
+            },
+            True,
+        ),
+        (
+            {"untrusted_pages": [1]},
+            True,
+        ),
+        (
+            {"untrusted_pages": [1]},
+            False,
+        ),
+        (
+            {"untrusted_pages": [{"page_num": 1, "reasons": ["disputed table"]}]},
+            True,
+        ),
+        (
+            {
+                "untrusted_pages": [1, 2],
+                "untrusted_page_count": 2,
+                "table_flags_n": 5,
+            },
+            True,
+        ),
+    ],
+    ids=[
+        "list-only-with-counts-and-backing-event",
+        "list-only-bare-int-with-backing-event",
+        "list-only-bare-int-without-backing-event",
+        "list-only-dict-entry",
+        "list-only-remaining-pages",
+    ],
+)
+def test_list_only_tables_trust_respects_backing_events_and_preserves_counts(
+    tmp_path: Path,
+    trust_payload: dict,
+    pre_distrust: bool,
+) -> None:
+    """Fable P0/P1 + Astra P0 #1: list-only ``tables_trust.json`` shapes (no ``pages`` dict)
+    are NEVER pruned — preserved byte-for-byte and keep the document ``partial``."""
+    out, doc_dir = _make_run(tmp_path)
+    rdir = _write_readings(tmp_path)
+    if any(ncfail._trust_entry_page(item) == 2 for item in trust_payload["untrusted_pages"]):
+        p2 = {
+            "page_num": 2,
+            "terminal": True,
+            "status": "success",
+            "failure_mode": "none",
+            "audit_passed": True,
+            "engine": "qwen",
+            "winning_output": {"page_num": 2, "text": "Page 2", "status": "success"},
+        }
+        (doc_dir / "pages" / "00002.json").write_text(json.dumps(p2, indent=2), encoding="utf-8")
+        (doc_dir / "pages" / "00002.md").write_text("Page 2", encoding="utf-8")
+        (doc_dir / f"{_DOC}.md").write_text(
+            f"## Page 1\n\n{_BROKEN_NATIVE}\n\n## Page 2\n\nPage 2\n", encoding="utf-8"
+        )
+        for p in (doc_dir / "metadata.json", out / "metadata.json"):
+            data = json.loads(p.read_text(encoding="utf-8"))
+            target = data["files"][f"{_DOC}.pdf"] if "files" in data else data
+            target["pages"] = 2
+            target["pages_succeeded"] = 1
+            p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    if pre_distrust:
+        alog = json.loads((doc_dir / "audit_log.json").read_text(encoding="utf-8"))
+        alog["events"].insert(
+            0, {"page_num": 1, "kind": "table_structure_failed", "detail": "native split"}
+        )
+        (doc_dir / "audit_log.json").write_text(json.dumps(alog, indent=2), encoding="utf-8")
+
+    (doc_dir / "tables_trust.json").write_text(
+        json.dumps(trust_payload, indent=2), encoding="utf-8"
+    )
+    before_bytes = (doc_dir / "tables_trust.json").read_bytes()
+
+    ncfail.refinalize_document(doc_dir, rdir, apply=True)
+    meta = json.loads((doc_dir / "metadata.json").read_text(encoding="utf-8"))
+    root_entry = json.loads((out / "metadata.json").read_text(encoding="utf-8"))["files"][
+        f"{_DOC}.pdf"
+    ]
+    assert meta["status"] == "partial"
+    assert root_entry["status"] == "partial"
+    assert (doc_dir / "tables_trust.json").read_bytes() == before_bytes
+
+
+def test_advisory_block_with_mismatched_pages_and_pages_detail_is_preserved_intact(
+    tmp_path: Path,
+) -> None:
+    """Astra P1 #4: when ``native_cell_advisory['pages']`` has [1, 2] but ``pages_detail``
+    only covers page 1, verifying page 1 MUST preserve the advisory block intact."""
+    out, doc_dir = _make_run(tmp_path)
+    rdir = _write_readings(tmp_path)
+    alog = json.loads((doc_dir / "audit_log.json").read_text(encoding="utf-8"))
+    alog["events"].insert(
+        0, {"page_num": 1, "kind": "native_cell_check_contradicted", "detail": "cell mismatch"}
+    )
+    (doc_dir / "audit_log.json").write_text(json.dumps(alog, indent=2), encoding="utf-8")
+
+    advisory_block = {
+        "page_count": 2,
+        "pages": [1, 2],
+        "table_flags_n": 2,
+        "counts_by_kind": {"native_cell_check_contradicted": 2},
+        "pages_detail": {
+            "1": {
+                "flagged": True,
+                "reasons": ["native_cell_check_contradicted"],
+                "details": ["advisory: native_cell_check_contradicted: cell mismatch"],
+            }
+        },
+    }
+    trust_payload = {
+        "pdf_filename": f"{_DOC}.pdf",
+        "untrusted_page_count": 0,
+        "untrusted_pages": [],
+        "table_flags_n": 0,
+        "counts_by_kind": {},
+        "pages": {},
+        "native_cell_advisory": advisory_block,
+    }
+    (doc_dir / "tables_trust.json").write_text(
+        json.dumps(trust_payload, indent=2), encoding="utf-8"
+    )
+    before_bytes = (doc_dir / "tables_trust.json").read_bytes()
+
+    res = ncfail.refinalize_document(doc_dir, rdir, apply=True)
+    assert [r.outcome for r in res] == ["verified"]
+    assert (doc_dir / "tables_trust.json").read_bytes() == before_bytes
+
+
+def test_higher_multiplicity_untouched_pages_preserves_tables_trust_byte_for_byte(
+    tmp_path: Path,
+) -> None:
+    """Astra P1 #2 + Fable P2: when page 1 has reasons [A], page 2 has reasons [B], and
+    ``counts_by_kind`` has ``{A: 1, B: 3}`` with ``table_flags_n=4``, verifying page 1 MUST
+    preserve ``tables_trust.json`` byte-for-byte instead of shrinking B to 1."""
+    out, doc_dir = _make_run(tmp_path)
+    rdir = _write_readings(tmp_path)
+    p2 = {
+        "page_num": 2,
+        "terminal": True,
+        "status": "success",
+        "failure_mode": "none",
+        "audit_passed": True,
+        "engine": "qwen",
+        "winning_output": {"page_num": 2, "text": "Page 2", "status": "success"},
+    }
+    (doc_dir / "pages" / "00002.json").write_text(json.dumps(p2, indent=2), encoding="utf-8")
+    (doc_dir / "pages" / "00002.md").write_text("Page 2", encoding="utf-8")
+    (doc_dir / f"{_DOC}.md").write_text(
+        f"## Page 1\n\n{_BROKEN_NATIVE}\n\n## Page 2\n\nPage 2\n", encoding="utf-8"
+    )
+
+    alog = json.loads((doc_dir / "audit_log.json").read_text(encoding="utf-8"))
+    alog["events"].insert(
+        0, {"page_num": 1, "kind": "table_structure_failed", "detail": "native split"}
+    )
+    (doc_dir / "audit_log.json").write_text(json.dumps(alog, indent=2), encoding="utf-8")
+
+    trust_payload = {
+        "pdf_filename": f"{_DOC}.pdf",
+        "untrusted_page_count": 2,
+        "untrusted_pages": [1, 2],
+        "table_flags_n": 4,
+        "counts_by_kind": {"table_structure_failed": 1, "dualpass_flagged": 3},
+        "pages": {
+            "1": {
+                "flagged": True,
+                "reasons": ["table_structure_failed"],
+                "details": ["table_structure_failed: native split"],
+            },
+            "2": {
+                "flagged": True,
+                "reasons": ["dualpass_flagged"],
+                "details": ["dualpass_flagged: cell mismatch"],
+            },
+        },
+    }
+    (doc_dir / "tables_trust.json").write_text(
+        json.dumps(trust_payload, indent=2), encoding="utf-8"
+    )
+    before_bytes = (doc_dir / "tables_trust.json").read_bytes()
+
+    for p in (doc_dir / "metadata.json", out / "metadata.json"):
+        data = json.loads(p.read_text(encoding="utf-8"))
+        target = data["files"][f"{_DOC}.pdf"] if "files" in data else data
+        target["pages"] = 2
+        target["pages_succeeded"] = 1
+        target["error"] = (
+            f"{pages_not_success_note([1])}; untrusted tables on 2 page(s), 4 flag(s) "
+            "(see tables_trust.json)"
+        )
+        p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    res = ncfail.refinalize_document(doc_dir, rdir, apply=True)
+    assert [r.outcome for r in res] == ["verified"]
+    assert (doc_dir / "tables_trust.json").read_bytes() == before_bytes
+    meta = json.loads((doc_dir / "metadata.json").read_text(encoding="utf-8"))
+    assert meta["status"] == "partial"
+    assert meta["error"] == "untrusted tables on 2 page(s), 4 flag(s) (see tables_trust.json)"
+
+
+def test_prune_page_trust_record_avoids_detail_prefix_collision() -> None:
+    """Fable P2: pruning reason ``foo`` must not strip detail ``foo_bar: ...``."""
+    rec = {
+        "flagged": True,
+        "reasons": ["foo", "foo_bar"],
+        "details": [
+            "foo",
+            "foo: exact match",
+            "foo space detail",
+            "foo_bar: must survive",
+            "advisory: foo: adv match",
+            "advisory: foo_bar: adv must survive",
+        ],
+    }
+    updated, changed = ncfail._prune_page_trust_record(rec, {"foo"}, advisory=True)
+    assert changed is True
+    assert updated is not None
+    assert updated["reasons"] == ["foo_bar"]
+    assert updated["details"] == ["foo_bar: must survive", "advisory: foo_bar: adv must survive"]
+
+
+def test_untouched_tables_trust_preserves_exact_bytes_and_multi_flag_counts(
+    tmp_path: Path,
+) -> None:
+    """Astra P1: when no page/reason in ``tables_trust.json`` is removed, the file must be
+    preserved byte-identically without rewriting ``table_flags_n`` or ``counts_by_kind``."""
+    out, doc_dir = _make_run(tmp_path)
+    rdir = _write_readings(tmp_path)
+    p2 = {
+        "page_num": 2,
+        "terminal": True,
+        "status": "success",
+        "failure_mode": "none",
+        "audit_passed": True,
+        "engine": "qwen",
+        "winning_output": {"page_num": 2, "text": "Page 2", "status": "success"},
+    }
+    (doc_dir / "pages" / "00002.json").write_text(json.dumps(p2, indent=2), encoding="utf-8")
+    (doc_dir / "pages" / "00002.md").write_text("Page 2", encoding="utf-8")
+    (doc_dir / f"{_DOC}.md").write_text(
+        f"## Page 1\n\n{_BROKEN_NATIVE}\n\n## Page 2\n\nPage 2\n", encoding="utf-8"
+    )
+    alog = json.loads((doc_dir / "audit_log.json").read_text(encoding="utf-8"))
+    alog["events"].insert(
+        0, {"page_num": 1, "kind": "table_structure_failed", "detail": "native split"}
+    )
+    (doc_dir / "audit_log.json").write_text(json.dumps(alog, indent=2), encoding="utf-8")
+
+    # Page 2 had 2 dualpass_flagged events (deduped in reasons, counted as 2 in summary fields).
+    trust_payload = {
+        "pdf_filename": f"{_DOC}.pdf",
+        "untrusted_page_count": 1,
+        "untrusted_pages": [2],
+        "table_flags_n": 2,
+        "counts_by_kind": {"dualpass_flagged": 2},
+        "pages": {
+            "2": {
+                "flagged": True,
+                "reasons": ["dualpass_flagged"],
+                "details": ["dualpass_flagged: t1", "dualpass_flagged: t2"],
+            }
+        },
+    }
+    (doc_dir / "tables_trust.json").write_text(
+        json.dumps(trust_payload, indent=2), encoding="utf-8"
+    )
+    before_trust_bytes = (doc_dir / "tables_trust.json").read_bytes()
+
+    for p in (doc_dir / "metadata.json", out / "metadata.json"):
+        data = json.loads(p.read_text(encoding="utf-8"))
+        target = data["files"][f"{_DOC}.pdf"] if "files" in data else data
+        target["pages"] = 2
+        target["pages_succeeded"] = 1
+        target["error"] = (
+            f"{pages_not_success_note([1])}; untrusted tables on 1 page(s), 2 flag(s) "
+            "(see tables_trust.json)"
+        )
+        p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    ncfail.refinalize_document(doc_dir, rdir, apply=True)
+    assert (doc_dir / "tables_trust.json").read_bytes() == before_trust_bytes
+    meta = json.loads((doc_dir / "metadata.json").read_text(encoding="utf-8"))
+    assert meta["status"] == "partial"
+    assert meta["error"] == "untrusted tables on 1 page(s), 2 flag(s) (see tables_trust.json)"
+
+
+@pytest.mark.parametrize("case", ["failing_verdict_dict", "winning_audit_false"])
+def test_unfinished_pages_uses_production_published_audit_passed_predicate(
+    tmp_path: Path, case: str
+) -> None:
+    """Fable P1: a sidecar claiming ``status='success'`` and ``audit_passed=True`` while its
+    ``verdict`` still carries a ``FAIL`` clause (or ``winning_output.audit_passed=False``) is
+    unfinished under ``published_audit_passed`` and keeps ``pages_not_success_note``."""
+    out, doc_dir = _make_run(tmp_path)
+    rdir = _write_readings(tmp_path)
+    if case == "failing_verdict_dict":
+        verdict = {
+            "page_num": 2,
+            "clauses": [
+                {
+                    "check": Check.TEXT_LAYER_NUMBERS.value,
+                    "result": CheckResult.FAIL.value,
+                    "scope": "page",
+                    "reason": "stale fail clause",
+                }
+            ],
+        }
+        win_audit_passed = True
+    else:
+        verdict = {"page_num": 2, "clauses": []}
+        win_audit_passed = False
+    p2_bad = {
+        "page_num": 2,
+        "terminal": True,
+        "status": "success",
+        "failure_mode": "none",
+        "audit_passed": True,
+        "engine": "qwen",
+        "verdict": verdict,
+        "winning_output": {
+            "page_num": 2,
+            "text": "Page 2",
+            "status": "success",
+            "audit_passed": win_audit_passed,
+        },
+    }
+    (doc_dir / "pages" / "00002.json").write_text(json.dumps(p2_bad, indent=2), encoding="utf-8")
+    (doc_dir / "pages" / "00002.md").write_text("Page 2", encoding="utf-8")
+    (doc_dir / f"{_DOC}.md").write_text(
+        f"## Page 1\n\n{_BROKEN_NATIVE}\n\n## Page 2\n\nPage 2\n", encoding="utf-8"
+    )
+    for p in (doc_dir / "metadata.json", out / "metadata.json"):
+        data = json.loads(p.read_text(encoding="utf-8"))
+        target = data["files"][f"{_DOC}.pdf"] if "files" in data else data
+        target["pages"] = 2
+        target["pages_succeeded"] = 1
+        target["error"] = pages_not_success_note([1, 2])
+        p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    ncfail.refinalize_document(doc_dir, rdir, apply=True)
+    meta = json.loads((doc_dir / "metadata.json").read_text(encoding="utf-8"))
+    root_entry = json.loads((out / "metadata.json").read_text(encoding="utf-8"))["files"][
+        f"{_DOC}.pdf"
+    ]
+    assert meta["status"] == "partial"
+    assert meta["error"] == pages_not_success_note([2])
+    assert root_entry["status"] == "partial"
+    assert root_entry["error"] == pages_not_success_note([2])
+
+
+def test_production_writer_tables_trust_heals_cleanly_to_completed(tmp_path: Path) -> None:
+    """Fable P1: ``tables_trust.json`` and ``audit_log.json`` emitted by the production
+    ``build_tables_trust`` / ``RunAudit`` writers heal cleanly to ``completed``."""
+    out, doc_dir = _make_run(tmp_path)
+    rdir = _write_readings(tmp_path)
+
+    events = [
+        AuditEvent(
+            page_num=1,
+            kind="table_structure_failed",
+            engine="native",
+            detail="native grid split",
+        ),
+        AuditEvent(
+            page_num=1,
+            kind="text_ink_unread_retained",
+            engine="native",
+            detail="uncovered ink",
+        ),
+    ]
+    RunAudit(pdf_filename=f"{_DOC}.pdf", events=events).save(doc_dir / "audit_log.json")
+    trust = build_tables_trust(f"{_DOC}.pdf", events)
+    trust.save(doc_dir / "tables_trust.json")
+    initial_err = f"{pages_not_success_note([1])}; {trust_note(trust)}"
+    for p in (doc_dir / "metadata.json", out / "metadata.json"):
+        data = json.loads(p.read_text(encoding="utf-8"))
+        target = data["files"][f"{_DOC}.pdf"] if "files" in data else data
+        target["error"] = initial_err
+        target["tables"] = {
+            "shipped_text": 0,
+            "verified_text": 0,
+            "unverified_text": 0,
+            "withheld": 0,
+        }
+        p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    res = ncfail.refinalize_document(doc_dir, rdir, apply=True)
+    assert [r.outcome for r in res] == ["verified"]
+
+    meta = json.loads((doc_dir / "metadata.json").read_text(encoding="utf-8"))
+    root_entry = json.loads((out / "metadata.json").read_text(encoding="utf-8"))["files"][
+        f"{_DOC}.pdf"
+    ]
+    trust_after = json.loads((doc_dir / "tables_trust.json").read_text(encoding="utf-8"))
+    assert meta["status"] == "completed" and not meta.get("error")
+    assert root_entry["status"] == "completed" and not root_entry.get("error")
+    assert trust_after["untrusted_pages"] == []
+    assert trust_after["untrusted_page_count"] == 0
+    assert trust_after["table_flags_n"] == 0
+    assert trust_after["counts_by_kind"] == {}
+    assert trust_after["patch_eligible_pages"] == []
+    assert trust_after["pages"] == {}
+
+    snap = _snapshot(out)
+    assert ncfail.refinalize_document(doc_dir, rdir, apply=True) == []
+    assert _snapshot(out) == snap
+
+
+def test_non_resolvable_distrust_kinds_and_well_formed_advisory_are_never_pruned(
+    tmp_path: Path,
+) -> None:
+    """GH-1462 (gitty #1): two-reader consensus NEVER clears
+    ``NON_RESOLVABLE_DISTRUST_KINDS`` (such as ``table_row_binding_contradicted``
+    or ``native_cell_check_contradicted`` in a well-formed ``native_cell_advisory``
+    block), so the trust entry, warning note, and ``partial`` status survive."""
+    out, doc_dir = _make_run(tmp_path)
+    rdir = _write_readings(tmp_path)
+
+    events = [
+        AuditEvent(
+            page_num=1,
+            kind="table_row_binding_contradicted",
+            engine="native",
+            detail="row label mismatch",
+        ),
+        AuditEvent(
+            page_num=1,
+            kind="native_cell_check_contradicted",
+            engine="native",
+            detail="cell mismatch",
+        ),
+    ]
+    RunAudit(pdf_filename=f"{_DOC}.pdf", events=events).save(doc_dir / "audit_log.json")
+    trust = build_tables_trust(f"{_DOC}.pdf", events)
+    trust_dict = trust.to_dict()
+    trust_dict["native_cell_advisory"] = {
+        "pages": [1],
+        "page_count": 1,
+        "counts_by_kind": {"native_cell_check_contradicted": 1},
+        "pages_detail": {
+            "1": {
+                "reasons": ["native_cell_check_contradicted"],
+                "details": ["native_cell_check_contradicted: cell mismatch"],
+            }
+        },
+    }
+    (doc_dir / "tables_trust.json").write_text(json.dumps(trust_dict, indent=2), encoding="utf-8")
+    initial_err = f"{pages_not_success_note([1])}; {trust_note(trust)}"
+    for p in (doc_dir / "metadata.json", out / "metadata.json"):
+        data = json.loads(p.read_text(encoding="utf-8"))
+        target = data["files"][f"{_DOC}.pdf"] if "files" in data else data
+        target["error"] = initial_err
+        p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    res = ncfail.refinalize_document(doc_dir, rdir, apply=True)
+    assert [r.outcome for r in res] == ["verified"]
+
+    meta = json.loads((doc_dir / "metadata.json").read_text(encoding="utf-8"))
+    root_entry = json.loads((out / "metadata.json").read_text(encoding="utf-8"))["files"][
+        f"{_DOC}.pdf"
+    ]
+    trust_after = json.loads((doc_dir / "tables_trust.json").read_text(encoding="utf-8"))
+    assert meta["status"] == "partial"
+    assert root_entry["status"] == "partial"
+    assert "untrusted tables on 1 page(s)" in (meta.get("error") or "")
+    assert "untrusted tables on 1 page(s)" in (root_entry.get("error") or "")
+    assert 1 in trust_after["untrusted_pages"]
+    assert "table_row_binding_contradicted" in trust_after["pages"]["1"]["reasons"]
+    assert trust_after["native_cell_advisory"]["pages"] == [1]
+    assert "1" in trust_after["native_cell_advisory"]["pages_detail"]
+
+
+def test_surviving_table_doubt_or_warn_table_clause_blocks_trust_pruning(
+    tmp_path: Path,
+) -> None:
+    """GH-1462 (gitty #2): a SUCCESS, ``audit_passed=True`` verified page that
+    still carries ``table_disputed`` on its winner (so ``_sidecar_is_finished``
+    is True and only the table-doubt skip blocks pruning) must NOT have its
+    ``tables_trust.json`` entry pruned."""
+    out, doc_dir = _make_run(tmp_path)
+    rdir = _write_readings(tmp_path)
+
+    # First run ncfail apply so page 1 is verified, SUCCESS, audit_passed=True,
+    # then set table_disputed on the winning_output alongside a pre-verification
+    # table_structure_failed distrust event and stale tables_trust.json so
+    # _sidecar_is_finished is True and only the table-doubt skip blocks pruning.
+    events = [
+        AuditEvent(
+            page_num=1,
+            kind="table_structure_failed",
+            engine="native",
+            detail="native grid split",
+        )
+    ]
+    RunAudit(pdf_filename=f"{_DOC}.pdf", events=events).save(doc_dir / "audit_log.json")
+    trust = build_tables_trust(f"{_DOC}.pdf", events)
+    trust.save(doc_dir / "tables_trust.json")
+    initial_err = f"{pages_not_success_note([1])}; {trust_note(trust)}"
+    for p in (doc_dir / "metadata.json", out / "metadata.json"):
+        data = json.loads(p.read_text(encoding="utf-8"))
+        target = data["files"][f"{_DOC}.pdf"] if "files" in data else data
+        target["error"] = initial_err
+        p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    # Mark page 1 already verified + SUCCESS + audit_passed=True, with table_disputed set.
+    sp = next((doc_dir / "pages").glob("*.json"))
+    sc = json.loads(sp.read_text(encoding="utf-8"))
+    sc["status"] = "success"
+    sc["audit_passed"] = True
+    sc["verdict"] = {"page_num": 1, "clauses": []}
+    sc["audit_events"] = [
+        {"page_num": 1, "kind": "table_structure_failed", "engine": "native"},
+        {"page_num": 1, "kind": ncfail.NATIVE_COVERAGE_TWO_READER_VERIFIED_KIND},
+    ]
+    sc["winning_output"]["status"] = "success"
+    sc["winning_output"]["audit_passed"] = True
+    sc["winning_output"]["table_disputed"] = "column mismatch unresolved"
+    sp.write_text(json.dumps(sc, indent=2), encoding="utf-8")
+
+    alog = json.loads((doc_dir / "audit_log.json").read_text(encoding="utf-8"))
+    alog["events"].append({"page_num": 1, "kind": ncfail.NATIVE_COVERAGE_TWO_READER_VERIFIED_KIND})
+    (doc_dir / "audit_log.json").write_text(json.dumps(alog, indent=2), encoding="utf-8")
+
+    ncfail.refinalize_document(doc_dir, rdir, apply=True)
+
+    meta = json.loads((doc_dir / "metadata.json").read_text(encoding="utf-8"))
+    trust_after = json.loads((doc_dir / "tables_trust.json").read_text(encoding="utf-8"))
+    assert meta["status"] == "partial"
+    assert 1 in trust_after["untrusted_pages"]
+    assert "table_structure_failed" in trust_after["pages"]["1"]["reasons"]
+    assert "untrusted tables on 1 page(s)" in (meta.get("error") or "")
+
+
+def test_legacy_missing_pages_count_preserves_not_success_note(tmp_path: Path) -> None:
+    """GH-1462 (gitty #3): when legacy ``metadata.json`` lacks ``pages`` (0),
+    recomputing ``error`` must preserve the existing not-success note rather than
+    dropping the reason while staying ``partial``."""
+    out, doc_dir = _make_run(tmp_path)
+    rdir = _write_readings(tmp_path)
+
+    initial_note = pages_not_success_note([1, 2])
+    for p in (doc_dir / "metadata.json", out / "metadata.json"):
+        data = json.loads(p.read_text(encoding="utf-8"))
+        target = data["files"][f"{_DOC}.pdf"] if "files" in data else data
+        target["pages"] = 0
+        target["error"] = initial_note
+        p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    res = ncfail.refinalize_document(doc_dir, rdir, apply=True)
+    assert [r.outcome for r in res] == ["verified"]
+
+    meta = json.loads((doc_dir / "metadata.json").read_text(encoding="utf-8"))
+    assert meta["status"] == "partial"
+    assert meta.get("error") == initial_note
