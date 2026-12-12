@@ -3423,7 +3423,7 @@ def test_gh1501_refinalize_lighton_shifted_spanning_year_header_never_ships_succ
     assert res[0].outcome == "verified"
     assert res[0].tier == "2b_lighton_paddleocr_agree"
     assert res[0].after_status == "warning"
-    assert res[0].dissenting_count == 1
+    assert res[0].dissenting_count == 2
 
     frag_md = (doc_dir / "pages" / "00001.md").read_text(encoding="utf-8")
     doc_md = (doc_dir / f"{doc_name}.md").read_text(encoding="utf-8")
@@ -3446,7 +3446,14 @@ def test_gh1501_refinalize_lighton_shifted_spanning_year_header_never_ships_succ
             "outcome": "unknown",
             "diff_count": 0,
             "reason": "spanning year '2006' rolls backward across sub-headers 'Q4' -> 'Q1'",
-        }
+        },
+        {
+            "reader": "header_attribution_guard",
+            "model": "deterministic",
+            "outcome": "unknown",
+            "diff_count": 0,
+            "reason": "table 1: column count differs (A: 10, B: 8)",
+        },
     ]
 
     trust = json.loads((doc_dir / "tables_trust.json").read_text(encoding="utf-8"))
@@ -3753,15 +3760,255 @@ def test_gh1501_two_reader_only_title_row_and_trailing_blank_shipping_boundaries
         assert len(res) == 1, slug
         assert res[0].outcome == "verified", slug
         assert res[0].after_status == "warning", slug
-        assert res[0].dissenting_count == 1, slug
+        assert res[0].dissenting_count == 2, slug
 
         sc = json.loads((doc_dir / "pages" / "00001.json").read_text(encoding="utf-8"))
         assert sc["status"] == "warning", slug
         assert sc["audit_passed"] is False, slug
         ev = next(e for e in sc["audit_events"] if e.get("kind") == TABLE_TWO_READER_VERIFIED_KIND)
-        assert expected_substr in ev["data"]["dissenting_readers"][0]["reason"], slug
+        readers = {d["reader"]: d["reason"] for d in ev["data"]["dissenting_readers"]}
+        assert expected_substr in readers["header_alignment_guard"], slug
+        assert "header_attribution_guard" in readers, slug
 
         trust = json.loads((doc_dir / "tables_trust.json").read_text(encoding="utf-8"))
         assert trust["untrusted_pages"] == [1], slug
         meta = json.loads((doc_dir / "metadata.json").read_text(encoding="utf-8"))
         assert meta["status"] == "partial", slug
+
+
+def test_header_attribution_guard_shipping_boundaries_and_controls(tmp_path: Path) -> None:
+    """Real shipping-boundary tests via ``refinalize_document(..., apply=True)`` for
+    ``header_attribution_guard`` wired into ``socr.refinalize.table_readers``:
+
+    1. GH-1500 fixture (swapped ``Assets June`` / ``July^e`` via ``colspan="2"`` +
+       ``rowspan="2"``) blocks clean ``SUCCESS`` even when ``winner_source`` is NOT
+       ``qwen3vl`` (``lighton`` + ``paddleocr``), preserving extracted table text as
+       ``warning`` / ``audit_passed=False`` / unresolved ``tables_trust.json`` / ``partial``.
+    2. GH-1501 fixture (shifted spanning year ``2006`` over ``Q4, Q1, Q2``) blocks clean
+       ``SUCCESS`` via ``header_attribution_guard`` on ``1_strict_ab`` (``ocria`` +
+       ``lighton``), preserving extracted table text.
+    3. Positive control (aligned spanned vs repeated-year headers) ships clean ``SUCCESS``
+       with ``dissenting_count == 0`` and ``metadata.status == "completed"``.
+    4. Flattened Gemini 1-tier Markdown vs multi-tier HTML returns ``UNVERIFIABLE`` and
+       stays clean ``SUCCESS`` (``UNVERIFIABLE`` is not marked/blocked).
+    """
+    from socr.tables.header_attribution import AttributionOutcome, compare_header_structure
+
+    fix_dir = Path(__file__).parent / "fixtures" / "column_attribution"
+    withheld_text = (
+        "[page 1 failed: unverifiable table — see image]\n\n"
+        "![Failed table page 1](figures/failed_table_p1.png)"
+    )
+
+    def _withheld_doc(subdir: str, doc_name: str, checksum: str) -> Path:
+        return _make_finished_doc(
+            tmp_path / subdir,
+            doc_name,
+            page_text=withheld_text,
+            status="error",
+            failure_mode="table_withheld",
+            clauses=[
+                {"check": "table_structure", "result": "FAIL", "scope": "table", "reason": "x"}
+            ],
+            audit_events=[
+                {"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}}
+            ],
+            trust_reasons=["table_ladder_withheld"],
+            checksum=checksum,
+        )
+
+    # 1. GH-1500 fixture on non-qwen3vl pair (lighton + paddleocr) so GH-1500's
+    #    winner_source=="qwen3vl" guard is not what demotes it: header_attribution_guard
+    #    alone must block SUCCESS while preserving the extracted table text.
+    f1500 = json.loads((fix_dir / "gh1500_qwen3vl_swapped_headers.json").read_text())
+    chk_1500 = f1500["input_checksum"]
+    doc_1500 = _withheld_doc("out_1500", f1500["doc"], chk_1500)
+    r_1500 = tmp_path / "r_1500"
+    _write_reading(
+        r_1500,
+        "out_lighton",
+        f1500["doc"],
+        1,
+        text=f1500["readings"]["reference"]["text"],
+        model="lightonai/LightOnOCR-2-1B",
+        checksum=chk_1500,
+    )
+    _write_reading(
+        r_1500,
+        "out_paddleocr",
+        f1500["doc"],
+        1,
+        text=f1500["readings"]["defective_qwen3vl"]["text"],
+        model="PaddlePaddle/PaddleOCR-VL-1.8",
+        checksum=chk_1500,
+    )
+    res_1500 = refinalize_document(doc_1500, r_1500, apply=True)
+    assert len(res_1500) == 1
+    assert res_1500[0].outcome == "verified"
+    assert res_1500[0].tier == "2b_lighton_paddleocr_agree"
+    assert res_1500[0].after_status == "warning"
+    assert res_1500[0].dissenting_count == 1
+    sc_1500 = json.loads((doc_1500 / "pages" / "00001.json").read_text(encoding="utf-8"))
+    assert sc_1500["status"] == "warning"
+    assert sc_1500["audit_passed"] is False
+    assert "Category Total" in sc_1500["winning_output"]["text"]
+    assert "4,434" in (doc_1500 / "pages" / "00001.md").read_text(encoding="utf-8")
+    ev_1500 = next(
+        e for e in sc_1500["audit_events"] if e.get("kind") == TABLE_TWO_READER_VERIFIED_KIND
+    )
+    assert [d["reader"] for d in ev_1500["data"]["dissenting_readers"]] == [
+        "header_attribution_guard"
+    ]
+    assert json.loads((doc_1500 / "tables_trust.json").read_text())["untrusted_pages"] == [1]
+    assert json.loads((doc_1500 / "metadata.json").read_text())["status"] == "partial"
+
+    # 2. GH-1501 fixture on 1_strict_ab (ocria + lighton)
+    f1501 = json.loads((fix_dir / "gh1501_lighton_shifted_spanning_years.json").read_text())
+    chk_1501 = f1501["input_checksum"]
+    doc_1501 = _withheld_doc("out_1501", f1501["doc"], chk_1501)
+    r_1501 = tmp_path / "r_1501"
+    _write_reading(
+        r_1501,
+        "out_ocria",
+        f1501["doc"],
+        1,
+        text=f1501["readings"]["reference"]["text"],
+        model="llamaindex/OCRia-1",
+        checksum=chk_1501,
+    )
+    _write_reading(
+        r_1501,
+        "out_lighton",
+        f1501["doc"],
+        1,
+        text=f1501["readings"]["defective_lighton"]["text"],
+        model="lightonai/LightOnOCR-2-1B",
+        checksum=chk_1501,
+    )
+    res_1501 = refinalize_document(doc_1501, r_1501, apply=True)
+    assert len(res_1501) == 1
+    assert res_1501[0].outcome == "verified"
+    assert res_1501[0].tier == "1_strict_ab"
+    assert res_1501[0].after_status == "warning"
+    assert res_1501[0].dissenting_count == 1
+    sc_1501 = json.loads((doc_1501 / "pages" / "00001.json").read_text(encoding="utf-8"))
+    assert sc_1501["status"] == "warning"
+    assert sc_1501["audit_passed"] is False
+    assert "Series A" in sc_1501["winning_output"]["text"]
+    ev_1501 = next(
+        e for e in sc_1501["audit_events"] if e.get("kind") == TABLE_TWO_READER_VERIFIED_KIND
+    )
+    assert [d["reader"] for d in ev_1501["data"]["dissenting_readers"]] == [
+        "header_attribution_guard"
+    ]
+    assert json.loads((doc_1501 / "tables_trust.json").read_text())["untrusted_pages"] == [1]
+    assert json.loads((doc_1501 / "metadata.json").read_text())["status"] == "partial"
+
+    # 3. Positive control: aligned headers (using GH-1500 reference on both readers) ship SUCCESS.
+    doc_ok = _withheld_doc("out_ok_1500", "anon-doc-aligned", "sha256:aligned")
+    r_ok = tmp_path / "r_ok_1500"
+    _write_reading(
+        r_ok,
+        "out_ocria",
+        "anon-doc-aligned",
+        1,
+        text=f1500["readings"]["reference"]["text"],
+        model="llamaindex/OCRia-1",
+        checksum="sha256:aligned",
+    )
+    _write_reading(
+        r_ok,
+        "out_lighton",
+        "anon-doc-aligned",
+        1,
+        text=f1500["readings"]["reference"]["text"],
+        model="lightonai/LightOnOCR-2-1B",
+        checksum="sha256:aligned",
+    )
+    res_ok = refinalize_document(doc_ok, r_ok, apply=True)
+    assert len(res_ok) == 1
+    assert res_ok[0].after_status == "success"
+    assert res_ok[0].dissenting_count == 0
+    assert json.loads((doc_ok / "pages" / "00001.json").read_text())["audit_passed"] is True
+    assert json.loads((doc_ok / "tables_trust.json").read_text())["untrusted_pages"] == []
+    assert json.loads((doc_ok / "metadata.json").read_text())["status"] == "completed"
+
+    # 4. Positive control: flattened Gemini 1-tier MD vs multi-tier HTML returns UNVERIFIABLE
+    #    and MUST stay clean SUCCESS (do not mark or block on UNVERIFIABLE).
+    multi_tier_html = (
+        "<table>"
+        '<tr><th>Item</th><th colspan="2">(Projected)</th><th colspan="2">(Annual rate)</th></tr>'
+        "<tr><th></th><th>Q1</th><th>Q2</th><th>Q3</th><th>Q4</th></tr>"
+        "<tr><td>Total GDP</td><td>1.1</td><td>2.2</td><td>3.3</td><td>4.4</td></tr>"
+        "</table>"
+    )
+    flat_gemini_md = (
+        "| Item | (Projected) Q1 | (Projected) Q2 | (Annual rate) Q3 | (Annual rate) Q4 |\n"
+        "| --- | ---: | ---: | ---: | ---: |\n"
+        "| Total GDP | 1.1 | 2.2 | 3.3 | 4.4 |\n"
+    )
+    assert (
+        compare_header_structure(flat_gemini_md, multi_tier_html).outcome
+        is AttributionOutcome.UNVERIFIABLE
+    )
+    doc_flat = _withheld_doc("out_flat", "anon-doc-flat", "sha256:flat")
+    r_flat = tmp_path / "r_flat"
+    _write_reading(
+        r_flat,
+        "out_gemini",
+        "anon-doc-flat",
+        1,
+        text=flat_gemini_md,
+        model="gemini-4-hydrogen",
+        checksum="sha256:flat",
+    )
+    _write_reading(
+        r_flat,
+        "out_ocria",
+        "anon-doc-flat",
+        1,
+        text=multi_tier_html,
+        model="llamaindex/OCRia-1",
+        checksum="sha256:flat",
+    )
+    res_flat = refinalize_document(doc_flat, r_flat, apply=True)
+    assert len(res_flat) == 1
+    assert res_flat[0].tier == "5a_gemini_ocria_agree"
+    assert res_flat[0].after_status == "success"
+    assert res_flat[0].dissenting_count == 0
+    assert json.loads((doc_flat / "pages" / "00001.json").read_text())["audit_passed"] is True
+    assert json.loads((doc_flat / "tables_trust.json").read_text())["untrusted_pages"] == []
+    assert json.loads((doc_flat / "metadata.json").read_text())["status"] == "completed"
+
+    # 5. Matched-table pair entry point (chart-stripped path) via _find_dissenting_readers:
+    #    extra chart table in raw text is bypassed when matched_table_pairs is supplied.
+    from socr.refinalize.table_readers import _find_dissenting_readers
+
+    chart_plus_ref = (
+        "| Chart | X | Y |\n| --- | --- | --- |\n| A | 1 | 2 |\n\n"
+        + f1501["readings"]["reference"]["text"]
+    )
+    contested_ok, dissents_ok = _find_dissenting_readers(
+        f1501["readings"]["reference"]["text"],
+        {},
+        used_keys=frozenset({"ocria", "lighton"}),
+        ship_raw=chart_plus_ref,
+        partner_raw=f1501["readings"]["reference"]["text"],
+        matched_table_pairs=[
+            (f1501["readings"]["reference"]["text"], f1501["readings"]["reference"]["text"])
+        ],
+    )
+    assert contested_ok is False and dissents_ok == ()
+
+    contested_bad, dissents_bad = _find_dissenting_readers(
+        f1501["readings"]["reference"]["text"],
+        {},
+        used_keys=frozenset({"ocria", "lighton"}),
+        ship_raw=chart_plus_ref,
+        partner_raw=f1501["readings"]["defective_lighton"]["text"],
+        matched_table_pairs=[
+            (f1501["readings"]["reference"]["text"], f1501["readings"]["defective_lighton"]["text"])
+        ],
+    )
+    assert contested_bad is False
+    assert [d["reader"] for d in dissents_bad] == ["header_attribution_guard"]

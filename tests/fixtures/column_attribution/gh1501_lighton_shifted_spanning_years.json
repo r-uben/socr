@@ -1,0 +1,20 @@
+{
+  "fixture_id": "gh1501_lighton_shifted_spanning_years",
+  "source_issue": "GH-1501",
+  "description": "Compact anonymized fixture extracted from real lighton vs ocria failure case (p.89 shape). lighton emits colspan=\"3\" on all three year super-headers (2006, 2007, 2007 -> 10 columns in tier 1) over 7 sub-header columns (8 columns in tier 2 and body), shifting 2006 over [Q4, Q1, Q2] (backward rollover) and leaving trailing blank header columns. Numeric values agree 100% bidirectionally under second_reader, while column-header attribution contradicts.",
+  "doc": "anon-doc-1501",
+  "page": 89,
+  "input_checksum": "sha256:0000000000000000000000000000000000000000000000000000000000001501",
+  "readings": {
+    "reference": {
+      "model": "llamaindex/OCRia-1",
+      "finish_reason": "stop",
+      "text": "```markdown\n### **Sample Indicators**\n(Percent change from previous period except as noted, s.a.)\n<table><tr><th rowspan=\"2\">Indicator</th><th>2006</th><th colspan=\"2\">2007</th><th colspan=\"4\">2007</th></tr><tr><th>Q4</th><th>Q1</th><th>Q2</th><th>May</th><th>June</th><th>July</th><th>Aug.</th></tr><tr><td>Series A</td><td>3.4</td><td>-4.6</td><td>1.2</td><td>-10.6</td><td>17.3</td><td>-30.1</td><td>n.a.</td></tr><tr><td>Series B<sup>1</sup></td><td>0.3</td><td>-0.7</td><td>-2.3</td><td>5.9</td><td>-10.4</td><td>17.0</td><td>n.a.</td></tr><tr><td>Series C</td><td>1.6</td><td>1.0</td><td>-0.1</td><td>-0.2</td><td>-0.2</td><td>-1.2</td><td>n.a.</td></tr><tr><td>Series D</td><td>-2.1</td><td>-1.6</td><td>-2.5</td><td>1.0</td><td>-1.7</td><td>-2.6</td><td>11.5</td></tr></table>\n\n1. Sample footnote one.\nn.a. Not available.\n```"
+    },
+    "defective_lighton": {
+      "model": "lightonai/LightOnOCR-2-1B",
+      "finish_reason": "stop",
+      "text": "## Sample Indicators\n\n(Percent change from previous period except as noted, s.a.)\n\n<table>\n  <thead>\n    <tr>\n      <th rowspan=\"2\">Indicator</th>\n      <th colspan=\"3\">2006</th>\n      <th colspan=\"3\">2007</th>\n      <th colspan=\"3\">2007</th>\n    </tr>\n    <tr>\n      <th>Q4</th>\n      <th>Q1</th>\n      <th>Q2</th>\n      <th>May</th>\n      <th>June</th>\n      <th>July</th>\n      <th>Aug.</th>\n    </tr>\n  </thead>\n  <tbody>\n    <tr>\n      <td>Series A</td>\n      <td>3.4</td>\n      <td>-4.6</td>\n      <td>1.2</td>\n      <td>-10.6</td>\n      <td>17.3</td>\n      <td>-30.1</td>\n      <td>n.a.</td>\n    </tr>\n    <tr>\n      <td>Series B<sup>1</sup></td>\n      <td>0.3</td>\n      <td>-0.7</td>\n      <td>-2.3</td>\n      <td>5.9</td>\n      <td>-10.4</td>\n      <td>17.0</td>\n      <td>n.a.</td>\n    </tr>\n    <tr>\n      <td>Series C</td>\n      <td>1.6</td>\n      <td>1.0</td>\n      <td>-0.1</td>\n      <td>-0.2</td>\n      <td>-0.2</td>\n      <td>-1.2</td>\n      <td>n.a.</td>\n    </tr>\n    <tr>\n      <td>Series D</td>\n      <td>-2.1</td>\n      <td>-1.6</td>\n      <td>-2.5</td>\n      <td>1.0</td>\n      <td>-1.7</td>\n      <td>-2.6</td>\n      <td>11.5</td>\n    </tr>\n  </tbody>\n</table>\n\n1. Sample footnote one.\nn.a. Not available."
+    }
+  }
+}

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,11 @@ from socr.tables.crop_ocr import (
     extract_markdown_table_blocks,
     has_unclosed_markup,
     normalize_html_table_for_comparison,
+)
+from socr.tables.header_attribution import (
+    AttributionOutcome,
+    compare_header_structure,
+    compare_single_table_header_structure,
 )
 from socr.tables.second_reader import Agreement, compare_readings
 
@@ -364,6 +370,30 @@ def _has_competing_independent_pair(dissent_norms: list[tuple[str, str]]) -> boo
     return False
 
 
+def _header_attribution_reason(
+    ship_raw: str,
+    partner_raw: str,
+    *,
+    matched_table_pairs: Sequence[tuple[str, str]] | None = None,
+) -> str | None:
+    """Return a non-empty reason when header/column attribution returns ``CONTRADICT``.
+
+    ``AGREE`` and ``UNVERIFIABLE`` return ``None`` (UNVERIFIABLE stays unmarked).
+    """
+    if matched_table_pairs:
+        for table_a, table_b in matched_table_pairs:
+            verdict = compare_single_table_header_structure(table_a, table_b)
+            if verdict.outcome is AttributionOutcome.CONTRADICT:
+                return verdict.reason
+        return None
+    if not ship_raw.strip() or not partner_raw.strip():
+        return None
+    verdict = compare_header_structure(ship_raw, partner_raw)
+    if verdict.outcome is AttributionOutcome.CONTRADICT:
+        return verdict.reason
+    return None
+
+
 def _find_dissenting_readers(
     ship_norm: str,
     loaded: dict[str, tuple[str, str, str]],
@@ -373,6 +403,9 @@ def _find_dissenting_readers(
     existing_identity: str = "",
     shortfall_readers: dict[str, tuple[str, int]] | None = None,
     min_tables: int = 1,
+    ship_raw: str = "",
+    partner_raw: str = "",
+    matched_table_pairs: Sequence[tuple[str, str]] | None = None,
 ) -> tuple[bool, tuple[dict[str, Any], ...]]:
     """Compare *ship_norm* against every other valid loaded vision reading (and an
     existing vision reading when replacing it) plus clean table-shortfall readers.
@@ -432,6 +465,21 @@ def _find_dissenting_readers(
                 "outcome": Agreement.UNKNOWN.value,
                 "diff_count": 0,
                 "reason": header_alignment_reason,
+            }
+        )
+    header_attribution_reason = _header_attribution_reason(
+        ship_raw,
+        partner_raw,
+        matched_table_pairs=matched_table_pairs,
+    )
+    if header_attribution_reason:
+        dissents.append(
+            {
+                "reader": "header_attribution_guard",
+                "model": "deterministic",
+                "outcome": Agreement.UNKNOWN.value,
+                "diff_count": 0,
+                "reason": header_attribution_reason,
             }
         )
     dissents.sort(key=lambda item: str(item["reader"]))
@@ -555,6 +603,8 @@ def verify_page_from_readings(
             existing_identity=existing_identity,
             shortfall_readers=shortfall,
             min_tables=min_tables,
+            ship_raw=raw_ship,
+            partner_raw=raw_partner,
         )
         if contested:
             return None
@@ -596,17 +646,20 @@ def verify_page_from_readings(
     def _try_existing(tier: str, reader_key: str, winner_pair: str) -> VerifiedTableMatch | None:
         if not existing_norm or reader_key not in loaded:
             return None
-        _rk, nk, mk = loaded[reader_key]
+        raw_rk, nk, mk = loaded[reader_key]
         if not _models_independent(existing_identity, mk):
             return None
         if not _bi_agree(nk, existing_norm):
             return None
+        stripped_existing = _strip_table_marks_from_existing(old_text, page_num)
         contested, dissents = _find_dissenting_readers(
             existing_norm,
             loaded,
             used_keys=frozenset({"existing", reader_key}),
             shortfall_readers=shortfall,
             min_tables=min_tables,
+            ship_raw=stripped_existing,
+            partner_raw=raw_rk,
         )
         if contested:
             return None
@@ -616,7 +669,7 @@ def verify_page_from_readings(
             winner_pair=winner_pair,
             reader_a_model=existing_identity,
             reader_b_model=mk,
-            body_markdown=_strip_table_marks_from_existing(old_text, page_num),
+            body_markdown=stripped_existing,
             keep_existing_body=True,
             dissenting_readers=dissents,
         )
