@@ -2452,11 +2452,11 @@ def _select_page_output_tagged(
                         else (
                             FailureMode.NATIVE_GARBLED_MATH
                             if garbled_math
+                            else FailureMode.NATIVE_NUMERIC_DEFECT
+                            if numeric_defect
                             else (
                                 FailureMode.NATIVE_PROSE_LAYOUT_CORRUPT
                                 if native_prose_layout
-                                else FailureMode.NATIVE_NUMERIC_DEFECT
-                                if numeric_defect
                                 else (
                                     FailureMode.TABLE_NOT_RECONSTRUCTED
                                     if table_flattened

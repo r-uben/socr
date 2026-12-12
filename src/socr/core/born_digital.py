@@ -64,10 +64,6 @@ from socr.core.native_decimal_repair import (
     native_page_projection,
     native_page_text,  # noqa: F401
 )
-from socr.core.native_prose_layout import (
-    detect_interleaved_two_column_prose,
-    detect_native_strikethrough_hits,
-)
 from socr.core.native_extraction import (  # noqa: F401
     _DIGIT_CORRUPTION_RE,
     _EXOTIC_SPACES,
@@ -162,6 +158,10 @@ from socr.core.native_numeric_defects import (
     has_unresolved_native_numeric_defect,
 )
 from socr.core.native_paragraphs import page_paragraphs
+from socr.core.native_prose_layout import (
+    detect_interleaved_two_column_prose,
+    detect_native_strikethrough_hits,
+)
 from socr.core.pdf import apply_glyph_recovery, open_pdf
 from socr.core.pdf_rotation import (  # noqa: F401
     _DIR_PRECISION,
