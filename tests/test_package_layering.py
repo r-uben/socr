@@ -43,6 +43,8 @@ _ALLOWED_PRIVATE_IMPORTS = {
     ("math/detect_equations.py", "socr.core.born_digital", "_MATH_FONT_RE"),
     ("pipeline/table_judges.py", "socr.tables.locate", "_horizontal_rules"),
     ("pipeline/orchestrator.py", "socr.core.manifest", "_whole_doc_page_texts"),
+    # S1: verbatim move of ``_flush_page_sidecar`` from ``pipeline/orchestrator.py``.
+    ("pipeline/page_ledger.py", "socr.core.manifest", "_whole_doc_page_texts"),
 }
 
 _MODULE_IMPORT = "<module>"
