@@ -41,6 +41,26 @@ _FURNITURE_TAG_RE = re.compile(
     r"</?(?:page_header|page_footer|page_number|watermark)(?:\s[^>]*)?>",
     re.IGNORECASE,
 )
+_SIDEBAR_MARKUP_RUN_RE = re.compile(
+    r"(?:[ \t]*(?:<!--\s*Sidebar\s*-->|</?div\b[^<>]*>)[ \t]*)+",
+    re.IGNORECASE,
+)
+
+
+def _unwrap_sidebar_markup(text: str) -> str:
+    """Unwrap ``<!-- Sidebar -->`` and ``<div>``/``</div>`` wrappers without fusing
+    adjacent tokens or digits."""
+
+    def _replace(match: re.Match[str]) -> str:
+        start, end = match.span()
+        at_line_start = start == 0 or text[start - 1] == "\n"
+        at_line_end = end == len(text) or text[end] == "\n"
+        if at_line_start or at_line_end:
+            return ""
+        return " "
+
+    return _SIDEBAR_MARKUP_RUN_RE.sub(_replace, text)
+
 
 _AUTO_FIGURE_HEADER_RE = re.compile(r"^\*\*Figure \d+\*\* \(page (\d+)\)$")
 _HTML_TABLE_RE = re.compile(r"<table\b[^>]*>.*?</table>", re.IGNORECASE | re.DOTALL)
@@ -125,13 +145,15 @@ def _strip_synthetic_vlm_images(text: str) -> str:
 
 def _clean_reading_for_ship(raw_text: str) -> str:
     """Unfence, drop page-furniture blocks (running heads/page numbers/watermarks),
-    strip synthetic VLM image placeholders, and convert HTML tables."""
+    strip synthetic VLM image placeholders, convert HTML tables, and unwrap
+    inline-CSS sidebar ``<div>`` wrappers while preserving inner text verbatim."""
     unfenced, open_fence = unfenced_if_closed(raw_text)
     body = raw_text if open_fence else unfenced
     body = _FURNITURE_BLOCK_RE.sub("", body)
     body = _FURNITURE_TAG_RE.sub("", body)
     body = _strip_synthetic_vlm_images(body)
     converted = convert_html_tables(body)
+    converted = _unwrap_sidebar_markup(converted)
     converted = re.sub(r"\n{3,}", "\n\n", converted).strip()
     return converted
 

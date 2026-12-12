@@ -3337,3 +3337,431 @@ def test_gh1500_refinalize_qwen3vl_winner_with_swapped_headers_never_ships_succe
 
     meta = json.loads((doc_dir / "metadata.json").read_text(encoding="utf-8"))
     assert meta["status"] == "partial"
+
+
+def test_gh1501_refinalize_lighton_shifted_spanning_year_header_never_ships_success(
+    tmp_path: Path,
+) -> None:
+    """GH-1501: when LightOn shifts spanning year super-headers (``2006`` over
+    ``[Q4, Q1, Q2]``, rolling backward Q4 -> Q1, or ``2007`` over trailing blank
+    columns) and emits ``<div style="...">`` sidebar wrappers, ``refinalize_document``:
+      * keeps the page at ``warning`` (NEVER clean ``success``) with ``audit_passed is False``,
+      * leaves ``tables_trust.json`` unresolved (``untrusted_pages == [1]``) and
+        ``metadata.json`` at ``partial``,
+      * preserves extracted table text while stripping ``<div>``/``<!-- Sidebar -->`` tags,
+      * still fires even when a 3rd reader agrees on the values, and
+      * leaves ``--native-only`` documents untouched.
+    """
+    from socr.refinalize.table_readers import _table_header_alignment_reason
+
+    doc_name = "fed-meetings-2007-09-18-greenbook-part2"
+    shifted_table_md = (
+        "| Indicator | 2006 |  |  | 2007 |  |  | 2007 |  |  |\n"
+        "|---|---|---|---|---|---|---|---|---|---|\n"
+        "|  | Q4 | Q1 | Q2 | May | June | July | Aug. |  |  |\n"
+        "| Housing starts | 3.4 | -4.6 | 1.2 | -10.6 | 17.3 | -30.1 | n.a. |  |  |\n"
+    )
+    lighton_raw = (
+        "<!-- Sidebar -->\n"
+        '<div style="position: absolute; left: 24px; top: 40px;">'
+        "Domestic Econ Devel & Outlook</div>\n\n"
+        f"{shifted_table_md}"
+    )
+    aligned_table_md = (
+        "| Indicator | 2006 | 2007 |  | 2007 |  |  |  |\n"
+        "|---|---|---|---|---|---|---|---|\n"
+        "|  | Q4 | Q1 | Q2 | May | June | July | Aug. |\n"
+        "| Housing starts | 3.4 | -4.6 | 1.2 | -10.6 | 17.3 | -30.1 | n.a. |\n"
+    )
+    paddleocr_raw = f"Domestic Econ Devel & Outlook\n\n{aligned_table_md}"
+
+    withheld_text = (
+        "[page 1 failed: unverifiable table — see image]\n\n"
+        "![Failed table page 1](figures/failed_table_p1.png)"
+    )
+    doc_dir = _make_finished_doc(
+        tmp_path / "out_gh1501",
+        doc_name,
+        page_text=withheld_text,
+        status="error",
+        failure_mode="table_withheld",
+        clauses=[
+            {"check": "table_structure", "result": "FAIL", "scope": "table", "reason": "withheld"}
+        ],
+        audit_events=[{"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}}],
+        trust_reasons=["table_ladder_withheld"],
+    )
+    readings_dir = tmp_path / "readings_gh1501"
+    _write_reading(
+        readings_dir,
+        "out_lighton",
+        doc_name,
+        1,
+        text=lighton_raw,
+        model="lightonai/LightOnOCR-2-1B",
+    )
+    _write_reading(
+        readings_dir,
+        "out_paddleocr",
+        doc_name,
+        1,
+        text=paddleocr_raw,
+        model="PaddlePaddle/PaddleOCR-VL-1.8",
+    )
+    # 3rd agreeing reader (gemini) must NOT vote away the deterministic structure guard.
+    _write_reading(
+        readings_dir,
+        "out_gemini",
+        doc_name,
+        1,
+        text=lighton_raw,
+        model="gemini-4-neon",
+    )
+
+    res = refinalize_document(doc_dir, readings_dir, apply=True)
+    assert len(res) == 1
+    assert res[0].outcome == "verified"
+    assert res[0].tier == "2b_lighton_paddleocr_agree"
+    assert res[0].after_status == "warning"
+    assert res[0].dissenting_count == 1
+
+    frag_md = (doc_dir / "pages" / "00001.md").read_text(encoding="utf-8")
+    doc_md = (doc_dir / f"{doc_name}.md").read_text(encoding="utf-8")
+    for text in (frag_md, doc_md):
+        assert "Housing starts" in text
+        assert "-10.6" in text
+        assert "Domestic Econ Devel & Outlook" in text
+        assert "<div" not in text
+        assert "</div>" not in text
+        assert "<!-- Sidebar -->" not in text
+
+    sc = json.loads((doc_dir / "pages" / "00001.json").read_text(encoding="utf-8"))
+    assert sc["status"] == "warning"
+    assert sc["audit_passed"] is False
+    ev = next(e for e in sc["audit_events"] if e.get("kind") == TABLE_TWO_READER_VERIFIED_KIND)
+    assert ev["data"]["dissenting_readers"] == [
+        {
+            "reader": "header_alignment_guard",
+            "model": "deterministic",
+            "outcome": "unknown",
+            "diff_count": 0,
+            "reason": "spanning year '2006' rolls backward across sub-headers 'Q4' -> 'Q1'",
+        }
+    ]
+
+    trust = json.loads((doc_dir / "tables_trust.json").read_text(encoding="utf-8"))
+    assert trust["untrusted_pages"] == [1]
+
+    meta = json.loads((doc_dir / "metadata.json").read_text(encoding="utf-8"))
+    assert meta["status"] == "partial"
+
+    # Unit checks for Check A and Check B independently (HTML <table>, months, half-years).
+    rollover_only = (
+        "| Indicator | 2006 |  |  |\n"
+        "|---|---|---|---|\n"
+        "|  | Q4 | Q1^e | Q2 |\n"
+        "| Housing starts | 3.4 | -4.6 | 1.2 |\n"
+    )
+    assert "rolls backward" in (_table_header_alignment_reason(rollover_only) or "")
+
+    month_rollover_html = (
+        "<table>"
+        "<tr><th>Indicator</th><th colspan='2'>2006</th></tr>"
+        "<tr><th></th><th>Dec.</th><th>Jan.</th></tr>"
+        "<tr><td>Housing starts</td><td>3.4</td><td>-4.6</td></tr>"
+        "</table>"
+    )
+    assert "rolls backward" in (_table_header_alignment_reason(month_rollover_html) or "")
+
+    half_rollover = (
+        "| Indicator | 2006 |  |\n|---|---|---|\n|  | H2 | H1 |\n| Housing starts | 3.4 | -4.6 |\n"
+    )
+    assert "rolls backward" in (_table_header_alignment_reason(half_rollover) or "")
+
+    trailing_blank_only = (
+        "| Indicator | 2007 |  |  |\n"
+        "|---|---|---|---|\n"
+        "|  | Aug. |  |  |\n"
+        "| Housing starts | n.a. |  |  |\n"
+    )
+    assert "trailing blank" in (_table_header_alignment_reason(trailing_blank_only) or "")
+
+    # --native-only documents must remain completely untouched.
+    native_doc = _make_finished_doc(
+        tmp_path / "out_gh1501_native",
+        doc_name,
+        page_text=withheld_text,
+        status="error",
+        failure_mode="table_withheld",
+        clauses=[],
+        audit_events=[{"page_num": 1, "kind": "native_only_table_distrusted", "data": {}}],
+        trust_reasons=["native_only_table_distrusted"],
+        extra_meta={"native_only": True},
+    )
+    snap_before = _snapshot_tree(native_doc)
+    skipped: Counter = Counter()
+    assert refinalize_document(native_doc, readings_dir, apply=True, skipped=skipped) == []
+    assert skipped["document was run with --native-only"] == 1
+    assert _snapshot_tree(native_doc) == snap_before
+
+
+def test_gh1501_positive_control_aligned_spanning_headers_and_div_sidebar_strip(
+    tmp_path: Path,
+) -> None:
+    """GH-1501 positive control: properly aligned spanning year headers with no trailing
+    blank columns promote cleanly to ``success`` and clear ``tables_trust.json``, while
+    ``_clean_reading_for_ship`` and ``refinalize_document`` strip ``<div style="...">`` /
+    ``</div>`` / ``<!-- Sidebar -->`` and preserve sidebar text verbatim."""
+    from socr.refinalize.table_preservation import _clean_reading_for_ship
+
+    raw_sidebar = (
+        "<!-- Sidebar -->\n"
+        '<div style="position: absolute; left: 18px; top: 120px;">'
+        "Domestic Econ Devel & Outlook</div>\n\n"
+        "<div>1.2</div><div>3.4</div>\n"
+        "1<div>2</div>3\n"
+        "<div>12</div>34\n"
+        "<div><div>1</div>2</div>\n"
+        "12<!-- Sidebar -->34"
+    )
+    cleaned_sidebar = _clean_reading_for_ship(raw_sidebar)
+    assert cleaned_sidebar == ("Domestic Econ Devel & Outlook\n\n1.2 3.4\n1 2 3\n12 34\n1 2\n12 34")
+
+    doc_name = "fed-meetings-2007-09-18-greenbook-p89-aligned"
+    aligned_table_md = (
+        "| Indicator | 2006 | 2007 |  | 2007 |  |  |  |\n"
+        "|---|---|---|---|---|---|---|---|\n"
+        "|  | Q4 | Q1 | Q2 | May | June | July | Aug. |\n"
+        "| Housing starts | 3.4 | -4.6 | 1.2 | -10.6 | 17.3 | -30.1 | n.a. |\n"
+    )
+    lighton_raw = (
+        "<!-- Sidebar -->\n"
+        '<div style="position: absolute; left: 18px; top: 120px;">'
+        "Domestic Econ Devel & Outlook</div>\n\n"
+        f"{aligned_table_md}"
+    )
+    paddleocr_raw = f"Domestic Econ Devel & Outlook\n\n{aligned_table_md}"
+
+    doc_dir = _make_finished_doc(
+        tmp_path / "out_gh1501_ok",
+        doc_name,
+        page_text=(
+            "[page 1 failed: unverifiable table — see image]\n\n"
+            "![Failed table page 1](figures/failed_table_p1.png)"
+        ),
+        status="error",
+        failure_mode="table_withheld",
+        clauses=[
+            {"check": "table_structure", "result": "FAIL", "scope": "table", "reason": "withheld"}
+        ],
+        audit_events=[{"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}}],
+        trust_reasons=["table_ladder_withheld"],
+    )
+    readings_dir = tmp_path / "readings_gh1501_ok"
+    _write_reading(
+        readings_dir,
+        "out_lighton",
+        doc_name,
+        1,
+        text=lighton_raw,
+        model="lightonai/LightOnOCR-2-1B",
+    )
+    _write_reading(
+        readings_dir,
+        "out_paddleocr",
+        doc_name,
+        1,
+        text=paddleocr_raw,
+        model="PaddlePaddle/PaddleOCR-VL-1.8",
+    )
+
+    res = refinalize_document(doc_dir, readings_dir, apply=True)
+    assert len(res) == 1
+    assert res[0].outcome == "verified"
+    assert res[0].tier == "2b_lighton_paddleocr_agree"
+    assert res[0].after_status == "success"
+    assert res[0].dissenting_count == 0
+
+    frag_md = (doc_dir / "pages" / "00001.md").read_text(encoding="utf-8")
+    assert "Domestic Econ Devel & Outlook" in frag_md
+    assert "<div" not in frag_md
+    assert "</div>" not in frag_md
+    assert "<!-- Sidebar -->" not in frag_md
+    assert "Housing starts" in frag_md
+
+    sc = json.loads((doc_dir / "pages" / "00001.json").read_text(encoding="utf-8"))
+    assert sc["status"] == "success"
+    assert sc["audit_passed"] is True
+
+    trust = json.loads((doc_dir / "tables_trust.json").read_text(encoding="utf-8"))
+    assert trust["untrusted_pages"] == []
+    assert trust["resolved_by_escalation"] == [1]
+
+    meta = json.loads((doc_dir / "metadata.json").read_text(encoding="utf-8"))
+    assert meta["status"] == "completed"
+
+    # Positive control: ordinary data row containing a 4-digit year followed by an empty
+    # notes column MUST NOT false-fire the spanning-year header guard.
+    notes_table_md = (
+        "| Category | Value | Notes |\n|---|---|---|\n| A | 2006 |  |\n| B | 2007 |  |\n"
+    )
+    notes_doc = _make_finished_doc(
+        tmp_path / "out_gh1501_notes_ok",
+        "fed-gh1501-notes-ok",
+        page_text=(
+            "[page 1 failed: unverifiable table — see image]\n\n"
+            "![Failed table page 1](figures/failed_table_p1.png)"
+        ),
+        status="error",
+        failure_mode="table_withheld",
+        clauses=[
+            {"check": "table_structure", "result": "FAIL", "scope": "table", "reason": "withheld"}
+        ],
+        audit_events=[{"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}}],
+        trust_reasons=["table_ladder_withheld"],
+    )
+    notes_readings = tmp_path / "readings_gh1501_notes_ok"
+    _write_reading(
+        notes_readings,
+        "out_lighton",
+        "fed-gh1501-notes-ok",
+        1,
+        text=notes_table_md,
+        model="lightonai/LightOnOCR-2-1B",
+    )
+    _write_reading(
+        notes_readings,
+        "out_paddleocr",
+        "fed-gh1501-notes-ok",
+        1,
+        text=notes_table_md,
+        model="PaddlePaddle/PaddleOCR-VL-1.8",
+    )
+    notes_res = refinalize_document(notes_doc, notes_readings, apply=True)
+    assert len(notes_res) == 1
+    assert notes_res[0].after_status == "success"
+    assert notes_res[0].dissenting_count == 0
+
+
+def test_gh1501_two_reader_only_title_row_and_trailing_blank_shipping_boundaries(
+    tmp_path: Path,
+) -> None:
+    """GH-1501 boundary coverage:
+    1. Two-reader-only path (LightOn + Paddle, no 3rd reader) still runs the guard.
+    2. A title row above the spanning year row (rows 1 & 2) does not bypass the guard.
+    3. A trailing-blank-only spanning year (monotonic periods, no rollover) still demotes
+       at the ``refinalize_document`` shipping boundary.
+    """
+    withheld_text = (
+        "[page 1 failed: unverifiable table — see image]\n\n"
+        "![Failed table page 1](figures/failed_table_p1.png)"
+    )
+
+    cases = [
+        (
+            "two_reader_only",
+            (
+                "| Indicator | 2006 |  | 2007 |\n"
+                "|---|---|---|---|\n"
+                "|  | Q4 | Q1 | Q2 |\n"
+                "| Housing starts | 3.4 | -4.6 | 1.2 |\n"
+            ),
+            (
+                "| Indicator | 2006 | 2007 |  |\n"
+                "|---|---|---|---|\n"
+                "|  | Q4 | Q1 | Q2 |\n"
+                "| Housing starts | 3.4 | -4.6 | 1.2 |\n"
+            ),
+            "rolls backward",
+        ),
+        (
+            "title_row_above_years",
+            (
+                "| Percent change from preceding period |  |  |  |\n"
+                "|---|---|---|---|\n"
+                "| Indicator | 2006 |  | 2007 |\n"
+                "|  | Q4 | Q1 | Q2 |\n"
+                "| Housing starts | 3.4 | -4.6 | 1.2 |\n"
+            ),
+            (
+                "| Percent change from preceding period |  |  |  |\n"
+                "|---|---|---|---|\n"
+                "| Indicator | 2006 | 2007 |  |\n"
+                "|  | Q4 | Q1 | Q2 |\n"
+                "| Housing starts | 3.4 | -4.6 | 1.2 |\n"
+            ),
+            "rolls backward",
+        ),
+        (
+            "trailing_blank_only",
+            (
+                "| Indicator | 2007 |  |  |\n"
+                "|---|---|---|---|\n"
+                "|  | Q1 | Q2 |  |\n"
+                "| Housing starts | 3.4 | -4.6 |  |\n"
+            ),
+            (
+                "| Indicator | 2007 |  |\n"
+                "|---|---|---|\n"
+                "|  | Q1 | Q2 |\n"
+                "| Housing starts | 3.4 | -4.6 |\n"
+            ),
+            "trailing blank",
+        ),
+    ]
+
+    for slug, lighton_md, paddle_md, expected_substr in cases:
+        doc_name = f"fed-gh1501-{slug}"
+        doc_dir = _make_finished_doc(
+            tmp_path / f"out_{slug}",
+            doc_name,
+            page_text=withheld_text,
+            status="error",
+            failure_mode="table_withheld",
+            clauses=[
+                {
+                    "check": "table_structure",
+                    "result": "FAIL",
+                    "scope": "table",
+                    "reason": "withheld",
+                }
+            ],
+            audit_events=[
+                {"page_num": 1, "kind": "table_ladder_withheld", "data": {"table_id": "t0"}}
+            ],
+            trust_reasons=["table_ladder_withheld"],
+        )
+        readings_dir = tmp_path / f"readings_{slug}"
+        _write_reading(
+            readings_dir,
+            "out_lighton",
+            doc_name,
+            1,
+            text=lighton_md,
+            model="lightonai/LightOnOCR-2-1B",
+        )
+        _write_reading(
+            readings_dir,
+            "out_paddleocr",
+            doc_name,
+            1,
+            text=paddle_md,
+            model="PaddlePaddle/PaddleOCR-VL-1.8",
+        )
+
+        res = refinalize_document(doc_dir, readings_dir, apply=True)
+        assert len(res) == 1, slug
+        assert res[0].outcome == "verified", slug
+        assert res[0].after_status == "warning", slug
+        assert res[0].dissenting_count == 1, slug
+
+        sc = json.loads((doc_dir / "pages" / "00001.json").read_text(encoding="utf-8"))
+        assert sc["status"] == "warning", slug
+        assert sc["audit_passed"] is False, slug
+        ev = next(e for e in sc["audit_events"] if e.get("kind") == TABLE_TWO_READER_VERIFIED_KIND)
+        assert expected_substr in ev["data"]["dissenting_readers"][0]["reason"], slug
+
+        trust = json.loads((doc_dir / "tables_trust.json").read_text(encoding="utf-8"))
+        assert trust["untrusted_pages"] == [1], slug
+        meta = json.loads((doc_dir / "metadata.json").read_text(encoding="utf-8"))
+        assert meta["status"] == "partial", slug
