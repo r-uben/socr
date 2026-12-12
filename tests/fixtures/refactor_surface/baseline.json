@@ -1025,7 +1025,7 @@
       "_flush_on_the_left": "function:e6004d320f1220cfe3af22f9580ea371f2464007bdd0ba71b4334d3829ac01f7",
       "_fold_marginal_bands": "function:a4be4483830d0f79dfe0d2d882b140e7147ad1fc2faaf9b4c95aba82ff7ef4f0",
       "_grid_to_markdown": "function:97bc6de7a5d2b9fc7e33e8d35af8498c091af94547d44d04e3cd03e6e100a72d",
-      "_has_filled_rects_or_thick_strokes": "function:d68d38204ee723e0785c1719919fed2d5dc5a44a3d651e7f23ad4ca30d9f6aff",
+      "_has_filled_rects_or_thick_strokes": "function:b1536cf658fa9377538d3ee77b24386e9e94c2406f2389df5eb728a12f5b6c42",
       "_has_row_labels": "function:d9bb597edb015d6fe7f8c214bfd6de69b46fec0ba7855ebfcd576abfd6ad55b3",
       "_is_data_row": "function:c0d8852d52bea0e15e90fbb4d42bd9e887c8f2db25f0a13477c97c343c5c623f",
       "_is_folded_marginal": "function:8c006ec6a9ad148e8bebbdaf7756cada6404731ddcc57d085399968a2025fc0e",

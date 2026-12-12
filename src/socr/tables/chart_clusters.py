@@ -292,6 +292,49 @@ def _drawing_item_bbox(item: object) -> tuple[float, float, float, float] | None
         return None
 
 
+# Maximum thickness (pt) of a neutral/black filled rectangle that is still a
+# table rule or border corner joint rather than a chart bar or area fill (#1502).
+# Fed Greenbook filled table rules measure <= 0.96pt (booktabs heavy rules ~1.2pt);
+# 1.5pt rejects table rules while keeping >=2pt monochrome chart bars and dot markers.
+_FILLED_RULE_MAX_THICKNESS_PT: float = 1.5
+
+
+def _is_chromatic_fill(fill) -> bool:
+    """True when *fill* is a non-grayscale colour (e.g. a coloured chart curve or bar)."""
+    rgb = _to_rgb(fill)
+    if rgb is None:
+        return False
+    return (max(rgb) - min(rgb)) > 0.05
+
+
+def _has_non_rule_fill_mark(d: dict, rect) -> bool:
+    """True when a filled drawing carries genuine 2D chart ink rather than hairline
+    black/grey table rules or border corner joints (GH-1502).
+
+    Only suppresses a filled drawing when every primitive is an explicit thin
+    rectangle/quad (``re``/``qu``) with ``min(w, h) <= _FILLED_RULE_MAX_THICKNESS_PT``.
+    Filled polygons built from line/curve primitives (``l``/``c``, e.g. step-area
+    charts or small black dot markers) are judged by the whole path rect so they
+    are never discarded as zero-thickness edges.
+    """
+    if _is_chromatic_fill(d.get("fill")):
+        return True
+    rect_is_2d = min(rect.x1 - rect.x0, rect.y1 - rect.y0) > _FILLED_RULE_MAX_THICKNESS_PT
+    items = d.get("items")
+    if not items:
+        return rect_is_2d
+    for item in items:
+        if not item or item[0] not in ("re", "qu"):
+            return rect_is_2d
+        bbox_item = _drawing_item_bbox(item)
+        if bbox_item is None:
+            return rect_is_2d
+        ix0, iy0, ix1, iy1 = bbox_item
+        if min(ix1 - ix0, iy1 - iy0) > _FILLED_RULE_MAX_THICKNESS_PT:
+            return True
+    return False
+
+
 def _has_filled_rects_or_thick_strokes(page, bbox: tuple[float, float, float, float]) -> bool:
     """Return True if the drawing cluster in *bbox* contains chart-like marks.
 
@@ -319,8 +362,9 @@ def _has_filled_rects_or_thick_strokes(page, bbox: tuple[float, float, float, fl
         if rect.x0 > x1 or rect.x1 < x0 or rect.y0 > y1 or rect.y1 < y0:
             continue
         d_type = d.get("type", "")
-        # Filled rect (bars, area fills)
-        if d_type in ("f", "fs"):
+        # Filled rect (bars, area fills) — unless every filled primitive is a
+        # neutral/black hairline table rule or border corner joint (GH-1502).
+        if d_type in ("f", "fs") and _has_non_rule_fill_mark(d, rect):
             return True
         # Coloured stroke (non-black = chart line)
         color = d.get("color") or d.get("stroke_color")

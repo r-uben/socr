@@ -260,3 +260,170 @@ def test_packed_path_with_one_2d_item_still_detected_as_chart() -> None:
     assert _has_filled_rects_or_thick_strokes(page, cluster) is True
     assert chart_region_bboxes(page) != []
     doc.close()
+
+
+# ---------------------------------------------------------------------------
+# GH-1502: black/grey filled hairline table rules & corner joints (type='f')
+# must not trigger phantom ![chart region 1] placeholders on pure-table pages.
+# ---------------------------------------------------------------------------
+
+
+def _page_with_filled_table_rules(doc):
+    """Build a pure-table page whose horizontal rules, vertical dividers, and
+    0.5pt corner joints are black filled rectangles (matching Fed Greenbook PDFs)."""
+    page = doc.new_page()
+    # Horizontal filled rules (0.8pt tall)
+    for y in (120.0, 145.0, 245.0):
+        page.draw_rect(fitz.Rect(90.0, y, 520.0, y + 0.8), color=None, fill=BLACK)
+    # Vertical cell dividers (0.7pt wide) + 0.5pt x 0.5pt corner cap joints
+    for x in (240.0, 320.0, 400.0):
+        page.draw_rect(fitz.Rect(x, 120.0, x + 0.7, 245.8), color=None, fill=BLACK)
+        page.draw_rect(fitz.Rect(x, 120.0, x + 0.5, 120.5), color=None, fill=BLACK)
+    # Table text inside the grid (5 numeric rows so born-digital table detection fires)
+    rows = [
+        (137, "Indicator", "2005", "2006", "2007"),
+        (162, "Real GDP", "3.4", "2.8", "2.5"),
+        (182, "Core PCE", "2.1", "2.2", "2.0"),
+        (202, "Unemployment", "5.1", "4.6", "4.5"),
+        (222, "Payroll growth", "1.8", "1.5", "1.3"),
+        (240, "Industrial prod", "3.2", "2.9", "2.4"),
+    ]
+    for y, lbl, c1, c2, c3 in rows:
+        page.insert_text(fitz.Point(95, y), lbl)
+        page.insert_text(fitz.Point(260, y), c1)
+        page.insert_text(fitz.Point(340, y), c2)
+        page.insert_text(fitz.Point(420, y), c3)
+    page.insert_text(
+        fitz.Point(95, 290),
+        "Note: Percent change from previous period, seasonally adjusted annual rate.",
+    )
+    return page
+
+
+def test_gh1502_filled_hairline_table_rules_and_joints_do_not_make_chart_region() -> None:
+    doc = fitz.open()
+    page = _page_with_filled_table_rules(doc)
+    assert chart_region_bboxes(page) == []
+    assert _has_filled_rects_or_thick_strokes(page, (90.0, 120.0, 520.0, 195.8)) is False
+    doc.close()
+
+
+def test_gh1502_packed_filled_table_rules_in_one_path_do_not_make_chart_region() -> None:
+    doc = fitz.open()
+    page = doc.new_page()
+    shape = page.new_shape()
+    for y in (120.0, 145.0, 170.0, 195.0):
+        shape.draw_rect(fitz.Rect(90.0, y, 520.0, y + 0.8))
+    shape.finish(color=None, fill=BLACK)
+    shape.commit()
+    assert chart_region_bboxes(page) == []
+    doc.close()
+
+
+def test_gh1502_positive_controls_black_bar_and_chromatic_fill_still_detected() -> None:
+    # 1. Genuine black bar-chart bar (> 2pt in both dimensions) still qualifies.
+    doc = fitz.open()
+    page = _page_with_filled_table_rules(doc)
+    page.draw_rect(fitz.Rect(140.0, 150.0, 155.0, 194.0), color=None, fill=BLACK)
+    assert chart_region_bboxes(page) != []
+    doc.close()
+
+    # 2. Chromatic thin filled line-chart stroke still qualifies.
+    doc = fitz.open()
+    page = _page_with_filled_table_rules(doc)
+    page.draw_rect(fitz.Rect(140.0, 155.0, 260.0, 156.2), color=None, fill=(0.1, 0.3, 0.8))
+    assert chart_region_bboxes(page) != []
+    doc.close()
+
+    # 3. Filled axis-aligned step polygon built from 'l' segments still qualifies.
+    doc = fitz.open()
+    page = _page_with_filled_table_rules(doc)
+    shape = page.new_shape()
+    pts = [
+        fitz.Point(140.0, 240.0),
+        fitz.Point(140.0, 180.0),
+        fitz.Point(200.0, 180.0),
+        fitz.Point(200.0, 200.0),
+        fitz.Point(260.0, 200.0),
+        fitz.Point(260.0, 240.0),
+    ]
+    shape.draw_polyline(pts)
+    shape.finish(color=None, fill=BLACK, closePath=True)
+    shape.commit()
+    assert chart_region_bboxes(page) != []
+    doc.close()
+
+    # 4. Small black filled dot marker (3pt diameter, 'c' arcs) still qualifies.
+    doc = fitz.open()
+    page = _page_with_filled_table_rules(doc)
+    page.draw_circle(fitz.Point(180.0, 190.0), 1.5, color=None, fill=BLACK)
+    assert chart_region_bboxes(page) != []
+    doc.close()
+
+
+def test_gh1502_pipeline_ships_no_phantom_chart_region_on_filled_rule_table(
+    tmp_path, monkeypatch
+) -> None:
+    """Shipping-boundary pin: UnifiedPipeline.process(..., native_only=True) on a
+    pure-table page with black filled hairline rules emits NO ``![chart region``
+    link and NO ``chart_region_preserved`` event."""
+    import json
+
+    from socr.core.config import EngineType, PipelineConfig
+    from socr.pipeline.orchestrator import UnifiedPipeline
+
+    pdf_path = tmp_path / "greenbook_filled_rules.pdf"
+    doc = fitz.open()
+    _page_with_filled_table_rules(doc)
+    doc.save(pdf_path)
+    doc.close()
+
+    out_dir = tmp_path / "out"
+    pipe = UnifiedPipeline(
+        PipelineConfig(
+            primary_engine=EngineType.QWEN,
+            local_engine=EngineType.QWEN,
+            enabled_engines=[EngineType.QWEN],
+            native_only=True,
+            quiet=True,
+            judge_backend="heuristic",
+        )
+    )
+    monkeypatch.setattr(pipe, "_available_engines_for_agentic", lambda: [])
+    monkeypatch.setattr(pipe, "_resolve_judge_model", lambda *a, **k: "")
+    pipe.process(pdf_path, out_dir)
+
+    doc_dir = out_dir / "greenbook_filled_rules"
+    md = (doc_dir / "pages" / "00001.md").read_text(encoding="utf-8")
+    assert "![chart region" not in md
+    audit = json.loads((doc_dir / "audit_log.json").read_text(encoding="utf-8"))
+    assert not any(e.get("kind") == "chart_region_preserved" for e in audit.get("events", []))
+
+    # Paired positive control: same page + a genuine black bar emits both the link and event.
+    pdf_bar = tmp_path / "greenbook_with_bar.pdf"
+    doc_b = fitz.open()
+    pg_b = _page_with_filled_table_rules(doc_b)
+    pg_b.draw_rect(fitz.Rect(140.0, 150.0, 155.0, 244.0), color=None, fill=BLACK)
+    doc_b.save(pdf_bar)
+    doc_b.close()
+
+    out_bar = tmp_path / "out_bar"
+    pipe_b = UnifiedPipeline(
+        PipelineConfig(
+            primary_engine=EngineType.QWEN,
+            local_engine=EngineType.QWEN,
+            enabled_engines=[EngineType.QWEN],
+            native_only=True,
+            quiet=True,
+            judge_backend="heuristic",
+        )
+    )
+    monkeypatch.setattr(pipe_b, "_available_engines_for_agentic", lambda: [])
+    monkeypatch.setattr(pipe_b, "_resolve_judge_model", lambda *a, **k: "")
+    pipe_b.process(pdf_bar, out_bar)
+
+    doc_dir_b = out_bar / "greenbook_with_bar"
+    md_b = (doc_dir_b / "pages" / "00001.md").read_text(encoding="utf-8")
+    assert "![chart region" in md_b
+    audit_b = json.loads((doc_dir_b / "audit_log.json").read_text(encoding="utf-8"))
+    assert any(e.get("kind") == "chart_region_preserved" for e in audit_b.get("events", []))
