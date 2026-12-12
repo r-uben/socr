@@ -1,0 +1,315 @@
+"""GH-1503: detect native prose layout corruption in born-digital PDFs.
+
+Two silent-corruption classes where ``page.get_text()`` ships clean-looking prose
+that misrepresents the printed page:
+
+1. Vector strikethrough redlines: thin rules crossing the middle band of text spans
+   (e.g. ``~~if~~ whenever``), which PyMuPDF extracts as ``"if whenever"``.
+2. Interleaved two-column prose: PDF content streams emitting left/right column blocks
+   in alternating bands across a clean vertical gutter (``L -> R -> L -> R``), so
+   native extraction splices column 1 mid-sentence into column 2.
+"""
+
+from __future__ import annotations
+
+import fitz
+
+_STRIKE_RULE_MAX_THICKNESS_PT = 2.5
+_STRIKE_RULE_MIN_LENGTH_PT = 4.0
+_STRIKE_SPAN_MIN_SIZE_PT = 1.0
+_STRIKE_MIN_OVERLAP_PT = 3.0
+_STRIKE_MIN_OVERLAP_FRAC = 0.5
+_STRIKE_MID_FRAC_MIN = 0.28
+_STRIKE_MID_FRAC_MAX = 0.72
+_DECORATIVE_RULE_LINE_OVERHANG_PT = 20.0
+
+_MIN_BLOCK_WORDS = 4
+_MIN_INTERLEAVED_BLOCKS = 4
+_MIN_COLUMN_BLOCKS = 2
+_MIN_U_SPAN_PT = 200.0
+_GUTTER_FRACTIONS = (0.40, 0.44, 0.48, 0.50, 0.52, 0.56, 0.60)
+_GUTTER_TOLERANCE_PT = 4.0
+_MIN_VERTICAL_OVERLAP_PT = 60.0
+_CROSS_GUTTER_VERTICAL_PAD_PT = 10.0
+_MIN_COLUMN_SWITCHES = 3
+
+
+def _is_white_color(color: object) -> bool:
+    return isinstance(color, (tuple, list)) and bool(color) and all(c >= 0.99 for c in color)
+
+
+def _is_visible_drawing(dr: dict) -> bool:
+    """True when a drawing has a visible non-white stroke or fill."""
+    stroke = dr.get("color")
+    fill = dr.get("fill")
+    stroke_op = dr.get("stroke_opacity")
+    fill_op = dr.get("fill_opacity")
+    has_visible_stroke = (
+        stroke is not None
+        and (stroke_op is None or float(stroke_op) > 0.0)
+        and not _is_white_color(stroke)
+    )
+    has_visible_fill = (
+        fill is not None and (fill_op is None or float(fill_op) > 0.0) and not _is_white_color(fill)
+    )
+    return has_visible_stroke or has_visible_fill
+
+
+def _append_thin_rect(
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    horiz_rules: list[tuple[float, float, float, float]],
+    vert_rules: list[tuple[float, float, float, float]],
+) -> None:
+    rw = x1 - x0
+    rh = y1 - y0
+    coords = (x0, y0, x1, y1)
+    if rh <= _STRIKE_RULE_MAX_THICKNESS_PT and rw >= _STRIKE_RULE_MIN_LENGTH_PT:
+        horiz_rules.append(coords)
+    if rw <= _STRIKE_RULE_MAX_THICKNESS_PT and rh >= _STRIKE_RULE_MIN_LENGTH_PT:
+        vert_rules.append(coords)
+
+
+def _extract_thin_rules(
+    page: fitz.Page,
+) -> tuple[
+    list[tuple[float, float, float, float]],
+    list[tuple[float, float, float, float]],
+]:
+    """Return ``(horiz_rules, vert_rules)`` as ``(x0, y0, x1, y1)`` tuples, inspecting
+    individual drawing primitives so compound paths never hide multiple strikes."""
+    horiz_rules: list[tuple[float, float, float, float]] = []
+    vert_rules: list[tuple[float, float, float, float]] = []
+    for dr in page.get_drawings():
+        if not _is_visible_drawing(dr):
+            continue
+        items = dr.get("items") or ()
+        stroke_half = 0.5 * max(0.0, float(dr.get("width") or 0.0))
+        if items:
+            for item in items:
+                op = item[0]
+                if op == "l" and len(item) >= 3:
+                    p1, p2 = item[1], item[2]
+                    x0, x1 = min(float(p1.x), float(p2.x)), max(float(p1.x), float(p2.x))
+                    y0, y1 = min(float(p1.y), float(p2.y)), max(float(p1.y), float(p2.y))
+                    _append_thin_rect(
+                        x0 - stroke_half,
+                        y0 - stroke_half,
+                        x1 + stroke_half,
+                        y1 + stroke_half,
+                        horiz_rules,
+                        vert_rules,
+                    )
+                elif op == "re" and len(item) >= 2:
+                    rect = item[1]
+                    _append_thin_rect(
+                        float(rect.x0),
+                        float(rect.y0),
+                        float(rect.x1),
+                        float(rect.y1),
+                        horiz_rules,
+                        vert_rules,
+                    )
+        else:
+            r = dr.get("rect")
+            if r is not None:
+                _append_thin_rect(
+                    float(r.x0), float(r.y0), float(r.x1), float(r.y1), horiz_rules, vert_rules
+                )
+    return horiz_rules, vert_rules
+
+
+def _word_bboxes_from_span(sp: dict) -> list[tuple[float, float, float, float]]:
+    """Group consecutive non-whitespace characters in a ``rawdict`` span into word bboxes."""
+    chars = sp.get("chars")
+    if not chars:
+        bbox = sp.get("bbox")
+        if bbox and (sp.get("text") or "").strip():
+            return [(float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))]
+        return []
+
+    words: list[tuple[float, float, float, float]] = []
+    cur: list[float] | None = None
+    for ch in chars:
+        c = ch.get("c", "")
+        if not c or c.isspace():
+            if cur is not None:
+                words.append((cur[0], cur[1], cur[2], cur[3]))
+                cur = None
+            continue
+        bx0, by0, bx1, by1 = ch["bbox"]
+        fx0, fy0, fx1, fy1 = float(bx0), float(by0), float(bx1), float(by1)
+        if cur is None:
+            cur = [fx0, fy0, fx1, fy1]
+        else:
+            cur[0] = min(cur[0], fx0)
+            cur[1] = min(cur[1], fy0)
+            cur[2] = max(cur[2], fx1)
+            cur[3] = max(cur[3], fy1)
+    if cur is not None:
+        words.append((cur[0], cur[1], cur[2], cur[3]))
+    return words
+
+
+def detect_native_strikethrough_hits(page: fitz.Page) -> int:
+    """Count non-whitespace words crossed by a middle-band vector strikethrough rule."""
+    horiz_rules, vert_rules = _extract_thin_rules(page)
+    if not horiz_rules and not vert_rules:
+        return 0
+
+    text_dict = page.get_text("rawdict")
+    hits = 0
+    for blk in text_dict.get("blocks", ()):
+        if blk.get("type", 0) != 0:
+            continue
+        for ln in blk.get("lines", ()):
+            dx, dy = ln.get("dir", (1.0, 0.0))
+            horiz = abs(float(dx)) >= abs(float(dy))
+            rules = horiz_rules if horiz else vert_rules
+            if not rules:
+                continue
+            lx0, ly0, lx1, ly1 = ln["bbox"]
+            line_axis0, line_axis1 = (float(lx0), float(lx1)) if horiz else (float(ly0), float(ly1))
+            for sp in ln.get("spans", ()):
+                for wx0, wy0, wx1, wy1 in _word_bboxes_from_span(sp):
+                    ww = wx1 - wx0
+                    wh = wy1 - wy0
+                    if not (ww > _STRIKE_SPAN_MIN_SIZE_PT and wh > _STRIKE_SPAN_MIN_SIZE_PT):
+                        continue
+                    if horiz:
+                        word_axis0, word_axis1, word_len = wx0, wx1, ww
+                        perp0, perp_len = wy0, wh
+                    else:
+                        word_axis0, word_axis1, word_len = wy0, wy1, wh
+                        perp0, perp_len = wx0, ww
+                    min_ov = max(_STRIKE_MIN_OVERLAP_PT, _STRIKE_MIN_OVERLAP_FRAC * word_len)
+
+                    for rx0, ry0, rx1, ry1 in rules:
+                        if horiz:
+                            rule_axis0, rule_axis1 = rx0, rx1
+                            mid = 0.5 * (ry0 + ry1)
+                        else:
+                            rule_axis0, rule_axis1 = ry0, ry1
+                            mid = 0.5 * (rx0 + rx1)
+                        # Decorative banner/footer rule guard: ignore rules overhanging BOTH
+                        # ends of the line by > 20pt (e.g. footer rule behind 'A-2').
+                        if (
+                            rule_axis0 < line_axis0 - _DECORATIVE_RULE_LINE_OVERHANG_PT
+                            and rule_axis1 > line_axis1 + _DECORATIVE_RULE_LINE_OVERHANG_PT
+                        ):
+                            continue
+                        ov = min(word_axis1, rule_axis1) - max(word_axis0, rule_axis0)
+                        if ov < min_ov:
+                            continue
+                        frac = (mid - perp0) / perp_len
+                        if _STRIKE_MID_FRAC_MIN <= frac <= _STRIKE_MID_FRAC_MAX:
+                            hits += 1
+                            break
+    return hits
+
+
+def _dominant_text_direction(page: fitz.Page) -> tuple[float, float]:
+    """Compute dominant text direction ``(dx, dy)`` weighted by non-whitespace line length."""
+    wx = 0.0
+    wy = 0.0
+    text_dict = page.get_text("dict")
+    for blk in text_dict.get("blocks", ()):
+        if blk.get("type", 0) != 0:
+            continue
+        for ln in blk.get("lines", ()):
+            ln_text = "".join(sp.get("text", "") for sp in ln.get("spans", ()))
+            weight = sum(1 for ch in ln_text if not ch.isspace())
+            if weight <= 0:
+                continue
+            dx, dy = ln.get("dir", (1.0, 0.0))
+            wx += float(dx) * weight
+            wy += float(dy) * weight
+    if wx == 0.0 and wy == 0.0:
+        return (1.0, 0.0)
+    return (wx, wy)
+
+
+def _project_bbox_to_reading_upright(
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    dom_dir: tuple[float, float],
+) -> tuple[float, float, float, float]:
+    """Project page-space bbox ``(x0, y0, x1, y1)`` into reading-upright ``(u0, v0, u1, v1)``."""
+    dx, dy = dom_dir
+    if abs(dx) >= abs(dy):
+        if dx >= 0.0:
+            return (x0, y0, x1, y1)
+        return (-x1, -y1, -x0, -y0)
+    if dy < 0.0:
+        return (-y1, x0, -y0, x1)
+    return (y0, -x1, y1, -x0)
+
+
+def detect_interleaved_two_column_prose(page: fitz.Page) -> int:
+    """Return max L/R column switch count (>= 3) if native block order interleaves two columns."""
+    dom_dir = _dominant_text_direction(page)
+    blocks: list[tuple[float, float, float, float]] = []
+    for blk in page.get_text("blocks"):
+        if blk[6] != 0:
+            continue
+        if len(str(blk[4]).split()) < _MIN_BLOCK_WORDS:
+            continue
+        blocks.append(
+            _project_bbox_to_reading_upright(
+                float(blk[0]),
+                float(blk[1]),
+                float(blk[2]),
+                float(blk[3]),
+                dom_dir,
+            )
+        )
+
+    if len(blocks) < _MIN_INTERLEAVED_BLOCKS:
+        return 0
+
+    u_min = min(b[0] for b in blocks)
+    u_max = max(b[2] for b in blocks)
+    u_span = u_max - u_min
+    if u_span < _MIN_U_SPAN_PT:
+        return 0
+
+    max_switches = 0
+    for frac in _GUTTER_FRACTIONS:
+        g = u_min + frac * u_span
+        left = [b for b in blocks if b[2] <= g + _GUTTER_TOLERANCE_PT]
+        right = [b for b in blocks if b[0] >= g - _GUTTER_TOLERANCE_PT]
+        if len(left) < _MIN_COLUMN_BLOCKS or len(right) < _MIN_COLUMN_BLOCKS:
+            continue
+
+        ov0 = max(min(b[1] for b in left), min(b[1] for b in right))
+        ov1 = min(max(b[3] for b in left), max(b[3] for b in right))
+        if ov1 - ov0 < _MIN_VERTICAL_OVERLAP_PT:
+            continue
+
+        if any(
+            b[0] < g - _GUTTER_TOLERANCE_PT
+            and b[2] > g + _GUTTER_TOLERANCE_PT
+            and b[3] > ov0 + _CROSS_GUTTER_VERTICAL_PAD_PT
+            and b[1] < ov1 - _CROSS_GUTTER_VERTICAL_PAD_PT
+            for b in blocks
+        ):
+            continue
+
+        # Restrict sequence to blocks inside the overlapping vertical band so unrelated
+        # headers, footers, or bottom footnotes cannot inflate column switches.
+        seq = [
+            "L" if b[2] <= g + _GUTTER_TOLERANCE_PT else "R"
+            for b in blocks
+            if (b[2] <= g + _GUTTER_TOLERANCE_PT or b[0] >= g - _GUTTER_TOLERANCE_PT)
+            and b[3] > ov0 - _GUTTER_TOLERANCE_PT
+            and b[1] < ov1 + _GUTTER_TOLERANCE_PT
+        ]
+        switches = sum(a != b for a, b in zip(seq, seq[1:]))
+        if switches >= _MIN_COLUMN_SWITCHES:
+            max_switches = max(max_switches, switches)
+
+    return max_switches

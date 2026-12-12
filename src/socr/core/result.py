@@ -114,6 +114,10 @@ class FailureMode(str, Enum):
     #: math font the region lane does not list), or the scan for that failed, and no OCR read
     #: replaced it. The text is retained and shipped WARNING, never clean SUCCESS.
     NATIVE_GARBLED_MATH = "native_garbled_math"
+    #: #1503: the native text layer has interleaved two-column prose emission or vector
+    #: strikethrough redlines (or the scan for those failed), and no OCR read replaced it.
+    #: The text is retained and shipped WARNING, never clean SUCCESS.
+    NATIVE_PROSE_LAYOUT_CORRUPT = "native_prose_layout_corrupt"
     NATIVE_NUMERIC_DEFECT = "native_numeric_defect"
     #: #1004: the native text layer is known bad (``needs_ocr_enhancement``), the model read
     #: of the page was never judged because the page judge TIMED OUT on it, so native ships.

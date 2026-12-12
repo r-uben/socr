@@ -58,6 +58,7 @@ from socr.core.manifest import (
     judge_timeout_candidate,
     minus_as_digit_suspect,
     native_math_damage_ships,
+    native_prose_layout_suspect,
     native_untrusted_judge_timeout,
     table_not_reconstructed_suspect,
     coerce_page_timings,
@@ -5485,6 +5486,8 @@ class UnifiedPipeline(
         )
         # #960: and for garbled math.
         garbled_suspect = garbled_math_suspect(ps)
+        # #1503: and for native prose layout corruption (strikethrough or interleaved columns).
+        prose_layout_suspect = native_prose_layout_suspect(ps)
         # GH-994: and for a flattened table the detector found nothing to re-read.
         flattened_suspect = table_not_reconstructed_suspect(ps)
         # #1053: a figure crop with no native word inside holds words nothing has read. Status
@@ -5499,6 +5502,7 @@ class UnifiedPipeline(
                 or minus_suspect
                 or invisible_suspect
                 or garbled_suspect
+                or prose_layout_suspect
                 or flattened_suspect
                 or figure_unread_suspect
             )
@@ -5520,12 +5524,16 @@ class UnifiedPipeline(
                         FailureMode.NATIVE_GARBLED_MATH
                         if garbled_suspect and not chart_render_failed
                         else (
-                            FailureMode.TABLE_NOT_RECONSTRUCTED
-                            if flattened_suspect and not chart_render_failed
+                            FailureMode.NATIVE_PROSE_LAYOUT_CORRUPT
+                            if prose_layout_suspect and not chart_render_failed
                             else (
-                                FailureMode.FIGURE_WORDS_UNREAD
-                                if figure_unread_suspect and not chart_render_failed
-                                else FailureMode.NONE
+                                FailureMode.TABLE_NOT_RECONSTRUCTED
+                                if flattened_suspect and not chart_render_failed
+                                else (
+                                    FailureMode.FIGURE_WORDS_UNREAD
+                                    if figure_unread_suspect and not chart_render_failed
+                                    else FailureMode.NONE
+                                )
                             )
                         )
                     )
@@ -7215,6 +7223,17 @@ class UnifiedPipeline(
             ):
                 logger.debug(
                     "#960: p%d not resumed; the current analysis flags garbled math",
+                    page_num,
+                )
+                return None
+            # #1503: same for corrupt native prose layout flagged by THIS run's analysis.
+            if (
+                ps_fresh is not None
+                and native_prose_layout_suspect(ps_fresh)
+                and engine_ships_native_text(winning.get("engine"))
+            ):
+                logger.debug(
+                    "#1503: p%d not resumed; the current analysis flags native prose layout corruption",
                     page_num,
                 )
                 return None
@@ -8990,6 +9009,20 @@ class UnifiedPipeline(
             and p.best_output.audit_passed
             and (p.best_output.engine or "").startswith(("native", "chart_asset"))
         ]
+        # #1503: the same retained-native condition for native prose layout corruption.
+        native_prose_layout_retained_pages = [
+            n
+            for n, p in sorted(state.pages.items())
+            if p.is_born_digital
+            and p.native_text
+            and native_prose_layout_suspect(p)
+            and n not in native_fallback_pages
+            and n not in judge_timeout_native_pages
+            and n not in failed_pages
+            and p.best_output
+            and p.best_output.audit_passed
+            and engine_ships_native_text(p.best_output.engine or "")
+        ]
 
         numeric_records = {
             r.output.page_num: r
@@ -9195,6 +9228,7 @@ class UnifiedPipeline(
         pages_ok = pages_ok and not words_missing_pages
         pages_ok = pages_ok and not control_bytes_pages
         pages_ok = pages_ok and not garbled_math_retained_pages
+        pages_ok = pages_ok and not native_prose_layout_retained_pages
         pages_ok = pages_ok and not native_numeric_retained_pages
         pages_ok = pages_ok and not flattened_table_pages
         pages_ok = pages_ok and not figure_unread_pages
@@ -9543,6 +9577,7 @@ class UnifiedPipeline(
             or words_missing_pages
             or control_bytes_pages
             or garbled_math_retained_pages
+            or native_prose_layout_retained_pages
             or native_numeric_retained_pages
             or flattened_table_pages
             or figure_unread_pages
@@ -9803,6 +9838,26 @@ class UnifiedPipeline(
                             else "OCR unavailable or every rung failed"
                         )
                         + "); the text ships WARNING, its mathematics unverified",
+                    )
+                )
+            for n in native_prose_layout_retained_pages:
+                state.events.append(
+                    AuditEvent(
+                        page_num=n,
+                        kind="native_prose_layout_retained",
+                        engine=(
+                            state.pages[n].best_output.engine
+                            if state.pages[n].best_output
+                            else "native"
+                        ),
+                        detail="the native text layer has interleaved columns or struck-through "
+                        "redlines (or the scan for those failed) and no OCR read replaced it ("
+                        + (
+                            "--native-only"
+                            if self.config.native_only
+                            else "OCR unavailable or every rung failed"
+                        )
+                        + "); the text ships WARNING, layout unverified",
                     )
                 )
             for n in native_numeric_retained_pages:
@@ -10224,6 +10279,12 @@ class UnifiedPipeline(
                         f"  [yellow]{len(garbled_math_retained_pages)} page(s) shipped native "
                         "text whose mathematics the text layer garbled (no OCR read "
                         f"replaced it): {garbled_math_retained_pages}[/yellow]"
+                    )
+                if native_prose_layout_retained_pages:
+                    console.print(
+                        f"  [yellow]{len(native_prose_layout_retained_pages)} page(s) shipped "
+                        "native text with interleaved columns or struck-through redlines "
+                        f"(no OCR read replaced it): {native_prose_layout_retained_pages}[/yellow]"
                     )
                 if native_numeric_retained_pages:
                     console.print(

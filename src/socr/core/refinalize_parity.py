@@ -150,6 +150,7 @@ EVENT_KINDS_AFTER_NUMBERS_DROPPED = (
     # #1294: recorded right after #1218's.
     WORDS_MISSING_KIND,
     "native_garbled_math_retained",
+    "native_prose_layout_retained",
     "native_numeric_defect_retained",
     "table_not_reconstructed_retained",
     "figure_words_unread_retained",

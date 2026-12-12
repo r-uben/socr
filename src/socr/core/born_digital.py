@@ -158,6 +158,10 @@ from socr.core.native_numeric_defects import (
     has_unresolved_native_numeric_defect,
 )
 from socr.core.native_paragraphs import page_paragraphs
+from socr.core.native_prose_layout import (
+    detect_interleaved_two_column_prose,
+    detect_native_strikethrough_hits,
+)
 from socr.core.pdf import apply_glyph_recovery, open_pdf
 from socr.core.pdf_rotation import (  # noqa: F401
     _DIR_PRECISION,
@@ -943,6 +947,11 @@ class PageAssessment:
     garbled_math_signals: dict[str, int] = field(default_factory=dict)
     #: #960: the scan raised, so the page is UNKNOWN. Treated exactly as a hit (fail closed).
     garbled_math_scan_failed: bool = False
+    #: #1503: vector strikethrough rules crossing text spans, interleaved two-column prose
+    #: emission, or a failed scan (fail closed). Any hit routes the page to OCR.
+    native_strikethrough_hits: int = 0
+    native_interleaved_columns: int = 0
+    native_prose_layout_scan_failed: bool = False
     has_unverifiable_table_region: bool = False  # TR-3: per-region geometry hard-fail
     #: GH-371: zero-based ordinals of separator-bearing table regions whose
     #: per-region geometry verifier hard-failed.  The ordinal is relative to
@@ -2262,6 +2271,34 @@ class BornDigitalDetector(_PriorOcrLayerMixin, _NativeExtractionMixin, _MathSign
                 + ") -> OCR"
             )
 
+        # #1503: native prose layout corruption — vector strikethrough redlines
+        # (``~~if~~ whenever`` extracting as ``"if whenever"``) or interleaved
+        # two-column prose (``L -> R -> L -> R`` block order). Fail closed on scan error.
+        native_strikethrough_hits = 0
+        native_interleaved_columns = 0
+        native_prose_layout_scan_failed = False
+        try:
+            native_strikethrough_hits = detect_native_strikethrough_hits(page)
+            if not has_tables:
+                native_interleaved_columns = detect_interleaved_two_column_prose(page)
+        except Exception:
+            logger.warning("#1503: native prose layout scan failed", exc_info=True)
+            native_prose_layout_scan_failed = True
+        if (
+            native_strikethrough_hits
+            or native_interleaved_columns
+            or native_prose_layout_scan_failed
+        ):
+            needs_ocr_enhancement = True
+            layout_parts: list[str] = []
+            if native_strikethrough_hits:
+                layout_parts.append(f"strikethrough_hits={native_strikethrough_hits}")
+            if native_interleaved_columns:
+                layout_parts.append(f"interleaved_column_switches={native_interleaved_columns}")
+            if native_prose_layout_scan_failed:
+                layout_parts.append("scan failed: unknown")
+            notes.append("native prose layout corruption (" + ", ".join(layout_parts) + ") -> OCR")
+
         # Flag mild encoding corruption (e.g. a broken header font) for visibility
         # without escalating: the body is still trustworthy, but the page is marked
         # suspect so it is never silently relied on.
@@ -2483,6 +2520,9 @@ class BornDigitalDetector(_PriorOcrLayerMixin, _NativeExtractionMixin, _MathSign
             invisible_text_scan_failed=invisible_text_scan_failed,
             garbled_math_signals=garbled_math_signals,
             garbled_math_scan_failed=garbled_math_scan_failed,
+            native_strikethrough_hits=native_strikethrough_hits,
+            native_interleaved_columns=native_interleaved_columns,
+            native_prose_layout_scan_failed=native_prose_layout_scan_failed,
             has_unverifiable_table_region=has_unverifiable_table_region,
             text_grid_rejections=text_grid_rejections,
             orphan_word_drops=orphan_word_drops,

@@ -623,6 +623,16 @@ def garbled_math_suspect(p) -> bool:
     )
 
 
+def native_prose_layout_suspect(p) -> bool:
+    """#1503: the native text layer has strikethrough redlines or interleaved two-column
+    prose, or the scan for that failed (unknown is not clean)."""
+    return bool(
+        getattr(p, "native_strikethrough_hits", 0)
+        or getattr(p, "native_interleaved_columns", 0)
+        or getattr(p, "native_prose_layout_scan_failed", False)
+    )
+
+
 def table_not_reconstructed_suspect(p) -> bool:
     """GH-994: a caption plus table structure on a page detection found no table on."""
     return bool(getattr(p, "table_not_reconstructed", False))

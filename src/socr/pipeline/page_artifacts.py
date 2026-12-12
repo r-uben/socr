@@ -1376,6 +1376,49 @@ class PageArtifactsMixin:
                 )
             )
 
+        # #1503: vector strikethrough redlines or interleaved two-column prose in the
+        # native text layer, or a failed scan (unknown is not clean). Recomputed from the
+        # PDF on every run, so deliberately NOT in ``_RESUME_REPLAYED``.
+        for pa in assessment.pages:
+            strike_hits = int(getattr(pa, "native_strikethrough_hits", 0) or 0)
+            interleaved_cols = int(getattr(pa, "native_interleaved_columns", 0) or 0)
+            scan_failed = bool(getattr(pa, "native_prose_layout_scan_failed", False))
+            if not (strike_hits or interleaved_cols or scan_failed):
+                continue
+            if self.config.native_only:
+                outcome = (
+                    "page RETAINED as native text under --native-only and shipped WARNING "
+                    "(native_prose_layout_corrupt): the prose layout is not verified"
+                )
+            else:
+                outcome = (
+                    "page routed to OCR, no content dropped (if no OCR rung wins, the "
+                    "native text ships WARNING, never clean SUCCESS)"
+                )
+            if scan_failed:
+                what = "the scan for native prose layout corruption FAILED, so the page is treated as affected"
+            else:
+                parts: list[str] = []
+                if strike_hits:
+                    parts.append(f"strikethrough_hits={strike_hits}")
+                if interleaved_cols:
+                    parts.append(f"interleaved_column_switches={interleaved_cols}")
+                what = "the native text layer has layout corruption (" + ", ".join(parts) + ")"
+            state.events.append(
+                AuditEvent(
+                    page_num=pa.page_num,
+                    kind="native_prose_layout_redline",
+                    engine="native",
+                    detail=f"{what}; {outcome}",
+                    data={
+                        "strikethrough_hits": strike_hits,
+                        "interleaved_columns": interleaved_cols,
+                        "error": scan_failed,
+                        "native_only": bool(self.config.native_only),
+                    },
+                )
+            )
+
         # GH-994: a "Table N" caption plus table structure on a page detection found no table
         # on. The page keeps its native text and ships WARNING (``table_not_reconstructed``);
         # nothing is re-routed. Recomputed from the PDF every run, so deliberately NOT in
