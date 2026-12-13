@@ -1,16 +1,11 @@
 """Page ledger mixin: sidecar persistence, terminal resume gate, and state restoration.
 
 S1: moved verbatim out of ``UnifiedPipeline`` in ``orchestrator.py``.
-Globals that tests patch on ``socr.pipeline.orchestrator`` (``_socr_source_digest``,
-``published_audit_passed``, ``rejudge_candidate``, ``layer_is_admissible_evidence``,
-``minus_as_digit_suspect``, ``table_not_reconstructed_suspect``) are resolved
-through ``sys.modules`` at call time so those patches remain live.
 """
 
 from __future__ import annotations
 
 import math
-import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -19,10 +14,10 @@ from socr.core.manifest import (
     coerce_page_timings,
     garbled_math_suspect,
     judge_timeout_candidate,
-    minus_as_digit_suspect as _default_minus_as_digit_suspect,
+    minus_as_digit_suspect,
     native_prose_layout_suspect,
     native_untrusted_judge_timeout,
-    table_not_reconstructed_suspect as _default_table_not_reconstructed_suspect,
+    table_not_reconstructed_suspect,
 )
 from socr.core.native_numeric_defects import has_unresolved_native_numeric_defect
 from socr.core.pass_trace import trace_to_dicts
@@ -35,11 +30,9 @@ from socr.core.result import (
     PageOutput,
     PageStatus,
 )
-from socr.core.state import (
-    DocumentState,
-    layer_is_admissible_evidence as _default_layer_is_admissible_evidence,
-)
-from socr.core.verdict import published_audit_passed as _default_published_audit_passed
+from socr.core.page_files import socr_source_digest as _socr_source_digest
+from socr.core.state import DocumentState, layer_is_admissible_evidence
+from socr.core.verdict import published_audit_passed
 from socr.figures import figure_presence as _figure_presence
 from socr.judge.table_verdict import (
     TABLE_BINDING_ADJUDICATED_KIND,
@@ -55,12 +48,7 @@ from socr.pipeline._shared import (
     _attempts_summary,
     logger,
 )
-from socr.pipeline.agentic import (
-    REJUDGE_ACCEPTED,
-    PageDecision,
-    ProviderAttempt,
-    rejudge_candidate as _default_rejudge_candidate,
-)
+from socr.pipeline.agentic import REJUDGE_ACCEPTED, PageDecision, ProviderAttempt, rejudge_candidate
 from socr.pipeline.assemble_buckets import _recorded_table_ladder_verdicts
 from socr.pipeline.resume_policy import (
     _resume_prior_ocr_reading_was_accepted,
@@ -73,49 +61,6 @@ from socr.tables.reconcile import drop_blank_table_lines
 
 if TYPE_CHECKING:
     from socr.core.config import PipelineConfig
-
-
-def _orchestrator_attr(name: str, fallback: Any) -> Any:
-    orch = sys.modules.get("socr.pipeline.orchestrator")
-    return getattr(orch, name, fallback) if orch is not None else fallback
-
-
-def _socr_source_digest() -> str:
-    orch = sys.modules.get("socr.pipeline.orchestrator")
-    fn = getattr(orch, "_socr_source_digest", None) if orch is not None else None
-    if fn is not None:
-        return fn()
-    from socr.core.page_files import socr_source_digest
-
-    return socr_source_digest()
-
-
-def published_audit_passed(*args: Any, **kwargs: Any) -> Any:
-    return _orchestrator_attr("published_audit_passed", _default_published_audit_passed)(
-        *args, **kwargs
-    )
-
-
-def rejudge_candidate(*args: Any, **kwargs: Any) -> Any:
-    return _orchestrator_attr("rejudge_candidate", _default_rejudge_candidate)(*args, **kwargs)
-
-
-def layer_is_admissible_evidence(*args: Any, **kwargs: Any) -> Any:
-    return _orchestrator_attr(
-        "layer_is_admissible_evidence", _default_layer_is_admissible_evidence
-    )(*args, **kwargs)
-
-
-def minus_as_digit_suspect(*args: Any, **kwargs: Any) -> Any:
-    return _orchestrator_attr("minus_as_digit_suspect", _default_minus_as_digit_suspect)(
-        *args, **kwargs
-    )
-
-
-def table_not_reconstructed_suspect(*args: Any, **kwargs: Any) -> Any:
-    return _orchestrator_attr(
-        "table_not_reconstructed_suspect", _default_table_not_reconstructed_suspect
-    )(*args, **kwargs)
 
 
 class PageLedgerMixin:
