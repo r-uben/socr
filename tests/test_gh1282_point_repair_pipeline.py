@@ -240,6 +240,33 @@ def test_the_page_level_restore_replays_the_event_and_the_evidence(tmp_path, rot
     assert resumed.pages[1].row_binding["p1-t0"]["repairs"] == replayed[0].data["rows"]
 
 
+@pytest.mark.parametrize("rotation", ROTATIONS)
+def test_a_suspect_layer_keeps_no_restored_row_binding(tmp_path, rotation):
+    """Resume pin for the page_ledger gap: `_restore_terminal_page_state` reads
+    ``page_ledger.layer_is_admissible_evidence`` (L2010-2070), not the
+    orchestrator's copy -- so a fresh `_run` can never prove that patch live.
+    Under a suspect layer the restored row-binding record and its event are
+    withheld; removing this patch restores them."""
+    from socr.core.document import DocumentHandle
+    from socr.core.result import PageOutput, PageStatus
+    from socr.core.state import DocumentState, PageState
+
+    pipeline, _, state, out_dir, pdf = _run(
+        tmp_path, DROPPED, rotation, check_runs=True, out_name="out", native=NATIVE
+    )
+    fragment = _fragment(out_dir)
+    assert pipeline._flush_page_sidecar(state, 1, out_dir, terminal=True) is not None
+    resumed = DocumentState(handle=DocumentHandle(path=pdf, page_count=1))
+    resumed.pages[1] = PageState(page_num=1)
+    restored = PageOutput(
+        page_num=1, text=fragment, status=PageStatus.SUCCESS, engine="qwen", audit_passed=True
+    )
+    with patch("socr.pipeline.page_ledger.layer_is_admissible_evidence", lambda ps: False):
+        pipeline._restore_terminal_page_state(resumed, 1, restored, out_dir)
+    assert resumed.pages[1].row_binding == {}
+    assert resumed.pages[1].native_cell_binding == {}
+
+
 @PROVIDER_STATES
 @pytest.mark.parametrize("rotation", ROTATIONS)
 def test_a_repair_lifts_no_mark_even_when_every_row_now_binds(tmp_path, rotation, providers):
@@ -357,7 +384,7 @@ def test_a_suspect_prior_ocr_layer_gets_no_repair_and_no_event(tmp_path, rotatio
 
     with (
         patch.object(state_mod, "layer_is_admissible_evidence", lambda ps: False),
-        patch("socr.pipeline.page_ledger.layer_is_admissible_evidence", lambda ps: False),
+        patch("socr.pipeline.orchestrator.layer_is_admissible_evidence", lambda ps: False),
     ):
         _, _, _, out, _ = _run(
             tmp_path, SLIPPED, rotation, check_runs=True, out_name="out", native=NATIVE

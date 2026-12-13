@@ -305,7 +305,7 @@ def test_gh1502_filled_hairline_table_rules_and_joints_do_not_make_chart_region(
     doc = fitz.open()
     page = _page_with_filled_table_rules(doc)
     assert chart_region_bboxes(page) == []
-    assert _has_filled_rects_or_thick_strokes(page, (90.0, 120.0, 520.0, 195.8)) is False
+    assert _has_filled_rects_or_thick_strokes(page, (90.0, 120.0, 520.0, 245.8)) is False
     doc.close()
 
 
@@ -597,3 +597,144 @@ def test_gh1514_pipeline_ships_no_phantom_chart_region_on_grey_stroked_rules(
     assert "![chart region" in md_b
     audit_b = json.loads((doc_dir_b / "audit_log.json").read_text(encoding="utf-8"))
     assert any(e.get("kind") == "chart_region_preserved" for e in audit_b.get("events", []))
+
+
+# ---------------------------------------------------------------------------
+# GH-1515: thin monochrome spike/histogram bars must keep their chart region.
+#
+# #1512 suppressed every filled drawing whose primitives are thin
+# ``re``/``qu`` rectangles, which also suppressed needle charts: many
+# parallel 1.0pt-wide black bars sharing one baseline with varying heights.
+# A population of parallel thin bars with varying extents is chart ink; a
+# single thin rule or uniform-height dividers are not.
+# ---------------------------------------------------------------------------
+
+
+def _page_with_thin_spike_bars(doc, *, n: int = 12, width: float = 1.0):
+    """*n* parallel black 1.0pt-wide vertical bars on one baseline, varying heights."""
+    page = doc.new_page()
+    baseline = 300.0
+    heights = [40.0 + (i % 6) * 25.0 for i in range(n)]
+    for i in range(n):
+        x = 100.0 + i * 25.0
+        page.draw_rect(
+            fitz.Rect(x, baseline - heights[i], x + width, baseline), color=None, fill=BLACK
+        )
+    page.insert_text(fitz.Point(95, 330), "Spike chart values over time")
+    return page
+
+
+def test_gh1515_thin_monochrome_spike_bars_are_chart_region() -> None:
+    doc = fitz.open()
+    page = _page_with_thin_spike_bars(doc)
+    assert chart_region_bboxes(page) != []
+    doc.close()
+
+
+def test_gh1515_uniform_height_thin_bars_are_not_spikes() -> None:
+    """Uniform-height parallel thin bars share a baseline but do not vary: not spikes."""
+    doc = fitz.open()
+    page = doc.new_page()
+    baseline = 300.0
+    for i in range(8):
+        x = 100.0 + i * 40.0
+        page.draw_rect(fitz.Rect(x, baseline - 80.0, x + 1.0, baseline), color=None, fill=BLACK)
+    assert chart_region_bboxes(page) == []
+    doc.close()
+
+
+def test_gh1515_horizontal_thin_spike_bars_are_chart_region() -> None:
+    doc = fitz.open()
+    page = doc.new_page()
+    for i in range(10):
+        w = 40.0 + (i % 5) * 25.0
+        y = 100.0 + i * 25.0
+        page.draw_rect(fitz.Rect(100.0, y, 100.0 + w, y + 1.0), color=None, fill=BLACK)
+    assert chart_region_bboxes(page) != []
+    doc.close()
+
+
+def test_gh1515_thin_filled_straight_rule_is_not_chart_but_diagonal_is() -> None:
+    """A thin filled ``l`` path tracing one straight line is a rule; a thin
+    diagonal ``l`` path is chart ink even when its rect is thin."""
+    # Straight thin filled line: excluded.
+    doc = fitz.open()
+    page = doc.new_page()
+    shape = page.new_shape()
+    shape.draw_line(fitz.Point(RULE_X0, 120.0), fitz.Point(RULE_X1, 120.0))
+    shape.finish(color=None, fill=BLACK, closePath=False)
+    shape.commit()
+    assert _has_filled_rects_or_thick_strokes(page, (RULE_X0, 120.0, RULE_X1, 120.0)) is False
+    doc.close()
+
+    # Thin diagonal filled line on the filled-rules page: chart ink.
+    doc = fitz.open()
+    page = _page_with_filled_table_rules(doc)
+    shape = page.new_shape()
+    shape.draw_line(fitz.Point(140.0, 200.0), fitz.Point(260.0, 199.0))
+    shape.finish(color=None, fill=BLACK, closePath=True)
+    shape.commit()
+    assert chart_region_bboxes(page) != []
+    doc.close()
+
+
+def test_gh1515_thickness_boundary_pins() -> None:
+    """The 1.5pt filled-rule gate is pinned: 1.2pt no chart, 2.0pt chart.
+
+    Both fail if ``_FILLED_RULE_MAX_THICKNESS_PT`` moves to 1.0 (the 1.2pt
+    arm would read as chart) or to 10.0 (the 2.0pt arm would read as a rule).
+    """
+    doc = fitz.open()
+    page = doc.new_page()
+    page.draw_rect(fitz.Rect(90.0, 120.0, 520.0, 121.2), color=None, fill=BLACK)
+    assert _has_filled_rects_or_thick_strokes(page, (90.0, 120.0, 520.0, 121.2)) is False
+    doc.close()
+
+    doc = fitz.open()
+    page = doc.new_page()
+    page.draw_rect(fitz.Rect(140.0, 150.0, 200.0, 152.0), color=None, fill=BLACK)
+    assert _has_filled_rects_or_thick_strokes(page, (140.0, 150.0, 200.0, 152.0)) is True
+    doc.close()
+
+
+def test_gh1515_pipeline_preserves_thin_spike_chart_region(tmp_path, monkeypatch) -> None:
+    """Shipping boundary: ``process(native_only=True)`` keeps the spike chart region."""
+    import json
+
+    from socr.core.config import EngineType, PipelineConfig
+    from socr.pipeline.orchestrator import UnifiedPipeline
+
+    pdf_path = tmp_path / "thin_spikes.pdf"
+    doc = fitz.open()
+    page = _page_with_filled_table_rules(doc)
+    baseline = 300.0
+    heights = [40.0 + (i % 6) * 25.0 for i in range(12)]
+    for i in range(12):
+        x = 100.0 + i * 25.0
+        page.draw_rect(
+            fitz.Rect(x, baseline - heights[i], x + 1.0, baseline), color=None, fill=BLACK
+        )
+    assert chart_region_bboxes(page) != []
+    doc.save(pdf_path)
+    doc.close()
+
+    out_dir = tmp_path / "out"
+    pipe = UnifiedPipeline(
+        PipelineConfig(
+            primary_engine=EngineType.QWEN,
+            local_engine=EngineType.QWEN,
+            enabled_engines=[EngineType.QWEN],
+            native_only=True,
+            quiet=True,
+            judge_backend="heuristic",
+        )
+    )
+    monkeypatch.setattr(pipe, "_available_engines_for_agentic", lambda: [])
+    monkeypatch.setattr(pipe, "_resolve_judge_model", lambda *a, **k: "")
+    pipe.process(pdf_path, out_dir)
+
+    doc_dir = out_dir / "thin_spikes"
+    md = (doc_dir / "pages" / "00001.md").read_text(encoding="utf-8")
+    assert "![chart region" in md
+    audit = json.loads((doc_dir / "audit_log.json").read_text(encoding="utf-8"))
+    assert any(e.get("kind") == "chart_region_preserved" for e in audit.get("events", []))

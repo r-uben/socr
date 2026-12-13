@@ -127,7 +127,6 @@ def _fix_off(monkeypatch: pytest.MonkeyPatch) -> None:
     """The pre-C1 behaviour: publish the internal flag, gate documents on buckets only."""
     import socr.pipeline.page_ledger as ledger
 
-    monkeypatch.setattr(orch, "published_audit_passed", lambda status, accepted, verdict: accepted)
     monkeypatch.setattr(
         ledger, "published_audit_passed", lambda status, accepted, verdict: accepted
     )

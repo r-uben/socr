@@ -298,6 +298,24 @@ def _drawing_item_bbox(item: object) -> tuple[float, float, float, float] | None
 # 1.5pt rejects table rules while keeping >=2pt monochrome chart bars and dot markers.
 _FILLED_RULE_MAX_THICKNESS_PT: float = 1.5
 
+#: Monochrome spike/histogram charts are many parallel thin vertical (or
+#: horizontal) filled bars that share one baseline with VARYING heights
+#: (or lengths). A single thin bar cannot be told apart from a table rule,
+#: so the count below is the smallest population that cannot be a booktabs
+#: rule set: tables have hand-few dividers at uniform extent, never five or
+#: more varying bars on one baseline.
+_SPIKE_MIN_BARS: int = 5
+
+#: Minimum spread (pt) between the tallest and shortest bar in a spike
+#: group before the heights count as varying. Two bars a fraction of a
+#: point apart are the same height, not a histogram.
+_SPIKE_VARYING_SPREAD_PT: float = 1.0
+
+#: How close (pt) two bars' baselines (or common edges) must be to count as
+#: sharing one. Slight rounding differences from PDF writers must not split
+#: one histogram into several half-groups.
+_SPIKE_BASELINE_TOL_PT: float = 0.5
+
 
 def _is_chromatic_fill(fill) -> bool:
     """True when *fill* is a non-grayscale colour (e.g. a coloured chart curve or bar)."""
@@ -307,15 +325,122 @@ def _is_chromatic_fill(fill) -> bool:
     return (max(rgb) - min(rgb)) > 0.05
 
 
+def _has_parallel_thin_spike_bars(
+    bboxes: list[tuple[float, float, float, float]],
+) -> bool:
+    """True when *bboxes* hold a spike/histogram of thin bars (#1515).
+
+    A spike group is >= ``_SPIKE_MIN_BARS`` parallel thin filled rectangles
+    (``re``/``qu``) that share one baseline with varying heights/lengths:
+    vertical bars share their bottom edge (``y1``) with different tops, or
+    horizontal bars share their left edge (``x0``) with different ends.
+
+    Booktabs rules fail both tests: horizontal rules have uniform width (not
+    varying) and vertical dividers have uniform height and hand-few counts,
+    so they stay excluded. Bars are grouped by baseline within
+    ``_SPIKE_BASELINE_TOL_PT`` so writer rounding cannot split one
+    histogram.
+    """
+
+    def _check(edges: list[float], extents: list[float]) -> bool:
+        """True when >= _SPIKE_MIN_BARS bars share one edge within tolerance
+        with varying extents."""
+        if len(edges) < _SPIKE_MIN_BARS:
+            return False
+        for seed in edges:
+            grouped = [
+                extents[i]
+                for i, edge in enumerate(edges)
+                if abs(edge - seed) <= _SPIKE_BASELINE_TOL_PT
+            ]
+            if len(grouped) >= _SPIKE_MIN_BARS:
+                if max(grouped) - min(grouped) > _SPIKE_VARYING_SPREAD_PT:
+                    return True
+        return False
+
+    v_bboxes = [
+        (x0, y0, x1, y1)
+        for (x0, y0, x1, y1) in bboxes
+        if (x1 - x0) <= _FILLED_RULE_MAX_THICKNESS_PT and (y1 - y0) > (x1 - x0)
+    ]
+    h_bboxes = [
+        (x0, y0, x1, y1)
+        for (x0, y0, x1, y1) in bboxes
+        if (y1 - y0) <= _FILLED_RULE_MAX_THICKNESS_PT and (x1 - x0) > (y1 - y0)
+    ]
+    if _check([b[3] for b in v_bboxes], [b[3] - b[1] for b in v_bboxes]):
+        return True
+    return _check([b[0] for b in h_bboxes], [b[2] - b[0] for b in h_bboxes])
+
+
+def _l_c_path_is_straight_rule(items: list) -> bool:
+    """True when *items* trace one straight axis-aligned line (#1515).
+
+    A filled table rule drawn as line/curve path items is one horizontal or
+    one vertical segment (or collinear pieces of it). Anything else --
+    a diagonal, a curve, an L/step with both orientations -- is chart ink,
+    even when its whole rect is thin. Returns False for malformed items so
+    callers fail open toward chart detection.
+    """
+    try:
+        has_horizontal = False
+        has_vertical = False
+        lines: list[tuple[float, float, float, float]] = []
+        for item in items or []:
+            if not item:
+                return False
+            kind = item[0]
+            if kind == "c":
+                return False
+            if kind == "l" and len(item) >= 3:
+                p1 = _point_coords(item[1])
+                p2 = _point_coords(item[2])
+                if p1 is None or p2 is None:
+                    return False
+                dx, dy = abs(p2[0] - p1[0]), abs(p2[1] - p1[1])
+                if dx > 0 and dy > 0:
+                    return False
+                if dy == 0:
+                    has_horizontal = True
+                elif dx == 0:
+                    has_vertical = True
+                else:
+                    return False
+                lines.append((p1[0], p1[1], p2[0], p2[1]))
+            elif kind in ("re", "qu"):
+                return False
+            else:
+                return False
+        if not lines:
+            return False
+        # Collinear pieces of one rule share the same y (horizontal) or x.
+        if has_horizontal and not has_vertical:
+            ys = {round(y, 6) for _, y, _, y2 in lines for y in (y, y2)}
+            return len(ys) == 1
+        if has_vertical and not has_horizontal:
+            xs = {round(x, 6) for x, _, x2, _ in lines for x in (x, x2)}
+            return len(xs) == 1
+        # Both orientations: a single rectangle (only two distinct x and two
+        # distinct y values among vertices) is rule-shaped; a step or L with
+        # intermediate levels is chart ink.
+        xs = {round(x, 6) for x, _, x2, _ in lines for x in (x, x2)}
+        ys = {round(y, 6) for _, y, _, y2 in lines for y in (y, y2)}
+        return len(xs) == 2 and len(ys) == 2
+    except Exception:
+        return False
+
+
 def _has_non_rule_fill_mark(d: dict, rect) -> bool:
     """True when a filled drawing carries genuine 2D chart ink rather than hairline
-    black/grey table rules or border corner joints (GH-1502).
+    black/grey table rules or border corner joints (GH-1502, #1515).
 
     Only suppresses a filled drawing when every primitive is an explicit thin
-    rectangle/quad (``re``/``qu``) with ``min(w, h) <= _FILLED_RULE_MAX_THICKNESS_PT``.
-    Filled polygons built from line/curve primitives (``l``/``c``, e.g. step-area
-    charts or small black dot markers) are judged by the whole path rect so they
-    are never discarded as zero-thickness edges.
+    rectangle/quad (``re``/``qu``) with ``min(w, h) <= _FILLED_RULE_MAX_THICKNESS_PT``
+    AND the bars are not a spike/histogram (many parallel thin bars sharing
+    one baseline with varying heights). Filled polygons built from line/curve
+    primitives (``l``/``c``, e.g. step-area charts or small black dot markers)
+    are chart ink unless they trace one straight axis-aligned rule, in which
+    case the whole path rect decides.
     """
     if _is_chromatic_fill(d.get("fill")):
         return True
@@ -323,15 +448,31 @@ def _has_non_rule_fill_mark(d: dict, rect) -> bool:
     items = d.get("items")
     if not items:
         return rect_is_2d
+    # Single-drawing spike/histogram: many thin re/qu items in one path that
+    # share a baseline with varying extents.
+    thin_bboxes: list[tuple[float, float, float, float]] = []
     for item in items:
         if not item or item[0] not in ("re", "qu"):
-            return rect_is_2d
+            thin_bboxes = []
+            break
         bbox_item = _drawing_item_bbox(item)
         if bbox_item is None:
-            return rect_is_2d
+            thin_bboxes = []
+            break
         ix0, iy0, ix1, iy1 = bbox_item
-        if min(ix1 - ix0, iy1 - iy0) > _FILLED_RULE_MAX_THICKNESS_PT:
+        if min(w := ix1 - ix0, h := iy1 - iy0) > _FILLED_RULE_MAX_THICKNESS_PT:
             return True
+        thin_bboxes.append(bbox_item)
+    if thin_bboxes and _has_parallel_thin_spike_bars(thin_bboxes):
+        return True
+    # Thin filled l/c paths that trace a straight rule follow the rect rule;
+    # anything else (diagonal, curve, step) is chart ink (#1515).
+    if any((item or [None])[0] in ("l", "c") for item in items):
+        if not _l_c_path_is_straight_rule(items):
+            return True
+        return rect_is_2d
+    if not thin_bboxes:
+        return rect_is_2d
     return False
 
 
@@ -355,6 +496,30 @@ def _has_filled_rects_or_thick_strokes(page, bbox: tuple[float, float, float, fl
     except Exception:
         return False
     x0, y0, x1, y1 = bbox
+    # Cluster-level spike/histogram (#1515): many parallel thin monochrome
+    # filled bars sharing one baseline with varying heights/lengths are chart
+    # ink even when each bar alone is thin enough to be a table rule. Only
+    # the population can tell needles from rules, so collect thin re/qu
+    # primitives from every filled drawing in the cluster before judging.
+    _thin_pool: list[tuple[float, float, float, float]] = []
+    for _d in drawings:
+        _r = _d.get("rect")
+        if _r is None:
+            continue
+        if _r.x0 > x1 or _r.x1 < x0 or _r.y0 > y1 or _r.y1 < y0:
+            continue
+        if _d.get("type", "") not in ("f", "fs") or _is_chromatic_fill(_d.get("fill")):
+            continue
+        for _item in _d.get("items") or []:
+            if not _item or _item[0] not in ("re", "qu"):
+                continue
+            _bb = _drawing_item_bbox(_item)
+            if _bb is None:
+                continue
+            if min(_bb[2] - _bb[0], _bb[3] - _bb[1]) <= _FILLED_RULE_MAX_THICKNESS_PT:
+                _thin_pool.append(_bb)
+    if _thin_pool and _has_parallel_thin_spike_bars(_thin_pool):
+        return True
     for d in drawings:
         rect = d.get("rect")
         if rect is None:
