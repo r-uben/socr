@@ -1072,7 +1072,7 @@ def test_resume_rejudge_kept_candidate_stamps_judge_accepted(
         lambda *a, **k: ("kept model bytes", "qwen-test", [], PROFILE_QWEN_LOCAL),
     )
     monkeypatch.setattr(
-        "socr.pipeline.orchestrator.rejudge_candidate",
+        "socr.pipeline.page_ledger.rejudge_candidate",
         lambda *a, **k: (REJUDGE_ACCEPTED, "faithful", shipped),
     )
     decision = pipeline._rejudge_kept_candidate(
