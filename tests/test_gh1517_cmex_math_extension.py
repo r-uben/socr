@@ -129,3 +129,42 @@ def test_gh1517_positive_controls_stay_clean_success(
     res, sidecar = _run_native_only(pdf, tmp_path / "out", monkeypatch)
     assert sidecar["status"] == PageStatus.SUCCESS.value
     assert res.status is DocumentStatus.SUCCESS
+
+
+def test_gh1528_math_extension_garble_refuses_layer_clean_adoption(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1528: ``.fired`` also gates layer-clean (#1270). A CMEX garbled span must
+    refuse shape-refusal adoption (fail closed); the same page without it is clean."""
+    pdf = _make_prose_pdf(
+        tmp_path / "layer_cmex.pdf",
+        "Proposition 1. The equilibrium integral satisfies the Bellman equation under policy.",
+    )
+    orig_iter = born_digital.iter_page_spans
+
+    def _patched_spans(page):
+        yield from orig_iter(page)
+        yield {"font": "CMEX10", "text": "Z", "bbox": (72.0, 140.0, 90.0, 155.0)}
+
+    monkeypatch.setattr(born_digital, "iter_page_spans", _patched_spans)
+
+    with fitz.open(pdf) as doc:
+        page = doc[0]
+        raw = page.get_text("text")
+        assert detect_garbled_math(page, raw).fired is True
+        assert BornDigitalDetector()._layer_glyphs_are_undamaged(page, raw) is False
+
+
+def test_gh1528_clean_prose_page_is_layer_clean(tmp_path: Path) -> None:
+    """Control: plain prose (no injected span) stays layer-clean."""
+    pdf = _make_prose_pdf(
+        tmp_path / "layer_clean.pdf",
+        "Proposition 1. The equilibrium integral satisfies the Bellman equation under policy.",
+    )
+    with fitz.open(pdf) as doc:
+        page = doc[0]
+        assert detect_garbled_math(page, page.get_text("text")).fired is False
+        assert (
+            BornDigitalDetector()._layer_glyphs_are_undamaged(page, page.get_text("text")) is True
+        )

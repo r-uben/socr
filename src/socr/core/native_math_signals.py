@@ -497,8 +497,10 @@ _MATH_ALNUM_LAST = 0x1D7FF
 #: MLMMathExtension). These fonts encode big operators (\int -> 'Z', \sum -> 'P',
 #: \prod -> 'Q'), wide accents (\widetilde -> 'e'), and big delimiters (\Big) -> '!',
 #: \big( -> '\x10'), NEVER literal ASCII letters, control bytes, or non-bracket symbols.
+#: #1528: both alternatives require a right boundary (digits, end of name, '-' or '_'),
+#: so a font like ``CMEXfoo`` does not match.
 _MATH_EXTENSION_FONT_RE = re.compile(
-    r"(?:^|[+\-_])(?:CMEX\d*|EUEX\d*|TXEX\d*|PXEX\d*|FMX\d*)|MathExtension",
+    r"(?:^|[+\-_])(?:CMEX|EUEX|TXEX|PXEX|FMX)\d*(?:$|[-_])|MathExtension\d*(?:$|[-_])",
     re.IGNORECASE,
 )
 _MATH_EXTENSION_GARBLED_PUNCT = frozenset("!@#$%&*;:<>?`~\"'^")
@@ -518,14 +520,133 @@ def _math_extension_garbled_count(text: str, font: str) -> int:
     )
 
 
+#: #1529: CMSY symbol fonts (CMSY, TXSY, PXSY, and the OpenType symbol faces
+#: LMMathSymbols / MLMMathSymbols). These fonts encode operators and relations
+#: (\prime, \minus, \cdot, \in, \sim, \pm, \times, \leq, \geq) as non-ASCII
+#: symbols, NEVER literal ASCII letters, digits, or C0 bytes. Mapped correctly
+#: they extract as their Unicode symbol; a span showing raw ASCII lowercase,
+#: digits, control bytes, or symbol-slot punctuation (``6`` for \neq, ``0`` for
+#: \prime, ``f``/``g`` for minus, ``!`` for ',') carries no valid Unicode math
+#: mapping. ASCII uppercase is excluded: \mathcal letters live in CMSY and are
+#: clean. Brackets, backslash, braces, and the bar observe clean in the corpus.
+_CMSY_SYMBOLS_FONT_RE = re.compile(r"(?i)(CMSY|TXSY|PXSY|LMMathSymbols|MLMMathSymbols)")
+_CMSY_CLEAN_PUNCT = frozenset("()[]\\{}| ")
+
+
+def _cmsy_garbled_count(text: str, font: str) -> int:
+    """Count garbled characters emitted by a CMSY symbol font (#1529)."""
+    if not text or not font or not _CMSY_SYMBOLS_FONT_RE.search(font):
+        return 0
+    n = 0
+    for ch in text:
+        if ch in _CMSY_CLEAN_PUNCT:
+            continue
+        if ord(ch) < 0x20 or ord(ch) == 0x7F:
+            n += 1
+        elif ch.isascii() and (ch.islower() or ch.isdigit() or not ch.isalnum()):
+            n += 1
+    return n
+
+
+#: #1529: a subscript/superscript span split onto its own dict line breaks the
+#: shipped reading order (``\beta'\n1PMUt`` instead of ``\beta'_1 PMU_t``). The
+#: split counts only in display-math context: both lines share the same visual
+#: row (vertical overlap at least half the smaller line's height), the next
+#: line starts with a script-size span offset from its own baseline, both
+#: lines are at most half the page's 90th-percentile line width (prose lines
+#: run full width), and the pair carries a math mark (Greek, relation, or
+#: operator). Bound and gate calibrated on cieslak-hansen p25 Eq. (11) vs the
+#: 1,190 clean non-Fed academic pages (see docs/log note); full prose-width
+#: lines never fire.
+_SPLIT_SCRIPT_SIZE_RATIO = 0.85
+_SPLIT_MAIN_SIZE_RATIO = 0.8
+_SPLIT_Y_OVERLAP_RATIO = 0.5
+_SPLIT_CENTER_MIN_OFFSET = 0.8  # points
+_SPLIT_DISPLAY_WIDTH_FACTOR = 0.5
+_SPLIT_MATHY_RE = re.compile(r"[α-ωΑ-Ω=≡∈≥≤→←±×·−]")
+
+
+def _split_script_runs(page) -> int:
+    """Count subscript/superscript runs split onto a separate line (#1529).
+
+    Defensive: a span without geometry (synthetic pages) cannot be a split,
+    so it is ignored rather than raising.
+    """
+    from collections import Counter
+
+    lines: list[tuple[int, list[dict]]] = []
+    all_spans: list[dict] = []
+    widths: list[float] = []
+    for block_index, line_index, span in iter_page_span_records(page):
+        if "bbox" not in span or "size" not in span:
+            continue
+        if not lines or lines[-1][0] != (block_index, line_index):
+            lines.append(((block_index, line_index), []))
+        lines[-1][1].append(span)
+        all_spans.append(span)
+
+    def _bbox(spans: list[dict]) -> tuple[float, float, float, float]:
+        return (
+            min(s["bbox"][0] for s in spans),
+            min(s["bbox"][1] for s in spans),
+            max(s["bbox"][2] for s in spans),
+            max(s["bbox"][3] for s in spans),
+        )
+
+    if not lines or not all_spans:
+        return 0
+    dom = Counter(round(s["size"], 2) for s in all_spans).most_common(1)[0][0]
+    if not dom:
+        return 0
+    bboxes = [_bbox(spans) for (_key, spans) in lines]
+    widths = sorted(b[2] - b[0] for b in bboxes)
+    w90 = widths[(len(widths) * 9 - 1) // 10]
+    events = 0
+    for i in range(len(lines) - 1):
+        (block_a, _la), spans_a = lines[i]
+        (block_b, _lb), spans_b = lines[i + 1]
+        if block_a != block_b:
+            continue
+        b1, b2 = bboxes[i], bboxes[i + 1]
+        ov = min(b1[3], b2[3]) - max(b1[1], b2[1])
+        height = min(b1[3] - b1[1], b2[3] - b2[1])
+        if ov <= 0 or height <= 0 or ov < _SPLIT_Y_OVERLAP_RATIO * height:
+            continue
+        if (b1[2] - b1[0]) > _SPLIT_DISPLAY_WIDTH_FACTOR * w90 or (
+            b2[2] - b2[0]
+        ) > _SPLIT_DISPLAY_WIDTH_FACTOR * w90:
+            continue
+        body_b = [s for s in spans_b if (s.get("text") or "").strip()]
+        if not body_b:
+            continue
+        first = body_b[0]
+        if first["size"] > _SPLIT_SCRIPT_SIZE_RATIO * dom:
+            continue
+        mains = [s for s in spans_b if s["size"] >= _SPLIT_MAIN_SIZE_RATIO * dom]
+        if not mains:
+            continue
+        main_center = sum((s["bbox"][1] + s["bbox"][3]) / 2 for s in mains) / len(mains)
+        first_center = (first["bbox"][1] + first["bbox"][3]) / 2
+        if abs(first_center - main_center) < _SPLIT_CENTER_MIN_OFFSET:
+            continue
+        both = "".join(s.get("text") or "" for s in spans_a) + "".join(
+            s.get("text") or "" for s in spans_b
+        )
+        if not _SPLIT_MATHY_RE.search(both):
+            continue
+        events += 1
+    return events
+
+
 @dataclass(frozen=True)
 class GarbledMathSignals:
-    """#960: evidence that the native text layer garbled the page's mathematics.
+    """#960/#1517/#1529: evidence that the native text layer garbled the page's math.
 
-    Each field counts characters; any non-zero field is a hit. The union of the four is
-    the detector measured on the trusted-native population: it fires on all 8 audited
-    pages with wrong math and re-routes 1,818 of 8,398 pages (22%; 1,849 before the
-    private-use signal stopped counting bullets and dingbats).
+    Each field counts characters (or split runs); any non-zero field is a hit.
+    The union of the seven signals is the garbled-math detector: private-use
+    glyphs, math-alphanumeric codepoints, misdecoded script letters, unlisted
+    math-font chars, math-extension OMX garble, CMSY symbol garble, and
+    subscript/superscript runs split onto their own line.
     """
 
     #: Private-use glyphs that stand for mathematics (Hameed p9: SymbolMT bracket pieces);
@@ -540,6 +661,10 @@ class GarbledMathSignals:
     unlisted_math_font_chars: int = 0
     #: #1517: OMX-garbled big operators/delimiters/accents from TeX Math-Extension fonts.
     math_extension_garbled_chars: int = 0
+    #: #1529: ASCII/control garble from CMSY symbol fonts (raw operator slots).
+    cmsy_garbled_chars: int = 0
+    #: #1529: subscript/superscript runs split onto their own text line.
+    split_script_runs: int = 0
 
     @property
     def fired(self) -> bool:
@@ -549,6 +674,8 @@ class GarbledMathSignals:
             or self.misdecoded_script_letters
             or self.unlisted_math_font_chars
             or self.math_extension_garbled_chars
+            or self.cmsy_garbled_chars
+            or self.split_script_runs
         )
 
     def nonzero(self) -> dict[str, int]:
@@ -559,6 +686,8 @@ class GarbledMathSignals:
             "misdecoded_script_letters": self.misdecoded_script_letters,
             "unlisted_math_font_chars": self.unlisted_math_font_chars,
             "math_extension_garbled_chars": self.math_extension_garbled_chars,
+            "cmsy_garbled_chars": self.cmsy_garbled_chars,
+            "split_script_runs": self.split_script_runs,
         }
         return {k: v for k, v in counts.items() if v}
 
