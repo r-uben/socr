@@ -940,6 +940,9 @@ class PageAssessment:
     #: layer, a failed computation, or no word), never "nothing missing". In memory only.
     own_layer_word_reference: str = ""
     own_layer_figure_words: str = ""
+    #: #1510: the short labels inside the page's chart and image boxes (``CPI``,
+    #: ``M2``), owed when no figure picture ships. In memory only.
+    own_layer_figure_short_tokens: str = ""
     #: #1306: the glyphs the page PAINTS (``damaged_layer.painted_form``): the text read
     #: ignoring ``/ActualText`` replacement text, minus invisible (render mode 3 or alpha 0)
     #: and off-page text. A hidden accessibility wrapper is in the extracted layer but not
@@ -1693,6 +1696,7 @@ class BornDigitalDetector(_PriorOcrLayerMixin, _NativeExtractionMixin, _MathSign
         (
             assessment.own_layer_word_reference,
             assessment.own_layer_figure_words,
+            assessment.own_layer_figure_short_tokens,
         ) = self._own_layer_word_reference(page)
         assessment.painted_layer_text = self._painted_layer_text(page)
         # #1144 round 4: the page's /Rotate value, needed by the prose-recovery

@@ -41,6 +41,13 @@ from dataclasses import dataclass
 #: scoreboard's ``textlayer.words_missing`` and this check count the same words.
 MIN_WORD_LETTERS = 4
 
+#: #1510: the shortest series/legend label owed inside a figure box. A chart legend
+#: made of nothing longer than this (``CPI``, ``GDP``, ``PCE``) is invisible to
+#: :data:`MIN_WORD_LETTERS`, so dropping it alone used to pass ``text_layer_words``
+#: vacuously. A bare single letter is NOT owed (``a``, ``b``: axis ticks and footnote
+#: markers carry no series identity), but a single letter with a digit is (``M2``).
+MIN_FIGURE_SHORT_TOKEN_LETTERS = 2
+
 #: Unicode's Mathematical Alphanumeric Symbols (math italic ``𝑦``, ``𝑟``): a formula's
 #: variables, which a layer prints as letters and a reading writes as LaTeX. Not words.
 _MATH_LETTERS = "\U0001d400-\U0001d7ff"
@@ -67,6 +74,10 @@ class WordReference:
     text: str
     #: words inside a chart or image box: owed only when no figure picture ships
     figure_text: str = ""
+    #: #1510: short series/legend labels inside a chart or image box
+    #: (``CPI``, ``GDP``, ``M2``): too short for :data:`MIN_WORD_LETTERS`
+    #: but still content, owed only when no figure picture ships
+    figure_short_tokens: str = ""
 
 
 #: The soft hyphen: an invisible break hint a layer may print inside a word
@@ -141,6 +152,18 @@ def missing_words(
         if short.get(word, 0) > 0:
             out.append(word)
             short[word] -= 1
+    # #1510: the short labels are owed in the same order of naming, appended last:
+    # a page that lost both a long word and ``CPI`` names the long word first.
+    if not figure_shipped:
+        owed_short = Counter(reference.figure_short_tokens.split())
+        have_short = Counter(figure_short_tokens_in_order(shipped or "")) | Counter(
+            figure_short_tokens_in_order(joined)
+        )
+        deficit_short = owed_short - have_short
+        for token in reference.figure_short_tokens.split():
+            if deficit_short.get(token, 0) > 0:
+                out.append(token)
+                deficit_short[token] -= 1
     return out
 
 
@@ -184,6 +207,7 @@ def reference_from_words(
     kept = [(w, _centre_in(w, figure_boxes)) for i, w in enumerate(words) if i not in edge]
     body: list[str] = []
     figure: list[str] = []
+    figure_short: list[str] = []
     i = 0
     while i < len(kept):
         word, in_figure = kept[i]
@@ -198,8 +222,12 @@ def reference_from_words(
             text = text.rstrip("".join(_LINE_END_HYPHENS)) + str(nxt[4])
             i += 1
         (figure if in_figure else body).extend(word_tokens_in_order(text))
+        if in_figure:
+            # #1510: short legend labels (``CPI``) are owed like words, in their own
+            # place, so they are never rescued by a word that happens to contain them.
+            figure_short.extend(figure_short_tokens_in_order(text))
         i += 1
-    return WordReference(" ".join(body), " ".join(figure))
+    return WordReference(" ".join(body), " ".join(figure), " ".join(figure_short))
 
 
 def has_line_break_hyphen(text: str) -> bool:
@@ -213,6 +241,33 @@ def word_tokens_in_order(text: str) -> list[str]:
     dropped (a line-end one is handled by :func:`reference_from_words` first)."""
     text = (text or "").replace(_SOFT_HYPHEN + "\n", _SOFT_HYPHEN).replace(_SOFT_HYPHEN, "")
     return [w.casefold() for w in _WORD_RE.findall(text)]
+
+
+#: One maximal run of letters and digits (no underscore, no punctuation): ``CPI``,
+#: ``Core`` out of ``Core*``, ``M2``, ``1998`` out of ``1998Q1``.
+_FIGURE_SHORT_RUN_RE = re.compile(r"[^\W_]+")
+
+
+def figure_short_tokens_in_order(text: str) -> list[str]:
+    """#1510: the short series/legend labels of *text*, case-folded, in order.
+
+    A maximal alphanumeric run is kept when it holds 2--3 letters (``CPI``, ``GDP``,
+    ``PCE`` -- 4+ letters are already a compared word, so they are not kept twice) or
+    one letter with a digit (``M2``). A bare single letter (``a``, ``b``: axis ticks,
+    footnote markers) and a bare number are not kept. Pure numbers are compared by the
+    numbers checks, and a 4+-letter run is compared as a word; neither is owed twice.
+    """
+    out: list[str] = []
+    for match in _FIGURE_SHORT_RUN_RE.findall(text or ""):
+        letters = sum(1 for ch in match if ch.isalpha())
+        digits = sum(1 for ch in match if ch.isdecimal())
+        if not letters or not (letters + digits == len(match)):
+            continue
+        if MIN_FIGURE_SHORT_TOKEN_LETTERS <= letters < MIN_WORD_LETTERS:
+            out.append(match.casefold())
+        elif letters == 1 and digits >= 1:
+            out.append(match.casefold())
+    return out
 
 
 #: The letters a Roman numeral is written with. A numeral is a NUMBER (``Part II``, ``Chapter

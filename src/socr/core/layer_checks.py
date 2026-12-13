@@ -264,10 +264,23 @@ def _prior_ocr_layer_outcome(output: PageOutput, p: Any) -> CheckOutcome:
 #: the reading engines socr can be configured with. A native lane, a chart picture, a blank
 #: receipt or an equation crop is not a reading of the page's characters by a model, and a
 #: native lane compared with its own layer would agree by construction.
+#: Legacy engine labels stamped on finished-run sidecars by
+#: ``socr-refinalize-tables`` before ``_shipped_engine_name`` normalised non-gemini
+#: winners to ``"vllm"``. Each named a model's reading of the page image, so a
+#: page shipped under one of these labels is still checked AS a model reading (#1510:
+#: ``"lighton"`` was silently skipped by ``socr-refinalize-own-text``).
+#: ``"qwen3vl"`` is deliberately absent: it was never a shipped-engine label
+#: (``_shipped_engine_name`` normalises to ``"vllm"``/``"gemini"``), and its distrust
+#: rides on the dedicated header-unverified event (#1500), not on this set.
+LEGACY_MODEL_READING_ENGINES: frozenset[str] = frozenset({"lighton", "ocria", "paddleocr"})
+
+
 def model_reading_engines() -> frozenset[str]:
     from socr.core.config import EngineType
 
-    return frozenset(e.value for e in EngineType if e is not EngineType.AUTO)
+    return frozenset(e.value for e in EngineType if e is not EngineType.AUTO) | (
+        LEGACY_MODEL_READING_ENGINES
+    )
 
 
 NO_OWN_TEXT_REASON = "this page has no text layer of its own to check the reading's numbers against"
@@ -818,6 +831,8 @@ def _words_owed(output: PageOutput, p: Any) -> int:
     owed = word_tokens(getattr(p, "own_layer_word_reference", "") or "")
     if not _IMAGE_LINK_RE.search(output.text or ""):
         owed += word_tokens(figure)
+        # #1510: the short figure-box labels are owed too, never a compared word.
+        owed += Counter((getattr(p, "own_layer_figure_short_tokens", "") or "").casefold().split())
     # The hidden footnote wrapper the page ships once instead of twice is not owed, exactly as
     # :func:`missing_words` subtracts it: a page whose only words are those has nothing compared.
     owed -= word_tokens(_stripped_footnote_words(output, p))
@@ -853,10 +868,13 @@ def _missing_words_outcome(
         return None, _not_run(check, WORDS_TABLE_WITHHELD_REASON)
     reference = getattr(p, "own_layer_word_reference", "")
     figure = getattr(p, "own_layer_figure_words", "")
+    figure_short = getattr(p, "own_layer_figure_short_tokens", "")
     reference = reference if isinstance(reference, str) else ""
     figure = figure if isinstance(figure, str) else ""
-    # Either field counts: a page whose only words sit in a chart is still checked.
-    if not reference.strip() and not figure.strip():
+    figure_short = figure_short if isinstance(figure_short, str) else ""
+    # Either field counts: a page whose only words sit in a chart is still checked --
+    # including a chart whose only labels are short (``CPI`` alone, #1510).
+    if not reference.strip() and not figure.strip() and not figure_short.strip():
         own = getattr(p, "own_layer_text", "")
         has_layer = _flag(p, "is_born_digital") or (isinstance(own, str) and bool(own.strip()))
         if not has_layer:
@@ -865,7 +883,7 @@ def _missing_words_outcome(
     shipped = _HTML_COMMENT_RE.sub(" ", _IMAGE_LINK_RE.sub(" ", text))
     missing = tuple(
         missing_words(
-            WordReference(reference, figure),
+            WordReference(reference, figure, figure_short),
             reading_numbers_text(shipped, output.page_num),
             figure_shipped=bool(_IMAGE_LINK_RE.search(text)),
             excused=_stripped_footnote_words(output, p),

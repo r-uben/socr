@@ -8,10 +8,12 @@ from typing import Any
 
 from socr.core.audit_kinds import QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND
 from socr.core.finalization import QWEN3VL_TABLE_HEADER_UNVERIFIED_DETAIL
-from socr.core.marks import SCOPE_PAGE, Check, CheckResult
+from socr.core.layer_checks import FAILED_MARKER_REASON
+from socr.core.marks import SCOPE_PAGE, Check, CheckResult, region_scope
 from socr.core.page_files import page_blob_key as _page_blob_key
 from socr.core.page_files import socr_source_digest as _socr_source_digest
 from socr.core.page_files import socr_version as _socr_version
+from socr.core.page_predicates import is_page_failed_marker
 from socr.core.result import FailureMode, PageOutput, PageStatus
 from socr.core.table_counts import count_page_tables, withheld_table_events
 from socr.core.tables_trust import NON_RESOLVABLE_DISTRUST_KINDS, TABLE_TWO_READER_VERIFIED_KIND
@@ -242,6 +244,24 @@ def _rebuild_page(
         cand_fm = FailureMode.NONE
         cand_passed = True
 
+    # #1510: a fresh model body whose text carries a chart axis (an evenly spaced run of
+    # numbers) but ships no picture of the chart never ships clean: the chart's values
+    # are unread by anything. Only on a fresh ship, never a kept body, and the mark is
+    # the chart-skeleton one the live lane records.
+    skeleton = False
+    if cand_status is PageStatus.SUCCESS and not match.keep_existing_body:
+        from socr.figures.unshipped_figures import (
+            MIN_TICK_RUN,
+            body_shows_a_picture,
+            tick_run,
+        )
+
+        skeleton = not body_shows_a_picture(body) and tick_run(body) >= MIN_TICK_RUN
+        if skeleton:
+            cand_status = PageStatus.WARNING
+            cand_fm = FailureMode.FIGURE_NOT_SHOWN
+            cand_passed = False
+
     safe_old_win = (
         {**old_win, "failure_mode": cand_fm.value}
         if isinstance(old_win, dict) and old_win
@@ -282,18 +302,32 @@ def _rebuild_page(
     if sidecar.get("unshipped_figure_kind"):
         dummy_state.unshipped_figure_kind = str(sidecar["unshipped_figure_kind"])
 
-    if qwen3vl_header_unverified and not any(
-        c.check is Check.TABLE_STRUCTURE and c.reason == QWEN3VL_TABLE_HEADER_UNVERIFIED_DETAIL
-        for c in surviving
-    ):
-        surviving.append(
-            VerdictClause(
-                check=Check.TABLE_STRUCTURE,
-                result=CheckResult.UNKNOWN,
-                scope="table:1",
-                reason=QWEN3VL_TABLE_HEADER_UNVERIFIED_DETAIL,
-            )
+    if qwen3vl_header_unverified:
+        # #1506 item 3: one clause per table the winner ships, not only table:1 --
+        # a multi-table qwen3vl winner must distrust every table's headers.
+        from socr.core.finalization import qwen3vl_table_count
+
+        existing = {(c.check, c.scope) for c in surviving}
+        for idx in range(1, qwen3vl_table_count(body) + 1):
+            scope = region_scope("table", idx)
+            if (Check.TABLE_STRUCTURE, scope) not in existing:
+                surviving.append(
+                    VerdictClause(
+                        check=Check.TABLE_STRUCTURE,
+                        result=CheckResult.UNKNOWN,
+                        scope=scope,
+                        reason=QWEN3VL_TABLE_HEADER_UNVERIFIED_DETAIL,
+                    )
+                )
+    if skeleton and not any(c.check is Check.FIGURE_TEXT for c in surviving):
+        from socr.figures.unshipped_figures import (
+            CHART_SKELETON_KIND,
+            CHART_SKELETON_LABEL,
+            clause_records,
         )
+
+        for record in clause_records(page_num, (CHART_SKELETON_LABEL,), CHART_SKELETON_KIND):
+            surviving.append(VerdictClause.from_dict(record))
     published_verdict = PageVerdict(page_num=page_num, clauses=tuple(surviving))
     final_output, final_verdict = apply_verdict_marks(
         candidate,
@@ -389,4 +423,27 @@ def _rebuild_page(
             }
         )
     new_sidecar["audit_events"] = new_events
+    if skeleton:
+        from socr.figures.unshipped_figures import CHART_SKELETON_KIND
+
+        new_sidecar["unshipped_figure_kind"] = CHART_SKELETON_KIND
+    # #1510: keep the pass trace consistent with the page that now ships, like every
+    # other offline tool. ``dict(sidecar)`` above copied the OLD trace verbatim, so a
+    # failure-marker page came through with ``text_layer_words: NOT_RUN``
+    # ("this page ships socr's failure marker") after a real reading replaced it.
+    # The reconcile drops kept PASS records whose digest is not the new text; the
+    # marker-reasoned NOT_RUN entries are then stripped outright (below), because the
+    # page no longer ships a marker and nothing ran those checks on the new text.
+    from socr.core.pass_trace import write_reconciled_trace
+
+    write_reconciled_trace(
+        new_sidecar,
+        sidecar.get("checks"),
+        final_verdict,
+        text=final_output.text or "",
+    )
+    if new_sidecar.get("checks") and not is_page_failed_marker(final_output.text or ""):
+        new_sidecar["checks"] = [
+            entry for entry in new_sidecar["checks"] if entry.get("reason") != FAILED_MARKER_REASON
+        ]
     return new_sidecar, final_output.text, event_dict

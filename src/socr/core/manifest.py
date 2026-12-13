@@ -2854,11 +2854,14 @@ def apply_verdict_marks(
     published: PageVerdict | None = None,
     provenance: SelectionProvenance | None = None,
     event_kinds: frozenset[str] = frozenset(),
+    page_events: tuple = (),
 ) -> tuple[PageOutput, PageVerdict]:
     """The verdict seam, for a tool outside ``core`` that re-finalizes a finished page
     (``refinalize/own_text.py``, #1185): the SAME function a run uses, so the
     page's mark, status and failure mode are what a run of this code writes."""
-    return _apply_verdict_marks(output, p, page_num, published, provenance, event_kinds)
+    return _apply_verdict_marks(
+        output, p, page_num, published, provenance, event_kinds, page_events
+    )
 
 
 def _apply_verdict_marks(
@@ -2868,6 +2871,7 @@ def _apply_verdict_marks(
     published: PageVerdict | None = None,
     provenance: SelectionProvenance | None = None,
     event_kinds: frozenset[str] = frozenset(),
+    page_events: tuple = (),
 ) -> tuple[PageOutput, PageVerdict]:
     """#1145: build this page's verdict and put its marks first on the page.
 
@@ -2891,6 +2895,7 @@ def _apply_verdict_marks(
         published=published,
         provenance=provenance,
         event_kinds=event_kinds,
+        page_events=page_events,
     )
     # #1145 slice 3: a clause on a SUCCESS page DEMOTES it.
     #
@@ -3116,6 +3121,10 @@ def _select_and_finalize_page(
     _page_event_kinds = frozenset(
         getattr(ev, "kind", "") for ev in state.events if getattr(ev, "page_num", None) == page_num
     )
+    # #1506 item 3: the page's own events IN ORDER (the same filter the kind set uses).
+    # The verdict derives the qwen3vl distrust from their order, so a later unanimous
+    # re-verification clears an old distrust event.
+    _page_events = tuple(ev for ev in state.events if getattr(ev, "page_num", None) == page_num)
     # #1251: a resumed page's published verdict is completed from the trace this pass will
     # WRITE (its replay, digest-verified), never trusted when empty over a trace with no evidence.
     _published = getattr(p, "published_verdict", None)
@@ -3133,10 +3142,12 @@ def _select_and_finalize_page(
         # #1145 slice 3: the KINDS of this page's audit events, which is where the lanes
         # record what they did. ``state.events`` is document-level, so the page's own are
         # filtered here with the same predicate the sidecar writer uses (``ev.page_num``).
-        # Kinds only, not the events: a clause needs to know THAT the lane attached a
-        # reading, not what it said, and passing the objects would put mutable run state
-        # inside the verdict layer.
         event_kinds=_page_event_kinds,
+        # #1506 item 3: the ordered events for the distrust derivation ONLY -- the
+        # qwen3vl clause needs to know whether a later unanimous re-verification
+        # cleared an old distrust. Still event objects, not run state: the verdict
+        # reads only their ``kind`` and ``data``.
+        page_events=_page_events,
         # #1145 round 2: the ENDING, not only the output. Two clauses are about who authored
         # the shipped bytes -- a judge refusal recorded on a body the judge never saw, and
         # native glyph damage on a page a model reading replaced -- and neither can be

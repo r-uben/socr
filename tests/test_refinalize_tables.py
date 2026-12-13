@@ -3280,6 +3280,7 @@ def test_gh1500_refinalize_qwen3vl_winner_with_swapped_headers_never_ships_succe
         "| Fund Type | 2000 | 2001 | May | Assets June | July^e |",
         "| Fund Type | 2000 | 2001 | May | July^e | Assets June |",
     )
+    assert p64_correct != p64_swapped, "the header swap did not happen (stale source text)"
     doc_dir = _make_finished_doc(
         tmp_path / "out_gh1500_refinalize",
         "fed-meetings-2002-08-13-greenbook-part2",
