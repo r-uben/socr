@@ -191,6 +191,7 @@ from socr.core.structure_selection import (
     figure_words_unread_suspect,
     flagged_model_page_output,
     garbled_math_suspect,
+    unrecovered_corrupt_math_suspect,
     kept_table_flag_note,
     kept_table_grid_defect,
     minus_as_digit_suspect,
@@ -1470,6 +1471,7 @@ def _select_page_output_tagged(
             or minus_as_digit_suspect(p)
             or _invisible_text_suspect(p)
             or garbled_math_suspect(p)
+            or unrecovered_corrupt_math_suspect(p)
             or native_prose_layout_suspect(p)
         )
         # #263: same contradiction, for a rotated page whose native layer is
@@ -2374,7 +2376,7 @@ def _select_page_output_tagged(
         table_flattened = table_not_reconstructed_suspect(p)
         # #960: garbled math ships demoted whether or not a recovery attempt ran (a
         # providerless run, or a ladder that never started, leaves no attempts).
-        garbled_math = garbled_math_suspect(p)
+        garbled_math = garbled_math_suspect(p) or unrecovered_corrupt_math_suspect(p)
         # #1503: same for corrupt native prose layout (strikethrough redlines or
         # interleaved two-column prose).
         native_prose_layout = native_prose_layout_suspect(p)
