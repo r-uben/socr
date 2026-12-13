@@ -67,7 +67,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 
 from socr.tables.header_repair import native_header_row
-from socr.tables.second_reader import _HTML_TAG_RE
+from socr.tables.second_reader import HTML_TAG_RE
 
 
 class HeaderVerdict(Enum):
@@ -280,7 +280,7 @@ def _clean_cell_text(raw: str) -> str:
     like ``p < alpha and z > 0`` and decoded ``&lt;`` text survive as text.
     """
     raw = _BR_RE.sub(" ", raw)
-    raw = _HTML_TAG_RE.sub(lambda match: "" if _is_inline_tag(match.group(0)) else " ", raw)
+    raw = HTML_TAG_RE.sub(lambda match: "" if _is_inline_tag(match.group(0)) else " ", raw)
     raw = _safe_unescape(raw).replace("\\|", "|")
     return " ".join(raw.split())
 
@@ -495,10 +495,14 @@ def _header_indices(
             and not semantic[idx]
         ):
             row = grid[idx]
-            if not out or not _is_td_subheader_row(row):
-                break
-            out.append(idx)
-            continue
+            if out:
+                if not _is_td_subheader_row(row):
+                    break
+                out.append(idx)
+                continue
+            # No header row accepted yet: a leading ``<td>`` row falls
+            # through to the content heuristic below, so it is not rejected
+            # merely because a later section-label row is all-``<th>``.
         row = grid[idx]
         if not _is_pure_header_row(row):
             break
@@ -586,8 +590,8 @@ def _unfenced(text: str) -> tuple[str, bool]:
     fences = [i for i, line in enumerate(lines) if _FENCE_RE.match(line)]
     if not fences:
         return text, False
-    if fences[0] == 0 and len(fences) % 2:
-        return "\n".join(lines[1:]), True
+    if len(fences) % 2:
+        return "\n".join(line for i, line in enumerate(lines) if i not in fences), True
     return "\n".join(line for i, line in enumerate(lines) if i not in fences), False
 
 

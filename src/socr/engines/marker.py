@@ -21,7 +21,7 @@ from socr.core.normalizer import OutputNormalizer
 from socr.core.result import FailureMode, PageOutput, PageStatus
 from socr.engines.base import (
     BaseEngine,
-    _apply_nonzero_cli_note,
+    apply_nonzero_cli_note,
     is_cli_failure_placeholder,
     reports_empty_response,
 )
@@ -232,6 +232,6 @@ class MarkerEngine(BaseEngine):
                         page_num,
                         cli_note,
                     )
-                    page_out = _apply_nonzero_cli_note(page_out, cli_note)
+                    page_out = apply_nonzero_cli_note(page_out, cli_note)
                 outputs.append(page_out)
         return outputs

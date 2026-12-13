@@ -1548,10 +1548,34 @@ class UnifiedPipeline(
         )
 
         # For enhancement pages where OCR failed, fall back to native text
+        # #1491: a CLI that exited non-zero with salvaged non-empty text is
+        # WARNING / CLI_ERROR (see ``apply_nonzero_cli_note``). Its salvaged
+        # table text is candidate bytes -- e.g. for the escalation pool --
+        # and must not be discarded by blindly overwriting it with the native
+        # fallback. Keep the salvaged candidate as this rung's output
+        # alongside the native layer (which stays on ``ps.native_text``);
+        # its WARNING / CLI_ERROR status means every judge rejects it in
+        # ``assess()`` and ``_best_effort``/escalation can never restamp it
+        # SUCCESS. The table-structure failure side effects still apply so
+        # floors render exactly as for a native fallback.
         final: list[PageOutput] = []
         for po in page_outputs:
             if po.status != PageStatus.SUCCESS and po.page_num in enhancement_pages:
                 ps = state.pages[po.page_num]
+                if (
+                    po.failure_mode == FailureMode.CLI_ERROR
+                    and (po.text or "").strip()
+                    and ps.native_text
+                ):
+                    if self._page_has_tables(po.page_num, ps):
+                        ps.native_table_structure_failed = True
+                        _figs = getattr(state, "figures_dir", None)
+                        if _figs is not None and not getattr(ps, "d3_floor_png_ref", ""):
+                            ps.d3_floor_png_ref = self._render_d3_floor_png(
+                                state.handle.path, po.page_num, _figs
+                            )
+                    final.append(po)
+                    continue
                 if ps.native_text:
                     final.append(
                         native_fallback(

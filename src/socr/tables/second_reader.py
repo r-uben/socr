@@ -264,6 +264,9 @@ _HTML_TAG_RE = re.compile(
     rf"(?:</(?:{_ALLOWED_HTML_TAGS})\s*>|<(?:{_ALLOWED_HTML_TAGS})(?:{_HTML_ATTR_RE})*\s*/?>)",
     re.I,
 )
+#: Public alias of the private allowlisted-tag regex so neighbouring modules
+#: never import the private name.
+HTML_TAG_RE = _HTML_TAG_RE
 _BR_RE = re.compile(r"<br\s*/?>", re.I)
 _FRACTION_SLASHES = "/\u2044\u2215"
 _SLASH = f"[{re.escape(_FRACTION_SLASHES)}]"

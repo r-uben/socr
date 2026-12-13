@@ -65,14 +65,16 @@ _FINISH_REASON = re.compile(r"finish_reason=(?:FinishReason\.)?(\w+)")
 _EMPTY_ANSWER_FINISH_REASONS = frozenset({"STOP", "FINISH_REASON_UNSPECIFIED"})
 
 
-def _apply_nonzero_cli_note(output: PageOutput, cli_note: str) -> PageOutput:
+def apply_nonzero_cli_note(output: PageOutput, cli_note: str) -> PageOutput:
     """Demote a SUCCESS PageOutput when an unexplained non-zero CLI exit occurred (#1458).
 
-    Non-empty cleaned text is preserved as WARNING / audit_passed=False / CLI_ERROR
-    with ``error=cli_note`` so the status guard rejects and escalates before any
-    judge runs, without losing salvageable bytes on disk. An empty cleaned output
-    (e.g. a blank-page sentinel) cannot be trusted from a crashed CLI and fails as
-    ERROR / CLI_ERROR.
+    Non-empty cleaned text is preserved as WARNING / audit_passed=False /
+    CLI_ERROR with ``error=cli_note``, without losing salvageable bytes on
+    disk. The non-SUCCESS check sits inside each judge's ``assess()``
+    (``output.status != SUCCESS`` rejects), so a demoted page is still judged
+    and then rejected -- never judged back to SUCCESS. An empty cleaned
+    output (e.g. a blank-page sentinel) cannot be trusted from a crashed CLI
+    and fails as ERROR / CLI_ERROR.
     """
     if (output.text or "").strip():
         return replace(
@@ -621,7 +623,7 @@ class BaseEngine(ABC):
             )
             if cli_error_note and not explained_partial_exit:
                 outputs = [
-                    _apply_nonzero_cli_note(o, cli_error_note)
+                    apply_nonzero_cli_note(o, cli_error_note)
                     if o.status == PageStatus.SUCCESS
                     else o
                     for o in outputs
