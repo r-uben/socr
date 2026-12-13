@@ -24,6 +24,7 @@ from socr.core.cli_diagnostics import format_timings_summary_line as format_timi
 from socr.core.config import (
     DEFAULT_GEMINI_MODEL,
     EngineType,
+    PAGE_JUDGE_TIMEOUT_SEC_DEFAULT,
     PipelineConfig,
     retired_d0_table_crop_fields,
 )
@@ -112,6 +113,7 @@ def build_config(
     judge_model: str = "",
     judge_vllm_url: str = "",
     judge_vllm_model: str = "",
+    judge_timeout: float | None = None,
     max_cost_per_page: float = 0.0,
     cost_budget: float = 0.0,
     max_paid_pages: int | None = None,
@@ -130,6 +132,8 @@ def build_config(
             raise click.ClickException(str(e))
     else:
         config = PipelineConfig()
+        config.apply_judge_timeout_env()
+        config.validate_costs()
 
     if primary:
         config.primary_engine = EngineType(primary)
@@ -375,6 +379,8 @@ def build_config(
         config.judge_vllm_url = judge_vllm_url
     if _explicitly_given("judge_vllm_model"):
         config.judge_vllm_model = judge_vllm_model
+    if judge_timeout is not None and _explicitly_given("judge_timeout"):
+        config.judge_timeout_sec = judge_timeout
     if _explicitly_given("max_cost_per_page"):
         config.max_cost_per_page = max_cost_per_page
         config.max_cost_per_page_pinned = True

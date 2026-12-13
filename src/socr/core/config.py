@@ -84,6 +84,12 @@ AUTO_ENGINE_ORDER: list[EngineType] = [
 # never a reject, per the GH-353 design (docs/log/2026-08-30_table-judge-ladder.md).
 TABLE_JUDGE_TIMEOUT_SEC_DEFAULT: float = 600.0
 
+# Page-judge VLM call budget (``OllamaVisionJudge`` / ``VLLMVisionJudge``). Matches
+# ``DEFAULT_PROBE_TIMEOUT_SEC`` / ``DEFAULT_JUDGE_TIMEOUT_SEC`` (120s) in
+# ``core/ollama_utils.py`` / ``judge/ollama_judge.py``.
+PAGE_JUDGE_TIMEOUT_SEC_DEFAULT: float = 120.0
+JUDGE_TIMEOUT_ENV_VAR = "SOCR_JUDGE_TIMEOUT"
+
 # P1 blind-cell ADJUDICATOR model, served over the same ollama ``/api/chat``
 # transport as reader rung 1. Named, not inlined, because it is a measured
 # choice and not a preference: the 2026-09-03 live image-transport probe put a
@@ -395,6 +401,9 @@ class PipelineConfig:
     # honoured under --strict-local exactly as --qwen-vllm-url is.
     judge_vllm_url: str = ""  # OpenAI-compatible base URL, e.g. http://127.0.0.1:8000/v1
     judge_vllm_model: str = ""  # served model id, e.g. Qwen/Qwen3-VL-30B-A3B-Instruct
+    # One page-judge vision call (killable + httpx). CLI ``--judge-timeout`` and
+    # ``SOCR_JUDGE_TIMEOUT`` override a YAML value; see ``apply_judge_timeout_env``.
+    judge_timeout_sec: float = PAGE_JUDGE_TIMEOUT_SEC_DEFAULT
     max_cost_per_page: float = 0.0  # 0 = no per-page price cap
     # True when the user passed --max-cost-per-page explicitly (including 0).
     # GH-154: the bare float can't distinguish "the user typed 0" from "the
@@ -615,6 +624,30 @@ class PipelineConfig:
             self.qwen_vllm_url = _vllm_env
         self.validate_costs()
 
+    def apply_judge_timeout_env(self) -> None:
+        """Set ``judge_timeout_sec`` from ``SOCR_JUDGE_TIMEOUT`` when present.
+
+        Precedence vs other sources is enforced by the caller: ``build_config``
+        applies this after a config file load and before an explicit
+        ``--judge-timeout`` assignment.
+        """
+        import math
+
+        raw = os.environ.get(JUDGE_TIMEOUT_ENV_VAR)
+        if raw is None or not str(raw).strip():
+            return
+        try:
+            val = float(str(raw).strip())
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"{JUDGE_TIMEOUT_ENV_VAR} must be a number of seconds; got {raw!r}"
+            ) from exc
+        if not math.isfinite(val) or val <= 0:
+            raise ValueError(
+                f"{JUDGE_TIMEOUT_ENV_VAR} must be a finite positive number of seconds; got {val!r}"
+            )
+        self.judge_timeout_sec = val
+
     def validate_costs(self) -> None:
         """Reject a spend rate that cannot mean what a rate means.
 
@@ -648,6 +681,20 @@ class PipelineConfig:
                 "disables the per-page cap silently."
             )
         self.table_judge_adjudicator_cost_per_call_usd = rate
+
+        judge_timeout = self.judge_timeout_sec
+        try:
+            judge_timeout = float(judge_timeout)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"judge_timeout_sec must be a number of seconds; got {self.judge_timeout_sec!r}"
+            ) from exc
+        if not math.isfinite(judge_timeout) or judge_timeout <= 0:
+            raise ValueError(
+                "judge_timeout_sec must be a finite positive number of seconds; "
+                f"got {judge_timeout!r}"
+            )
+        self.judge_timeout_sec = judge_timeout
 
         # GH-678 round 2: the per-page cap needs the same treatment, and now
         # NEEDS it. Before this ticket, a YAML config never set
@@ -812,6 +859,8 @@ class PipelineConfig:
 
         # A value restored from YAML never passed through ``__post_init__``.
         config.validate_costs()
+        config.apply_judge_timeout_env()
+        config.validate_costs()
         return config
 
     @classmethod
@@ -846,7 +895,10 @@ class PipelineConfig:
         if default_path.exists():
             return cls.from_file(default_path)
 
-        return cls()
+        config = cls()
+        config.apply_judge_timeout_env()
+        config.validate_costs()
+        return config
 
 
 # Backward-compat property: ``config.fallback_engine`` reads/writes the first

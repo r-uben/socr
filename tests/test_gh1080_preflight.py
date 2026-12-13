@@ -243,7 +243,7 @@ def test_cloud_models_forbidden_by_policy_are_never_probed() -> None:
 def test_page_judge_never_probes_a_cloud_model_under_strict_local(monkeypatch) -> None:
     probed: list[str] = []
 
-    def record(model):
+    def record(model, _timeout):
         probed.append(model)
         return False, f"{model}: down"
 

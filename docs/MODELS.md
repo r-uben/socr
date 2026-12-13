@@ -75,6 +75,14 @@ measured latencies from `scratch/bench/out200/results.tsv` (2026-06-13):
 Gemini API (GEMINI rung) latency not measured in bench data; 240s is a conservative upper-bound.
 The thinking build never terminates — the timeout guard is its only defence.
 
+**Page-judge vision timeout** (`judge_timeout_sec`, default 120s — same budget as
+`OllamaVisionJudge` / availability probes): one wall-clock bound per page-judge VLM call
+(killable child + httpx). On slow local hardware a 120s cap can TIME OUT the judge and
+fall back to the native text layer (born-digital math flattened to plain text). Precedence:
+`--judge-timeout` > `SOCR_JUDGE_TIMEOUT` > `judge_timeout_sec` in a config file > default.
+This does not change `--timeout` (engine subprocess) or `table_judge_timeout_sec` (table
+judge ladder).
+
 ### 1. Text & formulas (LaTeX in markdown)
 - **Default:** native PyMuPDF text for born-digital prose (free).
 - **Hard / scanned / math pages:** local `qwen3-vl:30b-a3b-instruct` (free). A cloud Qwen

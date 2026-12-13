@@ -227,6 +227,8 @@ _UNEXERCISED = {
     # pair makes to _resolve_judge_model with the Ollama ladder patched absent.
     "judge_vllm_url",
     "judge_vllm_model",
+    # Read by _build_page_judge / _probe_judge_candidate and fingerprinted beside judge_model.
+    "judge_timeout_sec",
     # Consumed outside the orchestrator entirely (cli.py, engine subprocesses):
     "dry_run",
     "verbose",
