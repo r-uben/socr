@@ -11,7 +11,11 @@ import re
 from dataclasses import replace
 from enum import Enum
 
-from socr.core.page_predicates import _NATIVE_TEXT_LANES, is_page_failed_marker
+from socr.core.page_predicates import (
+    _NATIVE_TEXT_LANES,
+    engine_ships_native_text,
+    is_page_failed_marker,
+)
 from socr.core.result import (
     REJECTION_AMBIGUOUS_DEFERRED,
     REJECTION_JUDGE_ONLY,
@@ -631,6 +635,43 @@ def native_prose_layout_suspect(p) -> bool:
         or getattr(p, "native_interleaved_columns", 0)
         or getattr(p, "native_prose_layout_scan_failed", False)
     )
+
+
+_STRIKETHROUGH_MARKUP_RE = re.compile(
+    r"(?<!~)~~(?!~)(?!\s)[^~\n]+(?<!\s)~~(?!~)"
+    r"|<del\b[^>]*>[^<]*\S[^<]*</del>"
+    r"|<s\b[^>]*>[^<]*\S[^<]*</s>"
+    r"|\[strike\s+text\s+begins\]",
+    re.IGNORECASE,
+)
+
+
+def output_encodes_strikethrough(text: str | None) -> bool:
+    """#1513: True when *text* encodes well-formed strikethrough markup."""
+    if not text:
+        return False
+    return _STRIKETHROUGH_MARKUP_RE.search(text) is not None
+
+
+def missing_strikethrough_redline_suspect(p, output: PageOutput) -> bool:
+    """#1513: native text has strikethrough hits (or failed layout scan) and model ships without markup."""
+    hits = getattr(p, "native_strikethrough_hits", 0)
+    scan_failed = getattr(p, "native_prose_layout_scan_failed", False) is True
+    if not ((type(hits) is int and hits > 0) or scan_failed):
+        return False
+    if output is None:
+        return False
+    engine = getattr(output, "engine", "") or ""
+    if not engine or engine_ships_native_text(engine):
+        return False
+    if getattr(output, "table_floor_body", False) or getattr(
+        output, "scanned_prose_recovered", False
+    ):
+        return False
+    text = getattr(output, "text", "") or ""
+    if not text.strip() or is_page_failed_marker(text):
+        return False
+    return not output_encodes_strikethrough(text)
 
 
 def table_not_reconstructed_suspect(p) -> bool:

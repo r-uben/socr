@@ -150,6 +150,7 @@ from socr.core.marks import (
     region_scope,
 )
 from socr.core.native_numeric_defects import has_unresolved_native_numeric_defect
+from socr.core.structure_selection import missing_strikethrough_redline_suspect
 from socr.core.page_predicates import (
     _UNACCEPTED_OUTPUT_MARK_EXCLUDED_PROVENANCES,
     _base_engine_name,
@@ -302,6 +303,12 @@ PAID_OMITS_TABLE_SUFFIX = (
     "that table appears in this reading, but counts and positions were not checked"
 )
 
+#: #1513: reason for ``FailureMode.REDLINE_UNVERIFIED`` / ``Check.REDLINE_UNVERIFIED``.
+REDLINE_UNVERIFIED_REASON = (
+    "this page's native text layer has vector strikethrough redlines and the model "
+    "reading does not encode strikethrough markup"
+)
+
 _MODE_CLAUSES: dict[FailureMode, tuple[Check, CheckResult, str]] = {
     FailureMode.NATIVE_GARBLED_MATH: (
         Check.NATIVE_GLYPHS,
@@ -313,6 +320,11 @@ _MODE_CLAUSES: dict[FailureMode, tuple[Check, CheckResult, str]] = {
         CheckResult.FAIL,
         "the native text layer has interleaved columns or struck-through redlines and no "
         "reading replaced it",
+    ),
+    FailureMode.REDLINE_UNVERIFIED: (
+        Check.REDLINE_UNVERIFIED,
+        CheckResult.FAIL,
+        REDLINE_UNVERIFIED_REASON,
     ),
     FailureMode.NATIVE_MINUS_AS_DIGIT: (
         Check.NATIVE_GLYPHS,
@@ -1196,6 +1208,14 @@ def silent_success_clauses(
             if demonstrated
             else "the native numeric defect scan failed",
         )
+    redline_unverified = None
+    if missing_strikethrough_redline_suspect(p, output):
+        redline_unverified = VerdictClause(
+            Check.REDLINE_UNVERIFIED,
+            CheckResult.FAIL,
+            SCOPE_PAGE,
+            REDLINE_UNVERIFIED_REASON,
+        )
     clauses = (
         *_clauses_ahead_of_text_layer_numbers(output, p, event_kinds),
         *((numbers,) if numbers is not None else ()),
@@ -1203,6 +1223,7 @@ def silent_success_clauses(
         *((words,) if words is not None else ()),
         *((control,) if control is not None else ()),
         *((numeric_defect,) if numeric_defect is not None else ()),
+        *((redline_unverified,) if redline_unverified is not None else ()),
     )
     # #1251: LAST, and only on a page the other checks leave SUCCESS: a page that already carries
     # a clause is already demoted and marked, and a second line would say nothing new.

@@ -152,6 +152,7 @@ EVENT_KINDS_AFTER_NUMBERS_DROPPED = (
     "native_garbled_math_retained",
     "native_prose_layout_retained",
     "native_numeric_defect_retained",
+    "redline_unverified",
     "table_not_reconstructed_retained",
     "figure_words_unread_retained",
     "text_coverage_unknown_retained",
@@ -254,6 +255,7 @@ _SILENT_SUCCESS_ORDER: tuple[tuple[Check, str], ...] = (
     # #1306: last again, for the same reason.
     (Check.CONTROL_BYTES, SCOPE_PAGE),
     (Check.NATIVE_NUMERIC_DEFECT, SCOPE_PAGE),
+    (Check.REDLINE_UNVERIFIED, SCOPE_PAGE),
     # #1409: last again. Only an ORDER: no run derives this clause (it is not in
     # ``silent_success_clauses`` nor in the pass trace); ``socr-refinalize-second-reader`` adds it.
     (Check.SECOND_READER_NUMBERS, SCOPE_PAGE),

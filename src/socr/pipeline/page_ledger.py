@@ -17,6 +17,7 @@ from socr.core.manifest import (
     minus_as_digit_suspect,
     native_prose_layout_suspect,
     native_untrusted_judge_timeout,
+    output_encodes_strikethrough,
     table_not_reconstructed_suspect,
 )
 from socr.core.native_numeric_defects import has_unresolved_native_numeric_defect
@@ -1171,6 +1172,27 @@ class PageLedgerMixin:
             ):
                 logger.debug(
                     "#1503: p%d not resumed; the current analysis flags native prose layout corruption",
+                    page_num,
+                )
+                return None
+            # #1513: a cached model reading lacking strikethrough markup on a page with
+            # native strikethrough hits (or failed layout scan) must not resume as SUCCESS.
+            _fresh_hits = (
+                getattr(ps_fresh, "native_strikethrough_hits", 0) if ps_fresh is not None else 0
+            )
+            _fresh_scan_failed = (
+                getattr(ps_fresh, "native_prose_layout_scan_failed", False) is True
+                if ps_fresh is not None
+                else False
+            )
+            if (
+                ps_fresh is not None
+                and ((type(_fresh_hits) is int and _fresh_hits > 0) or _fresh_scan_failed)
+                and not engine_ships_native_text(winning.get("engine"))
+                and not output_encodes_strikethrough(winning.get("text"))
+            ):
+                logger.debug(
+                    "#1513: p%d not resumed; native strikethrough risk present and cached reading lacks strikethrough markup",
                     page_num,
                 )
                 return None
