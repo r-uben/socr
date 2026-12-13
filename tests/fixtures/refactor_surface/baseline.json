@@ -953,7 +953,7 @@
       "main": "function:83c68e1afedbb82dabaec652bb48b6a9cb6d8cfbb8a4e80f2aee0d9c7a364b00",
       "refinalize_document": "function:ee148571f5732abd50850f13e1a7b2fcb77b7e59ce7527f613175e8844a63cda",
       "selects": "function:46109a62b892950b35e4548a57329a496b703eb0529218010c14ff759e8237b2",
-      "verify_page_from_readings": "function:4a5cce3e366b4b7465712245001d0b9b0e77e5a43f8b03bf2ceac33b58c35cce"
+      "verify_page_from_readings": "function:e9f25ba099e19b5986ebf01b1ae973a0051765e36721c44c9dda7f737fc4546d"
     },
     "src/socr/tables/binding.py": {
       "BindingResult.fully_checked": "function:97c379be35d3a4170c67b19481ebe7e31d0c292c66dcc027dd793d1b2d089b10",

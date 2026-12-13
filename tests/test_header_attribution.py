@@ -754,3 +754,99 @@ class TestReviewBlockers:
     def test_escaped_pipe_matches_literal_pipe(self):
         verdict = compare_header_structure(_HTML_ESCAPED_PIPE, _MD_ESCAPED_PIPE)
         assert verdict.outcome is AttributionOutcome.AGREE
+
+
+# --- issue #1526 normalization gaps ------------------------------------------
+
+_VALID_HTML = "<table><tr><th>Item</th><th>2020</th></tr><tr><td>Row1</td><td>1.0</td></tr></table>"
+
+_HTML_YEAR_DATA = (
+    "<table><tr><th>Item</th><th>Q1</th><th>Q2</th></tr>"
+    "<tr><td>Row1</td><td>2020</td><td>2021</td></tr></table>"
+)
+
+_HTML_DECIMAL_DATA = (
+    "<table><tr><th>Item</th><th>Q1</th><th>Q2</th></tr>"
+    "<tr><td>Row1</td><td>1.0</td><td>2.0</td></tr></table>"
+)
+
+_MD_ITALIC_Q1_A = "| Item | _Q1_ |\n| --- | --- |\n| Row1 | 1.0 |"
+_MD_ITALIC_Q1_B = "| Item | Q1 |\n| --- | --- |\n| Row1 | 1.0 |"
+_MD_ITALIC_WORDS_A = "| Item | _March FOMC_ |\n| --- | --- |\n| Row1 | 1.0 |"
+_MD_ITALIC_WORDS_B = "| Item | March FOMC |\n| --- | --- |\n| Row1 | 1.0 |"
+_MD_SNAKE_A = "| Item | _consumer_price_index_ |\n| --- | --- |\n| Row1 | 1.0 |"
+_MD_SNAKE_B = "| Item | consumer_price_index |\n| --- | --- |\n| Row1 | 1.0 |"
+_MD_SNAKE_JOINED = "| Item | foobar |\n| --- | --- |\n| Row1 | 1.0 |"
+_MD_SNAKE_SPLIT = "| Item | foo_bar |\n| --- | --- |\n| Row1 | 1.0 |"
+
+_HTML_TD_SUBHEADER_A = (
+    '<table><tr><th>Ind</th><th colspan="3">2006</th></tr>'
+    "<tr><td></td><td>Q4</td><td>Q1</td><td>Q2</td></tr>"
+    "<tr><td>R</td><td>3.4</td><td>-4.6</td><td>1.2</td></tr></table>"
+)
+
+_HTML_TD_SUBHEADER_B = (
+    '<table><tr><th>Ind</th><th colspan="3">2006</th></tr>'
+    "<tr><td></td><td>Q1</td><td>Q4</td><td>Q2</td></tr>"
+    "<tr><td>R</td><td>3.4</td><td>-4.6</td><td>1.2</td></tr></table>"
+)
+
+_HTML_YEAR_LABEL_DATA = (
+    "<table><tr><th>Item</th><th>Q1</th><th>Q2</th></tr>"
+    "<tr><td>2006</td><td>3.4</td><td>2.1</td></tr></table>"
+)
+
+
+class TestIssue1526NormalizationGaps:
+    @pytest.mark.parametrize("tag", ["page_number", "watermark"])
+    def test_unclosed_furniture_is_unverifiable(self, tag):
+        truncated = f"<{tag}>12" + _VALID_HTML
+        verdict = compare_header_structure(_VALID_HTML, truncated)
+        assert verdict.outcome is AttributionOutcome.UNVERIFIABLE
+        assert "unclosed" in verdict.reason
+
+    def test_stray_furniture_close_is_unverifiable(self):
+        stray = "</page_number>" + _VALID_HTML
+        verdict = compare_header_structure(_VALID_HTML, stray)
+        assert verdict.outcome is AttributionOutcome.UNVERIFIABLE
+        assert "unclosed" in verdict.reason
+
+    @pytest.mark.parametrize("tag", ["page_number", "watermark"])
+    def test_closed_furniture_still_agrees(self, tag):
+        closed = f"<{tag}>12</{tag}>" + _VALID_HTML
+        verdict = compare_header_structure(_VALID_HTML, closed)
+        assert verdict.outcome is AttributionOutcome.AGREE
+
+    def test_single_underscore_italic_agrees(self):
+        verdict = compare_header_structure(_MD_ITALIC_Q1_A, _MD_ITALIC_Q1_B)
+        assert verdict.outcome is AttributionOutcome.AGREE
+
+    def test_multiword_italic_agrees(self):
+        verdict = compare_header_structure(_MD_ITALIC_WORDS_A, _MD_ITALIC_WORDS_B)
+        assert verdict.outcome is AttributionOutcome.AGREE
+
+    def test_italic_around_snake_case_agrees(self):
+        verdict = compare_header_structure(_MD_SNAKE_A, _MD_SNAKE_B)
+        assert verdict.outcome is AttributionOutcome.AGREE
+
+    def test_snake_case_still_distinguishes(self):
+        verdict = compare_header_structure(_MD_SNAKE_SPLIT, _MD_SNAKE_JOINED)
+        assert verdict.outcome is AttributionOutcome.CONTRADICT
+
+    def test_year_valued_td_data_row_is_not_a_header_tier(self):
+        verdict = compare_header_structure(_HTML_YEAR_DATA, _HTML_DECIMAL_DATA)
+        assert verdict.outcome is AttributionOutcome.AGREE
+        assert compare_header_structure(_HTML_YEAR_DATA, _HTML_YEAR_DATA).outcome is (
+            AttributionOutcome.AGREE
+        )
+
+    def test_year_label_data_row_is_not_a_header_tier(self):
+        verdict = compare_header_structure(_HTML_YEAR_LABEL_DATA, _HTML_DECIMAL_DATA)
+        assert verdict.outcome is AttributionOutcome.AGREE
+
+    def test_td_period_subheader_swap_is_contradict(self):
+        verdict = compare_header_structure(_HTML_TD_SUBHEADER_A, _HTML_TD_SUBHEADER_B)
+        assert verdict.outcome is AttributionOutcome.CONTRADICT
+        assert "tier 2" in verdict.reason
+        same = compare_header_structure(_HTML_TD_SUBHEADER_A, _HTML_TD_SUBHEADER_A)
+        assert same.outcome is AttributionOutcome.AGREE
