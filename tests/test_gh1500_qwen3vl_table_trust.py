@@ -204,8 +204,11 @@ def test_qwen3vl_p64_swapped_headers_downgraded_and_surfaced(
 
 
 def test_clean_controls_non_qwen3vl_and_prose_only_stay_success(tmp_path: Path) -> None:
-    """Non-qwen3vl table and qwen3vl prose-only pages stay clean SUCCESS."""
-    # Control 1: non-qwen3vl ("ocria") with the exact same table stays clean SUCCESS.
+    """The qwen3vl guard does not fire on non-qwen3vl-lane pages; qwen3vl prose stays SUCCESS."""
+    # Control 1: non-qwen3vl-lane ("ocria") with the exact same table never carries
+    # the qwen3vl distrust -- but #1510's Fix 1 counts it as a model reading, so the
+    # text-layer check applies and the page ships WARNING (numbers unchecked), never
+    # the clean SUCCESS a pre-Fix-1 run wrote.
     (tmp_path / "ocria").mkdir(parents=True, exist_ok=True)
     state_ocria = _state_with_output(
         tmp_path / "ocria",
@@ -223,19 +226,30 @@ def test_clean_controls_non_qwen3vl_and_prose_only_stay_success(tmp_path: Path) 
         ],
     )
     rec_ocria = finalized_page_records(state_ocria)[0]
-    assert rec_ocria.output.status is PageStatus.SUCCESS
-    assert rec_ocria.output.audit_passed is True
-    assert rec_ocria.output.failure_mode is FailureMode.NONE
+    assert rec_ocria.output.status is PageStatus.WARNING
+    assert rec_ocria.output.failure_mode is FailureMode.NUMBERS_UNCHECKED
+    assert any(
+        c.check is Check.TEXT_LAYER_NUMBERS
+        and c.result is CheckResult.UNKNOWN
+        and c.scope == SCOPE_PAGE
+        for c in rec_ocria.verdict.clauses
+    )
+    assert rec_ocria.output.audit_passed is True  # internal acceptance; the PUBLISHED
+    # sidecar label derives False on a WARNING page (published_audit_passed, #1244).
     assert not any(ev.kind == QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND for ev in state_ocria.events)
     assert build_tables_trust("doc.pdf", state_ocria.events).untrusted_pages == []
 
     out_ocria = tmp_path / "out_ocria"
     out_ocria.mkdir()
     res_ocria = _pipeline(quiet=True)._phase_assemble(state_ocria, out_ocria)
-    assert res_ocria.status is DocumentStatus.SUCCESS
+    assert res_ocria.status is DocumentStatus.AUDIT_FAILED
     assert not (out_ocria / "greenbook-p64" / "tables_trust.json").exists()
     meta_ocria = json.loads((out_ocria / "greenbook-p64" / "metadata.json").read_text())
-    assert meta_ocria["status"] == "completed"
+    assert meta_ocria["status"] == "partial"
+    sc_ocria = json.loads((out_ocria / "greenbook-p64" / "pages" / "00001.json").read_text())
+    assert sc_ocria["status"] == "warning"
+    assert sc_ocria["audit_passed"] is False
+    assert sc_ocria["failure_mode"] == FailureMode.NUMBERS_UNCHECKED.value
 
     # Control 2: qwen3vl prose-only page (no table) stays clean SUCCESS.
     (tmp_path / "prose").mkdir(parents=True, exist_ok=True)
@@ -672,4 +686,250 @@ def test_empty_published_verdict_preserves_unrelated_failure_mode_alongside_qwen
         event_kinds=frozenset({QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND}),
     )
     assert any(c.check is Check.TABLE_STRUCTURE and c.scope == "table:1" for c in verdict.clauses)
-    assert any(c.check is not Check.TABLE_STRUCTURE for c in verdict.clauses)
+    # The TRUNCATED mode itself stays explained by the fail-closed clause (no _MODE_CLAUSES
+    # row names it), which is exactly why the qwen clause must not swallow it.
+    assert any(c.check is Check.UNKNOWN_CHECK and "truncated" in c.reason for c in verdict.clauses)
+
+
+def _crash_recovery_fixture(root: Path, doc_name: str) -> Path:
+    """A finished doc whose sidecar COMMITTED the verified+qwen events, while
+    audit_log/tables_trust lag behind (a crash between the sidecar commit and the
+    audit write). Page 1 ships the swapped-headers table as a WARNING."""
+    (root / doc_name / "pages").mkdir(parents=True, exist_ok=True)
+    doc_dir = root / doc_name
+    (doc_dir / "cache").mkdir(parents=True, exist_ok=True)
+    win = {
+        "page_num": 1,
+        "text": P64_SWAPPED_TABLE,
+        "status": "warning",
+        "engine": "vllm",
+        "failure_mode": FailureMode.TABLE_UNVERIFIED.value,
+        "audit_passed": False,
+    }
+    sidecar = {
+        "page_num": 1,
+        "terminal": True,
+        "status": "warning",
+        "failure_mode": FailureMode.TABLE_UNVERIFIED.value,
+        "audit_passed": False,
+        "engine": "vllm",
+        "input_checksum": "sha256:abc123",
+        "figure_refs": [],
+        "verdict": {
+            "page_num": 1,
+            "clauses": [
+                {
+                    "check": "table_structure",
+                    "result": "UNKNOWN",
+                    "scope": "table:1",
+                    "reason": "unverified headers",
+                }
+            ],
+        },
+        "winning_output": win,
+        "audit_events": [
+            {
+                "page_num": 1,
+                "kind": TABLE_TWO_READER_VERIFIED_KIND,
+                "engine": "vllm",
+                "detail": "table(s) verified via bidirectional two-reader consensus",
+                "data": {"tier": "2c_qwen3vl_paddleocr_agree", "winner_pair": "qwen3vl+paddleocr"},
+            },
+            {
+                "page_num": 1,
+                "kind": QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND,
+                "engine": "vllm",
+                "detail": "unverified headers",
+                "data": {"winner_source": "qwen3vl", "tier": "2c_qwen3vl_paddleocr_agree"},
+            },
+        ],
+    }
+    (doc_dir / "pages" / "00001.json").write_text(json.dumps(sidecar, indent=2), encoding="utf-8")
+    (doc_dir / "pages" / "00001.md").write_text(P64_SWAPPED_TABLE, encoding="utf-8")
+    (doc_dir / f"{doc_name}.md").write_text(f"## Page 1\n\n{P64_SWAPPED_TABLE}\n", encoding="utf-8")
+    (doc_dir / "manifest.json").write_text(
+        json.dumps({"entries": {"1": {"blob_ref": "old-ref"}}}, indent=2), encoding="utf-8"
+    )
+    # Stale audit_log: only the pre-refinalize withheld event made it.
+    (doc_dir / "audit_log.json").write_text(
+        json.dumps(
+            {
+                "pdf_filename": f"{doc_name}.pdf",
+                "event_count": 1,
+                "counts": {},
+                "events": [{"page_num": 1, "kind": "table_ladder_withheld", "data": {}}],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    # Stale trust: written before the sidecar commit, so it knows nothing.
+    (doc_dir / "tables_trust.json").write_text(
+        json.dumps(
+            {
+                "pdf_filename": f"{doc_name}.pdf",
+                "untrusted_page_count": 0,
+                "untrusted_pages": [],
+                "table_flags_n": 0,
+                "counts_by_kind": {},
+                "resolved_by_escalation": [],
+                "patch_eligible_pages": [],
+                "pages": {},
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    (doc_dir / "metadata.json").write_text(
+        json.dumps(
+            {
+                "version": "1",
+                "key": f"{doc_name}.pdf",
+                "status": "partial",
+                "checksum": "sha256:abc123",
+                "pages": 1,
+                "error": None,
+                "tables": {
+                    "shipped_text": 1,
+                    "verified_text": 0,
+                    "unverified_text": 1,
+                    "withheld": 0,
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    return doc_dir
+
+
+def test_crash_recovery_reconciles_qwen_distrust_into_audit_log_and_trust(
+    tmp_path: Path,
+) -> None:
+    """Crash-recovery pin: sidecar committed verified+qwen events, audit/trust
+    stale. ``refinalize_document(apply=True)`` plans nothing (already verified)
+    and must still recover the distrust event into audit_log (exactly once) and
+    mark page 1 untrusted in tables_trust."""
+    from socr.refinalize.tables import refinalize_document
+
+    doc_name = "fed-meetings-2002-08-13-greenbook-part2"
+    doc_dir = _crash_recovery_fixture(tmp_path / "out", doc_name)
+    readings_dir = tmp_path / "readings"
+    readings_dir.mkdir()
+
+    res = refinalize_document(doc_dir, readings_dir, apply=True)
+    assert res == [], "nothing planned: the page is already verified"
+
+    alog = json.loads((doc_dir / "audit_log.json").read_text(encoding="utf-8"))
+    kinds = [e.get("kind") for e in alog.get("events", [])]
+    assert kinds.count(QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND) == 1, kinds
+    assert kinds.count(TABLE_TWO_READER_VERIFIED_KIND) == 1, kinds
+
+    trust = json.loads((doc_dir / "tables_trust.json").read_text(encoding="utf-8"))
+    assert trust["untrusted_pages"] == [1]
+    assert QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND in trust["pages"]["1"]["reasons"]
+
+
+def test_qwen3vl_distrust_derived_from_ordered_events_cleared_by_later_unanimous() -> None:
+    """#1506 item 3 pin: the verdict derives qwen3vl distrust from ORDERED
+    events, so a later unanimous whole-page re-verification clears the old
+    distrust event (no TABLE_STRUCTURE clause), while dissent or scope keeps it."""
+    from socr.core.verdict import build_page_verdict, derive_clauses
+
+    distrust = AuditEvent(
+        page_num=1,
+        kind=QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND,
+        engine="qwen3vl",
+        detail="unverified",
+        data={"table_count": 1},
+    )
+    unanimous = AuditEvent(
+        page_num=1,
+        kind=TABLE_TWO_READER_VERIFIED_KIND,
+        engine="qwen3vl",
+        detail="verified",
+        data={"tier": "2c_qwen3vl_paddleocr_agree"},
+    )
+    dissenting = AuditEvent(
+        page_num=1,
+        kind=TABLE_TWO_READER_VERIFIED_KIND,
+        engine="qwen3vl",
+        detail="verified with dissent",
+        data={"dissenting_readers": [{"reader": "lighton", "outcome": "disagree"}]},
+    )
+    scoped = AuditEvent(
+        page_num=1,
+        kind=TABLE_TWO_READER_VERIFIED_KIND,
+        engine="qwen3vl",
+        detail="verified table 1",
+        data={"table_id": "t0"},
+    )
+    kinds = frozenset({QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND, TABLE_TWO_READER_VERIFIED_KIND})
+    output = PageOutput(
+        page_num=1,
+        text=P64_SWAPPED_TABLE,
+        status=PageStatus.WARNING,
+        engine="qwen3vl",
+        failure_mode=FailureMode.TABLE_UNVERIFIED,
+        audit_passed=False,
+    )
+
+    def qwen_clause(verdict) -> bool:
+        return any(c.check is Check.TABLE_STRUCTURE for c in verdict.clauses)
+
+    # Distrust alone: clause present.
+    assert qwen_clause(build_page_verdict(1, output, PageState(page_num=1), event_kinds=kinds))
+    assert qwen_clause(
+        build_page_verdict(
+            1, output, PageState(page_num=1), event_kinds=kinds, page_events=(distrust,)
+        )
+    )
+    # Later unanimous whole-page verification clears it (ordered derivation).
+    assert not qwen_clause(
+        build_page_verdict(
+            1, output, PageState(page_num=1), event_kinds=kinds, page_events=(distrust, unanimous)
+        )
+    )
+    # Order matters: verification BEFORE distrust does not clear it.
+    assert qwen_clause(
+        build_page_verdict(
+            1, output, PageState(page_num=1), event_kinds=kinds, page_events=(unanimous, distrust)
+        )
+    )
+    # Dissenting or table-scoped verification does not clear it either.
+    assert qwen_clause(
+        build_page_verdict(
+            1, output, PageState(page_num=1), event_kinds=kinds, page_events=(distrust, dissenting)
+        )
+    )
+    assert any(
+        c.check is Check.TABLE_STRUCTURE
+        for c in derive_clauses(
+            output, PageState(page_num=1), None, kinds, page_events=(distrust, scoped)
+        )
+    ), "a table-scoped verified event must not clear the distrust clause"
+
+
+def test_empty_published_warning_with_table_unverified_gets_no_redundant_unknown() -> None:
+    """#1506 item 3 pin: an empty published verdict on a WARNING whose mode is
+    the qwen guard's TABLE_UNVERIFIED gets the derived qwen clause but NOT the
+    fail-closed unknown clause beside it."""
+    from socr.core.verdict import build_page_verdict
+
+    output = PageOutput(
+        page_num=1,
+        text=P64_SWAPPED_TABLE,
+        status=PageStatus.WARNING,
+        engine="qwen3vl",
+        failure_mode=FailureMode.TABLE_UNVERIFIED,
+        audit_passed=False,
+    )
+    verdict = build_page_verdict(
+        page_num=1,
+        output=output,
+        p=PageState(page_num=1),
+        published=PageVerdict(page_num=1, clauses=()),
+        event_kinds=frozenset({QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND}),
+    )
+    assert any(c.check is Check.TABLE_STRUCTURE and c.scope == "table:1" for c in verdict.clauses)
+    assert not any(c.check is Check.UNKNOWN_CHECK for c in verdict.clauses)

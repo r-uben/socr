@@ -623,11 +623,55 @@ def _table_label_clause(output: PageOutput) -> VerdictClause | None:
     )
 
 
+def _qwen3vl_distrust_active(event_kinds: frozenset[str], page_events: Any = ()) -> bool:
+    """Whether the qwen3vl header distrust is ACTIVE on this page's history.
+
+    From *ordered* page events when given: the distrust kind activates it, and a later
+    whole-page unanimous ``TABLE_TWO_READER_VERIFIED`` event (no dissenting readers, no
+    table scope -- the same whole-page scope :func:`tables_trust.is_active_table_resolver`
+    resolves) deactivates it. A dissenting or table-scoped verified event does not.
+    From the bare kind SET, order is unknowable, so mere presence counts: that is the
+    fallback for callers that carry no ordered history.
+    """
+    if not page_events:
+        return QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND in event_kinds
+    from socr.core.tables_trust import (
+        TABLE_TWO_READER_VERIFIED_KIND,
+        is_active_table_resolver,
+    )
+
+    active = False
+    for ev in page_events:
+        kind = getattr(ev, "kind", "") if not isinstance(ev, dict) else (ev.get("kind") or "")
+        if kind == QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND:
+            active = True
+        elif (
+            kind == TABLE_TWO_READER_VERIFIED_KIND
+            and active
+            and is_active_table_resolver(_as_event(ev))[0]
+        ):
+            active = False
+    return active
+
+
+def _as_event(ev: Any) -> Any:
+    """An audit-event object from a dict, so :func:`is_active_table_resolver` reads it."""
+    if isinstance(ev, dict):
+        from socr.core.audit_log import AuditEvent
+
+        return AuditEvent(
+            page_num=int(ev.get("page_num") or 0),
+            kind=str(ev.get("kind") or ""),
+            data=dict(ev.get("data") or {}),
+        )
+    return ev
+
+
 def _qwen3vl_table_header_clauses(
-    output: PageOutput, event_kinds: frozenset[str]
+    output: PageOutput, event_kinds: frozenset[str], page_events: Any = ()
 ) -> tuple[VerdictClause, ...]:
     """GH-1500: table-scoped clauses for unverified standalone ``qwen3vl`` tables."""
-    if QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND not in event_kinds:
+    if not _qwen3vl_distrust_active(event_kinds, page_events):
         return ()
     text = output.text or ""
     if not text.strip() or is_page_failed_marker(text):
@@ -1596,6 +1640,7 @@ def derive_clauses(
     p: Any,
     provenance: Any = None,
     event_kinds: frozenset[str] = frozenset(),
+    page_events: Any = (),
 ) -> tuple[VerdictClause, ...]:
     """Every check that did not pass on this page, from the fields that record it.
 
@@ -1622,7 +1667,7 @@ def derive_clauses(
     if output.status is PageStatus.SUCCESS:
         return tuple(clauses)
 
-    qwen3vl_clauses = _qwen3vl_table_header_clauses(output, event_kinds)
+    qwen3vl_clauses = _qwen3vl_table_header_clauses(output, event_kinds, page_events)
     qwen3vl_explained_unverified = (
         bool(qwen3vl_clauses)
         and p is not None
@@ -1801,6 +1846,7 @@ def build_page_verdict(
     published: PageVerdict | None = None,
     provenance: Any = None,
     event_kinds: frozenset[str] = frozenset(),
+    page_events: Any = (),
 ) -> PageVerdict:
     """What is TRUE about this page: every check that did not pass.
 
@@ -1821,7 +1867,7 @@ def build_page_verdict(
     """
     if published is not None:
         derived_qwen3vl = (
-            _qwen3vl_table_header_clauses(output, event_kinds)
+            _qwen3vl_table_header_clauses(output, event_kinds, page_events)
             if output.status is not PageStatus.SUCCESS
             else ()
         )
@@ -1839,17 +1885,28 @@ def build_page_verdict(
         # rule in another module, which a future skip path could widen without ever
         # touching this file. So the page falls through to the fail-closed clause and the
         # reader is told the page is unconfirmed, which is the conservative direction.
-        logger.warning(
-            "#1145: p%d carried a published verdict with no clause while shipping %s; "
-            "falling back to the fail-closed clause",
-            page_num,
-            output.status.value,
+        # #1506 item 3: a derived qwen3vl clause already explains a WARNING whose mode is
+        # the qwen guard's TABLE_UNVERIFIED -- the fail-closed clause would only repeat
+        # "something failed" beside the specific reason, so it is not added.
+        qwen_explains_warning = (
+            bool(derived_qwen3vl)
+            and output.status is PageStatus.WARNING
+            and output.failure_mode is FailureMode.TABLE_UNVERIFIED
         )
-        fallback_clauses: list[VerdictClause] = [_fallback_clause(output)]
+        if not qwen_explains_warning:
+            logger.warning(
+                "#1145: p%d carried a published verdict with no clause while shipping %s; "
+                "falling back to the fail-closed clause",
+                page_num,
+                output.status.value,
+            )
+        fallback_clauses: list[VerdictClause] = (
+            [] if qwen_explains_warning else [_fallback_clause(output)]
+        )
         for clause in derived_qwen3vl:
             fallback_clauses = _merge_clause(fallback_clauses, clause, output)
         return PageVerdict(page_num=page_num, clauses=tuple(fallback_clauses))
-    clauses = derive_clauses(output, p, provenance, event_kinds)
+    clauses = derive_clauses(output, p, provenance, event_kinds, page_events=page_events)
     # Fail-closed: the page is not CHECKED and nothing in the clause set names WHY ITS
     # STATUS IS WHAT IT IS. 34 pages of run 23117187 reach this. Deleting it is a mutant the
     # suite must kill.

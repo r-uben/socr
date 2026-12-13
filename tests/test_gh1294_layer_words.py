@@ -88,6 +88,33 @@ class TestReference:
         ref = reference_from_words(words, _never, figure_boxes=[(250, 250, 400, 400)])
         assert ref == WordReference("inflation", "exports")
 
+    def test_a_short_legend_label_in_a_figure_box_is_kept_as_a_short_token(self) -> None:
+        words = [_w(72, 100, "Inflation", block=1), _w(300, 300, "CPI", block=2)]
+        ref = reference_from_words(words, _never, figure_boxes=[(250, 250, 400, 400)])
+        assert ref == WordReference("inflation", "", "cpi")
+
+
+class TestShortFigureTokens:
+    def test_only_series_labels_are_kept(self) -> None:
+        from socr.tables.layer_words import figure_short_tokens_in_order
+
+        assert figure_short_tokens_in_order("CPI Core* M2 a n.s.a. 1998 month PCE GDP") == [
+            "cpi",
+            "m2",
+            "pce",
+            "gdp",
+        ]
+
+    def test_a_dropped_short_label_cannot_pass_unless_a_picture_ships(self) -> None:
+        ref = WordReference("", "", "cpi")
+        assert missing_words(ref, "Consumer prices", figure_shipped=False) == ["cpi"]
+        assert missing_words(ref, "Consumer CPI prices", figure_shipped=False) == []
+        assert missing_words(ref, "Consumer prices", figure_shipped=True) == []
+
+    def test_short_tokens_do_not_double_count_words(self) -> None:
+        ref = WordReference("", "exports", "")
+        assert missing_words(ref, "exports", figure_shipped=False) == []
+
 
 class TestMissing:
     def test_a_dropped_qualifier_is_named(self) -> None:
@@ -166,7 +193,7 @@ def test_page_reference_excuses_a_stamp_repeated_at_the_top_of_every_page(tmp_pa
     with pymupdf.open(path) as doc:
         detector._read_document_furniture(doc)
         a = detector._own_layer_word_reference(doc[0])
-    assert a == ("inflation remained elevated", "")
+    assert a == ("inflation remained elevated", "", "")
 
 
 # --- the clause --------------------------------------------------------------------------
@@ -509,7 +536,7 @@ def test_a_page_missing_words_is_kept_on_resume_and_an_error_one_is_reprocessed(
     resume: list[int] = []
     with monkeypatch.context() as m:
         if reassessment == "failed":
-            m.setattr(BornDigitalDetector, "_own_layer_word_reference", lambda s, p: ("", ""))
+            m.setattr(BornDigitalDetector, "_own_layer_word_reference", lambda s, p: ("", "", ""))
         _run(out, pdf, monkeypatch, lose_label=True, pages_read=resume, ladder=True)
     assert 2 in resume and 1 not in resume, resume
     assert _first_page(out) == before
