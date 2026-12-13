@@ -102,6 +102,8 @@ from socr.core.native_math_signals import (  # noqa: F401
     _ARTICLE,
     _C0_CONTROL_CHARS,
     _CLOSERS,
+    _CMSY_CLEAN_PUNCT,
+    _CMSY_SYMBOLS_FONT_RE,
     _DINGBAT_FONT_RE,
     _FUNCTION_HEAD,
     _GLUE_PUNCT,
@@ -122,6 +124,12 @@ from socr.core.native_math_signals import (  # noqa: F401
     _PERCENT_WORDS,
     _PLAIN_WORD_MIN_LETTERS,
     _PROSE_FUNCTION_WORDS,
+    _SPLIT_CENTER_MIN_OFFSET,
+    _SPLIT_DISPLAY_WIDTH_FACTOR,
+    _SPLIT_MAIN_SIZE_RATIO,
+    _SPLIT_MATHY_RE,
+    _SPLIT_SCRIPT_SIZE_RATIO,
+    _SPLIT_Y_OVERLAP_RATIO,
     _SYMBOL_ENCODED_FONT_RE,
     _SYMBOL_PUA_BASE,
     _VARIABLE_MAX_LETTERS,
@@ -143,8 +151,10 @@ from socr.core.native_math_signals import (  # noqa: F401
     _is_printed_fraction,
     _is_vowel_free,
     _line_glyph_count,
+    _cmsy_garbled_count,
     _math_extension_garbled_count,
     _math_private_use_count,
+    _split_script_runs,
     _MathSignalsMixin,
     _operand_tokens,
     corrupt_math_glyph_count,
@@ -795,13 +805,13 @@ def text_layer_trusted(text: str) -> bool:
     return detector._encoding_corruption_ratio(text) <= detector.MAX_ENCODING_CORRUPTION
 
 
-def _garbled_math_span_counts(page) -> tuple[int, int, int]:
+def _garbled_math_span_counts(page) -> tuple[int, int, int, int]:
     """(math private-use glyphs, chars in an unlisted math font, OMX math-extension
-    garbled chars) on *page* (#960, #1517).
+    garbled chars, CMSY symbol garble) on *page* (#960, #1517, #1529).
 
-    All three need the span's font, so they share one span walk.
+    All four need the span's font, so they share one span walk.
     """
-    private_use = unlisted = math_ext = 0
+    private_use = unlisted = math_ext = cmsy = 0
     for span in iter_page_spans(page):
         font = span.get("font") or ""
         text = span.get("text") or ""
@@ -809,11 +819,12 @@ def _garbled_math_span_counts(page) -> tuple[int, int, int]:
             unlisted += len(text)
         private_use += _math_private_use_count(text, font)
         math_ext += _math_extension_garbled_count(text, font)
-    return private_use, unlisted, math_ext
+        cmsy += _cmsy_garbled_count(text, font)
+    return private_use, unlisted, math_ext, cmsy
 
 
 def detect_garbled_math(page, text: str) -> GarbledMathSignals:
-    """Read the #960/#1517 signals for one page. ``text`` is the native text that would ship.
+    """Read the #960/#1517/#1529 signals for one page. ``text`` is the native text that would ship.
 
     Raises on an unreadable page; the caller treats that as a hit (fail closed).
     """
@@ -830,13 +841,15 @@ def detect_garbled_math(page, text: str) -> GarbledMathSignals:
             and unicodedata.name(ch, "").split(" ", 1)[0] in MISDECODED_MATH_SCRIPTS
         ):
             scripts += 1
-    private_use, unlisted, math_ext = _garbled_math_span_counts(page)
+    private_use, unlisted, math_ext, cmsy = _garbled_math_span_counts(page)
     return GarbledMathSignals(
         private_use=private_use,
         math_alphanumeric=malnum,
         misdecoded_script_letters=scripts,
         unlisted_math_font_chars=unlisted,
         math_extension_garbled_chars=math_ext,
+        cmsy_garbled_chars=cmsy,
+        split_script_runs=_split_script_runs(page),
     )
 
 
