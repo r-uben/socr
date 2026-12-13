@@ -154,10 +154,17 @@ from socr.core.native_math_signals import (  # noqa: F401
     _cmsy_garbled_count,
     _math_extension_garbled_count,
     _math_private_use_count,
+    _ADVP_COLON_DECIMAL_RE,
+    _ADVP_FONT_RE,
+    _FLATTENED_EXP_RISE_RATIO,
+    _FLATTENED_EXP_SIZE_RATIO,
+    _advp_colon_decimal_hits,
+    _flattened_math_exponents,
     _split_script_runs,
     _MathSignalsMixin,
     _operand_tokens,
     corrupt_math_glyph_count,
+    corrupt_math_mojibake_count,
     count_pua_chars,
     is_math_font,
     iter_page_span_records,
@@ -850,6 +857,8 @@ def detect_garbled_math(page, text: str) -> GarbledMathSignals:
         math_extension_garbled_chars=math_ext,
         cmsy_garbled_chars=cmsy,
         split_script_runs=_split_script_runs(page),
+        advp_colon_decimals=_advp_colon_decimal_hits(page),
+        flattened_math_exponents=_flattened_math_exponents(page),
     )
 
 

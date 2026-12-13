@@ -369,6 +369,21 @@ def corrupt_math_glyph_count(text: str) -> int:
     return sum(_line_glyph_count(line) for line in text.split("\n"))
 
 
+def corrupt_math_mojibake_count(text: str) -> int:
+    """Count delimiter/operator font-map mojibake glyphs (``ð``, ``Þ``, ``þ``, ``Ð``,
+    and operator-position ``¼``, ``½``, ``¾``) in ``text``, excluding C0 control bytes
+    (which are owned by the dedicated control-byte detector, GH-990 / GH-1306).
+    """
+    total = 0
+    for line in text.split("\n"):
+        for i, ch in enumerate(line):
+            if ch in _MATH_DELIMITER_MOJIBAKE_CHARS or (
+                ch in _VULGAR_FRACTION_CHARS and not _is_printed_fraction(line, i)
+            ):
+                total += 1
+    return total
+
+
 def line_has_corrupt_math(line: str) -> bool:
     """True if a line contains font-map mojibake standing in for math symbols."""
     return corrupt_math_glyph_count(line) > 0
@@ -638,15 +653,92 @@ def _split_script_runs(page) -> int:
     return events
 
 
+_ADVP_FONT_RE = re.compile(r"(?:^|\+)AdvP[0-9A-Fa-f]{4,}")
+_ADVP_COLON_DECIMAL_RE = re.compile(r"(?<!\d):\d")
+
+
+def _advp_colon_decimal_hits(page) -> int:
+    """Count Advent/3B2 hashed publisher math-font spans (``AdvP*``) that encode
+    a decimal point as ``:`` before digits (e.g. ``h > :44``, ``:2=:2``, ``:69``).
+
+    Matches ``(?<!\\d):\\d`` across the span and its immediate neighbors so time
+    literals (``12:30``) and ratios (``2:1``) are excluded.
+    """
+    hits = 0
+    for block in page.get_text("dict").get("blocks", ()):
+        for line in block.get("lines", ()):
+            spans = line.get("spans", ())
+            for i, sp in enumerate(spans):
+                if not _ADVP_FONT_RE.search(sp.get("font") or ""):
+                    continue
+                text = sp.get("text") or ""
+                if ":" not in text:
+                    continue
+                prev_text = spans[i - 1].get("text") or "" if i > 0 else ""
+                next_text = spans[i + 1].get("text") or "" if i + 1 < len(spans) else ""
+                if _ADVP_COLON_DECIMAL_RE.search(prev_text[-1:] + text + next_text[:1]):
+                    hits += 1
+    return hits
+
+
+_FLATTENED_EXP_SIZE_RATIO = 0.78
+_FLATTENED_EXP_RISE_RATIO = 0.18
+
+
+def _flattened_math_exponents(page) -> int:
+    """Count raised script-size superscript exponents on math-font lines that
+    flat native extraction collapses into adjacent factors (e.g. ``-(a_i - ω)^2``
+    -> ``-(ai - ω)2``, ``[0, 1]^{d_i}`` -> ``[0, 1]di``, ``σ^2`` -> ``σ2``).
+
+    Scoped strictly to spans immediately following a listed math-font span or a
+    closing delimiter ``)]}`` right after a math-font span, so ordinary prose
+    footnote superscripts never trigger.
+    """
+    hits = 0
+    for block in page.get_text("dict").get("blocks", ()):
+        for line in block.get("lines", ()):
+            spans = [sp for sp in line.get("spans", ()) if (sp.get("text") or "").strip()]
+            if not any(is_math_font(sp.get("font") or "") for sp in spans):
+                continue
+            for i in range(1, len(spans)):
+                prev, cur = spans[i - 1], spans[i]
+                psize = float(prev.get("size") or 0.0)
+                csize = float(cur.get("size") or 0.0)
+                if psize <= 0.0 or csize <= 0.0 or csize > _FLATTENED_EXP_SIZE_RATIO * psize:
+                    continue
+                p_orig = prev.get("origin")
+                c_orig = cur.get("origin")
+                if not p_orig or not c_orig:
+                    continue
+                if float(p_orig[1]) - float(c_orig[1]) < _FLATTENED_EXP_RISE_RATIO * psize:
+                    continue
+                ptxt = (prev.get("text") or "").rstrip()
+                ctxt = (cur.get("text") or "").strip()
+                if not ptxt or not ctxt:
+                    continue
+                prev_is_math = bool(is_math_font(prev.get("font") or ""))
+                prev_is_math_closer = (
+                    ptxt[-1] in ")]}"
+                    and i >= 2
+                    and bool(is_math_font(spans[i - 2].get("font") or ""))
+                )
+                if not (prev_is_math or prev_is_math_closer):
+                    continue
+                if ctxt[0].isdigit() or bool(is_math_font(cur.get("font") or "")):
+                    hits += 1
+    return hits
+
+
 @dataclass(frozen=True)
 class GarbledMathSignals:
     """#960/#1517/#1529: evidence that the native text layer garbled the page's math.
 
-    Each field counts characters (or split runs); any non-zero field is a hit.
-    The union of the seven signals is the garbled-math detector: private-use
-    glyphs, math-alphanumeric codepoints, misdecoded script letters, unlisted
-    math-font chars, math-extension OMX garble, CMSY symbol garble, and
-    subscript/superscript runs split onto their own line.
+    Each field counts characters (or runs); any non-zero field is a hit.
+    The union of the signals is the garbled-math detector: private-use glyphs,
+    math-alphanumeric codepoints, misdecoded script letters, unlisted math-font
+    chars, math-extension OMX garble, CMSY symbol garble, split subscript/superscript
+    runs, Advent/3B2 ``AdvP*`` decimal-as-colon garble, and flattened math
+    superscript exponents.
     """
 
     #: Private-use glyphs that stand for mathematics (Hameed p9: SymbolMT bracket pieces);
@@ -665,6 +757,10 @@ class GarbledMathSignals:
     cmsy_garbled_chars: int = 0
     #: #1529: subscript/superscript runs split onto their own text line.
     split_script_runs: int = 0
+    #: Advent/3B2 ``AdvP*`` publisher math font encoding decimal ``.`` as ``:`` before digits.
+    advp_colon_decimals: int = 0
+    #: Raised superscript exponents on math-font lines flattened into adjacent factors.
+    flattened_math_exponents: int = 0
 
     @property
     def fired(self) -> bool:
@@ -676,6 +772,8 @@ class GarbledMathSignals:
             or self.math_extension_garbled_chars
             or self.cmsy_garbled_chars
             or self.split_script_runs
+            or self.advp_colon_decimals
+            or self.flattened_math_exponents
         )
 
     def nonzero(self) -> dict[str, int]:
@@ -688,6 +786,8 @@ class GarbledMathSignals:
             "math_extension_garbled_chars": self.math_extension_garbled_chars,
             "cmsy_garbled_chars": self.cmsy_garbled_chars,
             "split_script_runs": self.split_script_runs,
+            "advp_colon_decimals": self.advp_colon_decimals,
+            "flattened_math_exponents": self.flattened_math_exponents,
         }
         return {k: v for k, v in counts.items() if v}
 

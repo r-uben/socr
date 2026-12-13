@@ -11,6 +11,7 @@ import re
 from dataclasses import replace
 from enum import Enum
 
+from socr.core.native_math_signals import corrupt_math_mojibake_count
 from socr.core.page_predicates import (
     _NATIVE_TEXT_LANES,
     engine_ships_native_text,
@@ -625,6 +626,15 @@ def garbled_math_suspect(p) -> bool:
     return bool(
         getattr(p, "garbled_math_signals", None) or getattr(p, "garbled_math_scan_failed", False)
     )
+
+
+def unrecovered_corrupt_math_suspect(p) -> bool:
+    """Native text still carries delimiter/operator font-map mojibake (``ð``, ``Þ``,
+    ``þ``, ``Ð``, or operator-position ``¼``/``½``/``¾``) without having been replaced
+    by OCR/LaTeX recovery. Excludes C0 control bytes (owned by GH-990 / GH-1306).
+    """
+    native_text = getattr(p, "native_text", None) or ""
+    return bool(native_text and corrupt_math_mojibake_count(native_text) > 0)
 
 
 def native_prose_layout_suspect(p) -> bool:
