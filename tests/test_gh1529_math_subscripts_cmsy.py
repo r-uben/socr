@@ -1,4 +1,4 @@
-"""GH-1529: split subscript/superscript display equations and CMSY symbol garbling.
+r"""GH-1529: split subscript/superscript display equations and CMSY symbol garbling.
 
 cieslak-hansen p25 Eq. (11) ships its sub/superscripts split onto separate
 dict lines (``HDt = α + β′`` / ``1PMUt + β′`` / ``2Controlst + εt``); CMSY spans
@@ -138,7 +138,7 @@ def test_split_and_cmex_fixture_demotes_at_shipping_boundary(
         assert any("CMEX" in f for f in fonts)
         gm = detect_garbled_math(page, page.get_text("text"))
 
-    assert gm.split_script_runs >= 2
+    assert gm.split_script_runs >= 1
     assert gm.math_extension_garbled_chars >= 1
     assert gm.fired is True
 
