@@ -519,8 +519,9 @@ def test_gh1524_derive_matched_table_pairs_rejects_partial_split_crossing_and_sh
     # 2. Crossing pairs: ship=[A, B], partner=[B, A] -> None (monotonic index required).
     assert _derive_matched_table_pairs(f"{tbl_a}\n\n{tbl_b}", f"{tbl_b}\n\n{tbl_a}") is None
 
-    # 3. Unmatched extra chart table on ship side ONLY -> None.
-    assert _derive_matched_table_pairs(f"{_CHART_LEGEND_MD}\n\n{tbl_a}", tbl_a) is None
+    # 3. Numberless chart legend on the ship side goes unmatched; the numbered real
+    #    table still pairs ((#1536): _bi_agree's row rule ignores numberless rows).
+    assert _derive_matched_table_pairs(f"{_CHART_LEGEND_MD}\n\n{tbl_a}", tbl_a) == ((tbl_a, tbl_a),)
 
     # 4. Unmatched extra chart tables on partner side -> matches [(A, A), (B, B)].
     pairs = _derive_matched_table_pairs(
@@ -528,3 +529,190 @@ def test_gh1524_derive_matched_table_pairs_rejects_partial_split_crossing_and_sh
         f"{_CHART_LEGEND_MD}\n\n{tbl_a}\n\n{_CHART_LEGEND_HTML}\n\n{tbl_b}",
     )
     assert pairs == ((tbl_a, tbl_a), (tbl_b, tbl_b))
+
+    # 5. Unmatched NUMBERED extra table on the ship side still returns None.
+    tbl_x = (
+        "<table>"
+        "<tr><th>Group</th><th>Val A</th><th>Val B</th></tr>"
+        "<tr><td>Gamma</td><td>7.7</td><td>8.8</td></tr>"
+        "</table>"
+    )
+    assert _derive_matched_table_pairs(f"{tbl_x}\n\n{tbl_a}", tbl_a) is None
+
+
+def test_gh1536_derive_rejects_ambiguous_and_pairs_numberless_multi_table() -> None:
+    """Ambiguous numeric matches are rejected, and a numberless real table does not
+    make the helper return ``None`` when a partner carries an extra chart (#1536 cubic P2s).
+    """
+    from socr.refinalize.table_readers import _derive_matched_table_pairs
+
+    tbl_a = (
+        "<table>"
+        "<tr><th>Item</th><th>2020</th><th>2021</th></tr>"
+        "<tr><td>Alpha</td><td>1.1</td><td>2.2</td></tr>"
+        "</table>"
+    )
+    tbl_dup = (
+        "<table>"
+        "<tr><th>ChartKey</th><th>2020</th><th>2021</th></tr>"
+        "<tr><td>Alpha</td><td>1.1</td><td>2.2</td></tr>"
+        "</table>"
+    )
+    # A chart whose numeric rows are identical to the real table's rows makes the
+    # ship table match two partner tables -> ambiguous -> None.
+    assert _derive_matched_table_pairs(tbl_a, f"{tbl_dup}\n\n{tbl_a}") is None
+
+    # A numberless real (label-only) table pairs by skip, not by None, when the
+    # partner carries an extra chart table.
+    label_only = (
+        "<table>"
+        "<tr><th>Item</th><th>Note</th></tr>"
+        "<tr><td>Alpha</td><td>see footnote</td></tr>"
+        "</table>"
+    )
+    assert _derive_matched_table_pairs(
+        f"{tbl_a}\n\n{label_only}",
+        f"{_CHART_LEGEND_MD}\n\n{tbl_a}\n\n{label_only}",
+    ) == ((tbl_a, tbl_a),)
+
+
+def test_gh1536_ship_side_chart_drops_page_off_success(tmp_path: Path) -> None:
+    """Ship = chart + defective table, partner = reference -> ``warning`` (fails on revert
+    of the ship-side skip: without it the helper returns ``None``, the fallback abstains
+    as ``UNVERIFIABLE`` and the page ships clean ``SUCCESS``).
+    """
+    fix_dir = Path(__file__).parent / "fixtures" / "column_attribution"
+    f1500 = json.loads((fix_dir / "gh1500_qwen3vl_swapped_headers.json").read_text())
+    chk = f1500["input_checksum"]
+    doc = _withheld_doc(tmp_path, "out_ship_chart", f1500["doc"], chk)
+    r_dir = tmp_path / "r_ship_chart"
+    _write_reading(
+        r_dir,
+        "out_ocria",
+        f1500["doc"],
+        1,
+        text=_CHART_LEGEND_MD + "\n\n" + f1500["readings"]["defective_qwen3vl"]["text"],
+        model="llamaindex/OCRia-1",
+        checksum=chk,
+    )
+    _write_reading(
+        r_dir,
+        "out_lighton",
+        f1500["doc"],
+        1,
+        text=f1500["readings"]["reference"]["text"],
+        model="lightonai/LightOnOCR-2-1B",
+        checksum=chk,
+    )
+    res = refinalize_document(doc, r_dir, apply=True)
+    assert len(res) == 1
+    assert res[0].outcome == "verified"
+    assert res[0].tier == "1_strict_ab"
+    assert res[0].after_status == "warning"
+    assert res[0].dissenting_count == 1
+    sc = json.loads((doc / "pages" / "00001.json").read_text(encoding="utf-8"))
+    assert sc["audit_passed"] is False
+    ev = next(e for e in sc["audit_events"] if e.get("kind") == TABLE_TWO_READER_VERIFIED_KIND)
+    assert [d["reader"] for d in ev["data"]["dissenting_readers"]] == ["header_attribution_guard"]
+    assert json.loads((doc / "tables_trust.json").read_text())["untrusted_pages"] == [1]
+    assert json.loads((doc / "metadata.json").read_text())["status"] == "partial"
+
+
+_TBL_B = (
+    "<table>"
+    "<tr><th>Series</th><th>Col A</th><th>Col B</th></tr>"
+    "<tr><td>Panel B1</td><td>3.3</td><td>4.4</td></tr>"
+    "<tr><td>Panel B2</td><td>5.5</td><td>6.6</td></tr>"
+    "</table>"
+)
+_TBL_B1 = (
+    "<table>"
+    "<tr><th>Series</th><th>Col A</th><th>Col B</th></tr>"
+    "<tr><td>Panel B1</td><td>3.3</td><td>4.4</td></tr>"
+    "</table>"
+)
+_TBL_B2 = (
+    "<table>"
+    "<tr><th>Series</th><th>Col A</th><th>Col B</th></tr>"
+    "<tr><td>Panel B2</td><td>5.5</td><td>6.6</td></tr>"
+    "</table>"
+)
+
+
+def test_gh1536_split_and_crossing_invariants_at_shipping_boundary(tmp_path: Path) -> None:
+    """3-vs-2 split and crossing pairs pinned at ``refinalize_document(apply=True)``:
+
+    1. ship = [A_defective, B1, B2], partner = [A_reference, B] -> helper returns
+       ``None`` -> fallback abstains (table-count UNVERIFIABLE) -> clean SUCCESS.
+       (A partial ``[(A, A)]`` return would CONTRADICT A and ship WARNING instead.)
+    2. ship = [A, B], partner = [B, A] (identical content, crossed) -> helper
+       returns ``None`` -> fallback index-compare CONTRADICTs -> WARNING.
+       (Pairing across the crossing would AGREE and ship SUCCESS instead.)
+    """
+    fix_dir = Path(__file__).parent / "fixtures" / "column_attribution"
+    f1500 = json.loads((fix_dir / "gh1500_qwen3vl_swapped_headers.json").read_text())
+    chk = f1500["input_checksum"]
+
+    # 1. Split-vs-merged through refinalize: abstains, no false header CONTRADICT.
+    doc_split = _withheld_doc(tmp_path, "out_32_refin", f1500["doc"], chk)
+    r_split = tmp_path / "r_32_refin"
+    _write_reading(
+        r_split,
+        "out_ocria",
+        f1500["doc"],
+        1,
+        text=f1500["readings"]["defective_qwen3vl"]["text"] + "\n\n" + _TBL_B1 + "\n\n" + _TBL_B2,
+        model="llamaindex/OCRia-1",
+        checksum=chk,
+    )
+    _write_reading(
+        r_split,
+        "out_lighton",
+        f1500["doc"],
+        1,
+        text=f1500["readings"]["reference"]["text"] + "\n\n" + _TBL_B,
+        model="lightonai/LightOnOCR-2-1B",
+        checksum=chk,
+    )
+    res_split = refinalize_document(doc_split, r_split, apply=True)
+    assert len(res_split) == 1
+    assert res_split[0].outcome == "verified"
+    assert res_split[0].after_status == "success"
+    assert res_split[0].dissenting_count == 0
+    assert json.loads((doc_split / "pages" / "00001.json").read_text())["audit_passed"] is True
+    assert json.loads((doc_split / "metadata.json").read_text())["status"] == "completed"
+
+    # 2. Crossing order through refinalize: indexed fallback CONTRADICTs.
+    doc_cross = _withheld_doc(tmp_path, "out_cross_refin", f1500["doc"], chk)
+    r_cross = tmp_path / "r_cross_refin"
+    _write_reading(
+        r_cross,
+        "out_ocria",
+        f1500["doc"],
+        1,
+        text=f1500["readings"]["reference"]["text"] + "\n\n" + _TBL_B,
+        model="llamaindex/OCRia-1",
+        checksum=chk,
+    )
+    _write_reading(
+        r_cross,
+        "out_lighton",
+        f1500["doc"],
+        1,
+        text=_TBL_B + "\n\n" + f1500["readings"]["reference"]["text"],
+        model="lightonai/LightOnOCR-2-1B",
+        checksum=chk,
+    )
+    res_cross = refinalize_document(doc_cross, r_cross, apply=True)
+    assert len(res_cross) == 1
+    assert res_cross[0].outcome == "verified"
+    assert res_cross[0].after_status == "warning"
+    assert res_cross[0].dissenting_count == 1
+    sc_cross = json.loads((doc_cross / "pages" / "00001.json").read_text(encoding="utf-8"))
+    assert sc_cross["audit_passed"] is False
+    ev_cross = next(
+        e for e in sc_cross["audit_events"] if e.get("kind") == TABLE_TWO_READER_VERIFIED_KIND
+    )
+    assert [d["reader"] for d in ev_cross["data"]["dissenting_readers"]] == [
+        "header_attribution_guard"
+    ]

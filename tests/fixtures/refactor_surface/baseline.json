@@ -924,7 +924,7 @@
       "_edge_lines": "function:2c68f6485e02bcc7d7e9f2b505cd866dd926b9c5f9247d8f8258d50bc81c6789",
       "_existing_vision_identity": "function:a8b251119ab6c5cc9cff4af46ba54e5d536c04c91a2c8335e73a73cf898acfb6",
       "_extract_non_table_text": "function:92451f04b94d67d60c71bbea25341f33a2c4e9f71714cbd174e884392f0f215e",
-      "_find_dissenting_readers": "function:f0c8a2a1f4291bcb397917ae2eb7c254f1c0f92a1ca00e89cd4edea6b6a063e8",
+      "_find_dissenting_readers": "function:ed06cf1748d2e14798cbb436c23b030b8e81d7fd097c64a5c8dd7cec28bbb187",
       "_find_table_spans": "function:88f3575c9e5e158b227f98eca01529d609d24a3b2a9887a1e80798303613f45c",
       "_furniture_residue_skeleton": "function:0a016e39ac0c47dfdae9e13e32cffd683dab3986ba9519bbb2e1689055443976",
       "_has_competing_independent_pair": "function:88e152059b544907d232bc329fe1940967d5bbe4f9c561b271074a7c5a219a67",

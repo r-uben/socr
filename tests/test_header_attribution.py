@@ -850,3 +850,46 @@ class TestIssue1526NormalizationGaps:
         assert "tier 2" in verdict.reason
         same = compare_header_structure(_HTML_TD_SUBHEADER_A, _HTML_TD_SUBHEADER_A)
         assert same.outcome is AttributionOutcome.AGREE
+
+    def test_unclosed_fence_after_prose_is_unverifiable(self):
+        """A single code fence opening after prose (odd count, ``fences[0] != 0``)
+        is an unclosed fence -> UNVERIFIABLE, never a compared truncated table."""
+        fenced = "Intro prose.\n\n```\n" + _MD_22_REPEATED
+        verdict = compare_header_structure(_MD_22_REPEATED, fenced)
+        assert verdict.outcome is AttributionOutcome.UNVERIFIABLE
+        assert "unclosed code fence" in verdict.reason
+        backward = compare_header_structure(fenced, _MD_22_REPEATED)
+        assert backward.outcome is AttributionOutcome.UNVERIFIABLE
+
+
+_HTML_LEADING_TD = (
+    "<table><tr><td></td><td>Q1</td><td>Q2</td></tr>"
+    "<tr><th>Revenue</th><th></th><th></th></tr>"
+    "<tr><td>Row1</td><td>1.0</td><td>2.0</td></tr></table>"
+)
+
+_HTML_LEADING_TH = (
+    "<table><tr><th></th><th>Q1</th><th>Q2</th></tr>"
+    "<tr><th>Revenue</th><th></th><th></th></tr>"
+    "<tr><td>Row1</td><td>1.0</td><td>2.0</td></tr></table>"
+)
+
+_HTML_LEADING_TD_SHIFTED = (
+    "<table><tr><td></td><td>Q2</td><td>Q1</td></tr>"
+    "<tr><th>Revenue</th><th></th><th></th></tr>"
+    "<tr><td>Row1</td><td>1.0</td><td>2.0</td></tr></table>"
+)
+
+
+class TestLeadingTdHeaderRow:
+    def test_leading_td_row_agrees_with_th_baseline(self):
+        """A leading ``<td>`` header row with a later all-``<th>`` section row is a
+        header tier, not rejected by the ``<td>``-subheader gate (``#1536``)."""
+        verdict = compare_header_structure(_HTML_LEADING_TH, _HTML_LEADING_TD)
+        assert verdict.outcome is AttributionOutcome.AGREE
+        backward = compare_header_structure(_HTML_LEADING_TD, _HTML_LEADING_TH)
+        assert backward.outcome is AttributionOutcome.AGREE
+
+    def test_leading_td_shift_still_contradicts(self):
+        verdict = compare_header_structure(_HTML_LEADING_TH, _HTML_LEADING_TD_SHIFTED)
+        assert verdict.outcome is AttributionOutcome.CONTRADICT
