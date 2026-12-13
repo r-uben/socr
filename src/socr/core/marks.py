@@ -262,6 +262,9 @@ class Check(str, Enum):
     TABLE_STRUCTURE = "table_structure"
     NATIVE_GLYPHS = "native_glyphs"
     NATIVE_NUMERIC_DEFECT = "native_numeric_defect"
+    #: #1513: native text has vector strikethrough redlines and a model reading ships
+    #: without encoding strikethrough markup.
+    REDLINE_UNVERIFIED = "redline_unverified"
     EQUATION_FIDELITY = "equation_fidelity"
     TABLE_LABEL = "table_label"
     PAGE_PROCESSED = "page_processed"

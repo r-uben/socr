@@ -158,6 +158,7 @@ from socr.core.structure_selection import (
     RowShapeOutcome,
     _COVERAGE_IMAGE_REF_RE,
     _COVERAGE_PAGE_MARK_RE,
+    _STRIKETHROUGH_MARKUP_RE,
     _append_row_corroboration_event_if_changed,
     _apply_row_corroboration_disclosure,
     _collapsed,
@@ -193,7 +194,9 @@ from socr.core.structure_selection import (
     kept_table_flag_note,
     kept_table_grid_defect,
     minus_as_digit_suspect,
+    missing_strikethrough_redline_suspect,
     native_prose_layout_suspect,
+    output_encodes_strikethrough,
     table_not_reconstructed_suspect,
     text_coverage_unknown_suspect,
     text_ink_unread_suspect,
@@ -1577,6 +1580,21 @@ def _select_page_output_tagged(
                         else winner.failure_mode
                     ),
                 )
+            # #1513: a model reading winning on a strikethrough page without encoding
+            # strikethrough markup must demote to WARNING while preserving text.
+            if (
+                missing_strikethrough_redline_suspect(p, winner)
+                and winner.status is PageStatus.SUCCESS
+            ):
+                winner = replace(
+                    winner,
+                    status=PageStatus.WARNING,
+                    failure_mode=(
+                        FailureMode.REDLINE_UNVERIFIED
+                        if winner.failure_mode is FailureMode.NONE
+                        else winner.failure_mode
+                    ),
+                )
             return winner, SelectionProvenance.PASSING_BEST_OUTPUT
     # GH-90: scanned-table fail-closed floor.  When the source-evidence gate
     # rejected a VLM-emitted markdown table on a scan, shipping the fluent
@@ -2142,6 +2160,19 @@ def _select_page_output_tagged(
                 # (``audit_passed`` already True) ships exactly as before --
                 # this adds nothing on top of an ordinary passing attempt.
                 if grid_winner.audit_passed:
+                    if (
+                        missing_strikethrough_redline_suspect(p, grid_winner)
+                        and grid_winner.status is PageStatus.SUCCESS
+                    ):
+                        return replace(
+                            grid_winner,
+                            status=PageStatus.WARNING,
+                            failure_mode=(
+                                FailureMode.REDLINE_UNVERIFIED
+                                if grid_winner.failure_mode is FailureMode.NONE
+                                else grid_winner.failure_mode
+                            ),
+                        ), SelectionProvenance.STRUCTURE_CLASS_GRID_PASSING
                     return grid_winner, SelectionProvenance.STRUCTURE_CLASS_GRID_PASSING
                 kept_text = grid_winner.text
                 note = kept_table_flag_note(state, page_num, kept_text)
@@ -2509,13 +2540,23 @@ def _select_page_output_tagged(
         # EMPTY section in the split (``## Page N`` headers with nothing
         # between) falls through to the attempts/marker logic below instead of
         # shipping a silent empty page stamped with the blob's passing audit.
-        return PageOutput(
+        whole_out = PageOutput(
             page_num=page_num,
             text=whole_doc.texts[page_num],
             status=PageStatus.SUCCESS if whole_doc.audit_passed else PageStatus.WARNING,
             engine=whole_doc.engine,
             audit_passed=whole_doc.audit_passed,
-        ), SelectionProvenance.WHOLE_DOC_SECTION
+        )
+        if (
+            missing_strikethrough_redline_suspect(p, whole_out)
+            and whole_out.status is PageStatus.SUCCESS
+        ):
+            whole_out = replace(
+                whole_out,
+                status=PageStatus.WARNING,
+                failure_mode=FailureMode.REDLINE_UNVERIFIED,
+            )
+        return whole_out, SelectionProvenance.WHOLE_DOC_SECTION
     # A failed per-page attempt (content present, audit not passed) beats an
     # empty page so the manifest preserves what little we have.
     if p.best_output:
@@ -2739,6 +2780,7 @@ def _verdict_demotion_mode(clauses, kind: str = "") -> FailureMode:
         # #1306: FAIL is the only result the clause emits.
         Check.CONTROL_BYTES: FailureMode.CONTROL_BYTES_REPLACED,
         Check.NATIVE_NUMERIC_DEFECT: FailureMode.NATIVE_NUMERIC_DEFECT,
+        Check.REDLINE_UNVERIFIED: FailureMode.REDLINE_UNVERIFIED,
     }
     #: #1187: the one place two silent-success classes share a CHECK and must not share a
     #: mode. The chart lane's clause is page-scoped and means "a picture shipped without its

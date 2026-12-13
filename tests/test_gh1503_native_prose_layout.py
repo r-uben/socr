@@ -471,3 +471,271 @@ def test_partial_span_strikethrough_and_compound_path_and_page_rotation(
         pa_w = BornDigitalDetector()._assess_page(d[0], 1)
     assert pa_w.native_strikethrough_hits == 0
     assert not pa_w.needs_ocr_enhancement
+
+
+def test_ocr_redline_missing_strikethrough_demotes_to_warning_and_with_markup_ships_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GH-1513: when native_strikethrough_hits > 0, an accepted OCR read without
+    strikethrough markup must demote to WARNING (redline_unverified) while preserving
+    text, whereas encoding ~~if~~ ships clean SUCCESS."""
+    from socr.core.providers import PROFILE_QWEN_LOCAL
+    from socr.pipeline import orchestrator as orch
+
+    pdf = tmp_path / "redline_ocr_gate.pdf"
+    doc = fitz.open()
+    pg = doc.new_page(width=612, height=792)
+    lead = (
+        "Section 1: The Committee expects to maintain the target range for the federal "
+        "funds rate until labor market conditions improve."
+    )
+    pg.insert_textbox(fitz.Rect(72, 72, 540, 130), lead, fontname="helv", fontsize=11)
+    line = "The Chairman, if whenever feasible, will consult with the Committee on policy."
+    pg.insert_text((72, 160), line, fontsize=11, fontname="helv")
+    if_rects = pg.search_for("if")
+    assert if_rects
+    r_if = if_rects[0]
+    y_mid = r_if.y0 + 0.5 * r_if.height
+    pg.draw_line((r_if.x0, y_mid), (r_if.x1, y_mid), color=(0.1, 0.4, 0.8), width=0.8)
+    doc.save(pdf)
+    doc.close()
+
+    with fitz.open(pdf) as d:
+        pa = BornDigitalDetector()._assess_page(d[0], 1)
+    assert pa.native_strikethrough_hits >= 1
+
+    class _AcceptingJudge:
+        def assess(self, output, provider):
+            from socr.pipeline.agentic import AcceptDecision
+
+            return AcceptDecision(accept=True, reason="stub accepts all")
+
+    def _run_with_ocr_text(tag: str, ocr_text: str) -> tuple[object, dict, dict, dict, str]:
+        class _StubEngine:
+            name = "qwen"
+
+            def is_available(self) -> bool:
+                return True
+
+            def process_pages(
+                self, pdf_path, page_nums, config, dpi, subprocess_timeout=None, **_kw
+            ):
+                return [
+                    PageOutput(
+                        page_num=n,
+                        text=ocr_text,
+                        status=PageStatus.SUCCESS,
+                        engine="qwen",
+                    )
+                    for n in page_nums
+                ]
+
+        out_dir = tmp_path / f"out-{tag}"
+        with monkeypatch.context() as m:
+            m.setattr(orch, "get_engine", lambda _t: _StubEngine())
+            pipe = UnifiedPipeline(
+                PipelineConfig(
+                    agentic=True,
+                    quiet=True,
+                    primary_engine=EngineType.QWEN,
+                    local_engine=EngineType.QWEN,
+                    enabled_engines=[EngineType.QWEN],
+                    native_first=True,
+                    write_manifest=False,
+                    judge_backend="heuristic",
+                    dual_pass_tables=False,
+                    detect_equations=False,
+                    save_figures=False,
+                )
+            )
+            pipe._available_engines_for_agentic = lambda: [PROFILE_QWEN_LOCAL]
+            pipe._build_page_judge = lambda state: _AcceptingJudge()
+            pipe._resolve_crop_vlm_model = lambda: None
+            pipe._resolve_judge_model = lambda *a, **k: ""
+            res = pipe.process(pdf, output_dir=out_dir)
+        sidecar = json.loads(next(out_dir.rglob("pages/00001.json")).read_text(encoding="utf-8"))
+        audit = json.loads(next(out_dir.rglob("*audit*.json")).read_text(encoding="utf-8"))
+        meta = json.loads(
+            (out_dir / "redline_ocr_gate" / "metadata.json").read_text(encoding="utf-8")
+        )
+        page_md = next(out_dir.rglob("pages/00001.md")).read_text(encoding="utf-8")
+        return res, sidecar, audit, meta, page_md
+
+    plain_ocr = (
+        f"{lead}\n\nThe Chairman, if whenever feasible, will consult with the Committee on policy."
+    )
+    res_warn, sc_warn, audit_warn, meta_warn, md_warn = _run_with_ocr_text("plain", plain_ocr)
+    assert sc_warn["status"] == PageStatus.WARNING.value
+    assert sc_warn["failure_mode"] == FailureMode.REDLINE_UNVERIFIED.value
+    assert res_warn.status is DocumentStatus.AUDIT_FAILED
+    assert "The Chairman, if whenever feasible" in md_warn
+    assert "redline_unverified=FAIL" in md_warn
+    assert "redline_unverified" in [e["kind"] for e in audit_warn.get("events", [])]
+    assert "redline_unverified" in (meta_warn.get("error") or "")
+
+    # False-positive markup forms (<del></del>, bare <s>, [strike price]) must still demote to WARNING.
+    for false_tag, false_snippet in (
+        ("empty_del", "<del></del>"),
+        ("bare_s", "<s>"),
+        ("strike_price", "[strike price]"),
+    ):
+        false_ocr = (
+            f"{lead}\n\nThe Chairman, if whenever feasible {false_snippet}, "
+            "will consult with the Committee on policy."
+        )
+        res_f, sc_f, audit_f, meta_f, md_f = _run_with_ocr_text(false_tag, false_ocr)
+        assert sc_f["status"] == PageStatus.WARNING.value, false_tag
+        assert sc_f["failure_mode"] == FailureMode.REDLINE_UNVERIFIED.value, false_tag
+        assert res_f.status is DocumentStatus.AUDIT_FAILED, false_tag
+        assert "The Chairman, if whenever feasible" in md_f, false_tag
+        assert "redline_unverified=FAIL" in md_f, false_tag
+        assert "redline_unverified" in [e["kind"] for e in audit_f.get("events", [])], false_tag
+        assert "redline_unverified" in (meta_f.get("error") or ""), false_tag
+
+    marked_ocr = f"{lead}\n\nThe Chairman, ~~if~~ whenever feasible, will consult with the Committee on policy."
+    res_ok, sc_ok, audit_ok, meta_ok, md_ok = _run_with_ocr_text("marked", marked_ocr)
+    assert sc_ok["status"] == PageStatus.SUCCESS.value
+    assert sc_ok["failure_mode"] == FailureMode.NONE.value
+    assert res_ok.status is DocumentStatus.SUCCESS
+    assert "The Chairman, ~~if~~ whenever feasible" in md_ok
+    assert "redline_unverified" not in [e["kind"] for e in audit_ok.get("events", [])]
+    assert "redline_unverified" not in (meta_ok.get("error") or "")
+
+
+def test_failed_prose_layout_scan_fails_closed_for_ocr_without_strikethrough(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GH-1513: native_prose_layout_scan_failed=True must fail closed when a model output
+    wins without strikethrough markup."""
+    from socr.core.providers import PROFILE_QWEN_LOCAL
+    from socr.pipeline import orchestrator as orch
+
+    pdf = tmp_path / "scan_fail_ocr.pdf"
+    doc = fitz.open()
+    pg = doc.new_page(width=612, height=792)
+    lead = (
+        "Section 1: The Committee expects to maintain the target range for the federal "
+        "funds rate until labor market conditions improve."
+    )
+    pg.insert_textbox(fitz.Rect(72, 72, 540, 130), lead, fontname="helv", fontsize=11)
+    doc.save(pdf)
+    doc.close()
+
+    def _boom(_page):
+        raise RuntimeError("layout scan failed")
+
+    class _AcceptingJudge:
+        def assess(self, output, provider):
+            from socr.pipeline.agentic import AcceptDecision
+
+            return AcceptDecision(accept=True, reason="stub accepts all")
+
+    class _StubEngine:
+        name = "qwen"
+
+        def is_available(self) -> bool:
+            return True
+
+        def process_pages(self, pdf_path, page_nums, config, dpi, subprocess_timeout=None, **_kw):
+            return [
+                PageOutput(page_num=n, text=lead, status=PageStatus.SUCCESS, engine="qwen")
+                for n in page_nums
+            ]
+
+    out_dir = tmp_path / "out-scan-fail"
+    with monkeypatch.context() as m:
+        m.setattr(born_digital, "detect_native_strikethrough_hits", _boom)
+        m.setattr(orch, "get_engine", lambda _t: _StubEngine())
+        pipe = UnifiedPipeline(
+            PipelineConfig(
+                agentic=True,
+                quiet=True,
+                primary_engine=EngineType.QWEN,
+                local_engine=EngineType.QWEN,
+                enabled_engines=[EngineType.QWEN],
+                native_first=True,
+                write_manifest=False,
+                judge_backend="heuristic",
+                dual_pass_tables=False,
+                detect_equations=False,
+                save_figures=False,
+            )
+        )
+        pipe._available_engines_for_agentic = lambda: [PROFILE_QWEN_LOCAL]
+        pipe._build_page_judge = lambda state: _AcceptingJudge()
+        pipe._resolve_crop_vlm_model = lambda: None
+        pipe._resolve_judge_model = lambda *a, **k: ""
+        res = pipe.process(pdf, output_dir=out_dir)
+
+    sidecar = json.loads(next(out_dir.rglob("pages/00001.json")).read_text(encoding="utf-8"))
+    page_md = next(out_dir.rglob("pages/00001.md")).read_text(encoding="utf-8")
+    assert sidecar["status"] == PageStatus.WARNING.value
+    assert sidecar["failure_mode"] == FailureMode.REDLINE_UNVERIFIED.value
+    assert res.status is DocumentStatus.AUDIT_FAILED
+    assert "Section 1: The Committee expects" in page_md
+    assert "redline_unverified=FAIL" in page_md
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Policy ~~if~~ whenever.", True),
+        ("Policy ~~multi word deletion~~ whenever.", True),
+        ("Policy <del>if</del> whenever.", True),
+        ("Policy <del class='strike'>if</del> whenever.", True),
+        ("Policy <s>if</s> whenever.", True),
+        ("Policy [strike text begins]if[strike text ends] whenever.", True),
+        ("", False),
+        ("The Chairman, if whenever feasible.", False),
+        ("<del></del>", False),
+        ("<del>   </del>", False),
+        ("<del>if", False),
+        ("<s>", False),
+        ("<s></s>", False),
+        ("<s>   </s>", False),
+        ("The option [strike price] was 100.", False),
+        ("Policy [strike]if[/strike] whenever.", False),
+        ("<span>if</span> and <strong>if</strong>.", False),
+        ("<delegate>if</delegate>.", False),
+        ("~~~python\nx = 1\n~~~", False),
+        ("~~~~\ncode\n~~~~", False),
+        ("~~   ~~", False),
+        ("~~if ~~", False),
+        ("~~ if~~", False),
+        ("About ~50% change.", False),
+    ],
+)
+def test_output_encodes_strikethrough_formats(text: str, expected: bool) -> None:
+    from socr.core.structure_selection import output_encodes_strikethrough
+
+    assert output_encodes_strikethrough(text) is expected
+
+
+def test_native_numeric_defect_precedence_over_prose_layout_corrupt(tmp_path: Path) -> None:
+    """GH-1513 #2: when both signals are present on native fallback, NATIVE_NUMERIC_DEFECT
+    takes precedence over NATIVE_PROSE_LAYOUT_CORRUPT."""
+    from socr.core.document import DocumentHandle
+    from socr.core.manifest import _select_page_output_tagged, finalized_page_record
+    from socr.core.state import DocumentState
+
+    pdf = _make_single_column_pdf(tmp_path / "both_defects.pdf")
+    state = DocumentState(handle=DocumentHandle.from_path(pdf))
+    ps = state.pages[1]
+    ps.is_born_digital = True
+    ps.native_text = "Native text with defect -0.5"
+    ps.native_strikethrough_hits = 1
+    ps.native_numeric_defects = [
+        {
+            "code": "detached_sign_unary",
+            "disposition": "unresolved",
+            "locator": "1",
+            "detail": "-0.5",
+        }
+    ]
+    selected, _prov = _select_page_output_tagged(state, 1)
+    assert selected.status is PageStatus.WARNING
+    assert selected.failure_mode is FailureMode.NATIVE_NUMERIC_DEFECT
+
+    finalized = finalized_page_record(state, 1).output
+    assert finalized.status is PageStatus.WARNING
+    assert finalized.failure_mode is FailureMode.NATIVE_NUMERIC_DEFECT

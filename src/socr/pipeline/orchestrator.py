@@ -6892,6 +6892,17 @@ class UnifiedPipeline(
             and any(c.check.value == "native_numeric_defect" for c in r.verdict.clauses)
         }
         native_numeric_retained_pages = sorted(numeric_records)
+        # #1513: model readings winning on a strikethrough page without encoding strikethrough.
+        redline_unverified_records = {
+            r.output.page_num: r
+            for r in pre_records
+            if r.verdict is not None
+            and any(
+                c.check is _Check.REDLINE_UNVERIFIED and c.result is _CheckResult.FAIL
+                for c in r.verdict.clauses
+            )
+        }
+        redline_unverified_pages = sorted(redline_unverified_records)
 
         # GH-994: same retained-native condition for a flattened table. The page ships its
         # native text WARNING, so the document must not report SUCCESS over it.
@@ -7091,6 +7102,7 @@ class UnifiedPipeline(
         pages_ok = pages_ok and not garbled_math_retained_pages
         pages_ok = pages_ok and not native_prose_layout_retained_pages
         pages_ok = pages_ok and not native_numeric_retained_pages
+        pages_ok = pages_ok and not redline_unverified_pages
         pages_ok = pages_ok and not flattened_table_pages
         pages_ok = pages_ok and not figure_unread_pages
         pages_ok = pages_ok and not text_coverage_pages
@@ -7440,6 +7452,7 @@ class UnifiedPipeline(
             or garbled_math_retained_pages
             or native_prose_layout_retained_pages
             or native_numeric_retained_pages
+            or redline_unverified_pages
             or flattened_table_pages
             or figure_unread_pages
             or text_coverage_pages
@@ -7737,6 +7750,28 @@ class UnifiedPipeline(
                         engine=numeric_records[n].output.engine,
                         detail=detail,
                         data=data,
+                    )
+                )
+            for n in redline_unverified_pages:
+                state.events.append(
+                    AuditEvent(
+                        page_num=n,
+                        kind="redline_unverified",
+                        engine=redline_unverified_records[n].output.engine,
+                        detail=(
+                            "the native text layer has vector strikethrough redlines and the "
+                            "model reading does not encode strikethrough markup; the reading "
+                            "ships WARNING (redline_unverified)"
+                        ),
+                        data={
+                            "strikethrough_hits": int(
+                                getattr(state.pages[n], "native_strikethrough_hits", 0) or 0
+                            ),
+                            "scan_failed": (
+                                getattr(state.pages[n], "native_prose_layout_scan_failed", False)
+                                is True
+                            ),
+                        },
                     )
                 )
             for n in flattened_table_pages:
@@ -8151,6 +8186,12 @@ class UnifiedPipeline(
                     console.print(
                         f"  [yellow]{len(native_numeric_retained_pages)} page(s) retained native text "
                         f"with unresolved numeric defects or a failed scan: {native_numeric_retained_pages}[/yellow]"
+                    )
+                if redline_unverified_pages:
+                    console.print(
+                        f"  [yellow]{len(redline_unverified_pages)} page(s) have native strikethrough "
+                        f"redlines missing from the model reading (shipped WARNING): "
+                        f"{redline_unverified_pages}[/yellow]"
                     )
                 if flattened_table_pages:
                     console.print(
@@ -8835,6 +8876,17 @@ class UnifiedPipeline(
                 final_result.error = f"{final_result.error}; {_control_note}"
             else:
                 final_result.error = _control_note
+        # #1513: native strikethrough redlines missing from model reading.
+        if redline_unverified_pages:
+            _redline_note = (
+                "native strikethrough redline markup missing from model reading on page(s) "
+                + ", ".join(str(n) for n in redline_unverified_pages)
+                + " (see redline_unverified in audit_log.json)"
+            )
+            if final_result.error:
+                final_result.error = f"{final_result.error}; {_redline_note}"
+            else:
+                final_result.error = _redline_note
 
         # Save markdown + metadata BEFORE the figure phase: the describe loop
         # makes long paid API calls, and any exception there used to lose the

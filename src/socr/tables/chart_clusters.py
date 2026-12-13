@@ -342,7 +342,8 @@ def _has_filled_rects_or_thick_strokes(page, bbox: tuple[float, float, float, fl
     hairline. Self-contained approximation of the extractor's data-marks
     signal (kept import-free to avoid cycles from figures/extractor.py
     ``_has_vector_data_marks``) — NOT a mirror: the semantics already differ
-    (any ``'f'``/``'fs'`` fill, any non-black colour, width > 1.0 plus at least
+    (any ``'f'``/``'fs'`` non-rule fill, any chromatic stroke colour --
+    neutral grey/black excluded per GH-1514 -- width > 1.0 plus at least
     one non-rule-shaped path item (with legacy rect fallback), vs. the
     extractor's coloured-fill-or-thick-stroke check with a neutral-colour
     carve-out). As of GH-150 A1, ``has_chart_marks`` additionally accepts
@@ -366,21 +367,24 @@ def _has_filled_rects_or_thick_strokes(page, bbox: tuple[float, float, float, fl
         # neutral/black hairline table rule or border corner joint (GH-1502).
         if d_type in ("f", "fs") and _has_non_rule_fill_mark(d, rect):
             return True
-        # Coloured stroke (non-black = chart line)
+        # Chromatic stroke (non-grey colour = chart line). Neutral grey
+        # strokes (grey-stroked table rules) must not qualify via colour
+        # alone; a grey thick 2D-extent mark still qualifies via the width
+        # branch below (GH-1514).
         color = d.get("color") or d.get("stroke_color")
-        if color and color != (0, 0, 0) and color != (0.0, 0.0, 0.0):
+        if _is_chromatic_fill(color):
             return True
-        # Thick stroke (> 1pt width) — unless it is rule-shaped.  GH-372: a
-        # booktabs table's own >1pt rules cleared this branch, reclassifying
-        # the whole table as a chart and starving the rowizer of every word in
-        # it (Cochrane–Piazzesi p18).  A rule-shaped stroke must not qualify
-        # the cluster by itself; a genuine chart still qualifies via fills,
-        # colour, or thick strokes with real two-dimensional extent.
+        # Thick stroke (> 1pt width) or non-black neutral grey stroke (GH-1514) —
+        # unless every path item is rule-shaped.  GH-372: a booktabs table's own
+        # >1pt rules cleared this branch, reclassifying the whole table as a chart.
+        # GH-1514: grey-stroked table rules are also rule-shaped and rejected here,
+        # while genuine 2D grey diagonal/curved hairline chart lines still qualify.
         # GH-377: evaluate geometry per item rather than on d["rect"] (the
         # union AABB of all items in the path) so multiple parallel rules
         # packed into a single get_drawings() path do not look like one fat mark.
         width = d.get("width", 0.0) or 0.0
-        if width > 1.0:
+        is_nonblack_stroke = bool(color and color != (0, 0, 0) and color != (0.0, 0.0, 0.0))
+        if width > 1.0 or is_nonblack_stroke:
             items = d.get("items")
             if not items:
                 span = max(rect.x1 - rect.x0, rect.y1 - rect.y0)

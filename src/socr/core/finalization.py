@@ -726,6 +726,7 @@ _VERDICT_DERIVED_MODES: frozenset[FailureMode] = frozenset(
         FailureMode.NUMBERS_DISAGREE_WITH_SECOND_READER,
         FailureMode.SECOND_READER_UNUSABLE,
         FailureMode.NATIVE_NUMERIC_DEFECT,
+        FailureMode.REDLINE_UNVERIFIED,
     }
 )
 

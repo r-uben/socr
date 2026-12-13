@@ -23,6 +23,7 @@ from socr.tables.reconstruct import (
 )
 
 BLACK = (0, 0, 0)
+GREY = (0.5, 0.5, 0.5)
 
 # Full-width rule geometry: x-span and the y positions of three booktabs-style
 # rules. 25pt apart keeps them within the 30pt cluster gap, and the merged
@@ -423,6 +424,175 @@ def test_gh1502_pipeline_ships_no_phantom_chart_region_on_filled_rule_table(
     pipe_b.process(pdf_bar, out_bar)
 
     doc_dir_b = out_bar / "greenbook_with_bar"
+    md_b = (doc_dir_b / "pages" / "00001.md").read_text(encoding="utf-8")
+    assert "![chart region" in md_b
+    audit_b = json.loads((doc_dir_b / "audit_log.json").read_text(encoding="utf-8"))
+    assert any(e.get("kind") == "chart_region_preserved" for e in audit_b.get("events", []))
+
+
+# ---------------------------------------------------------------------------
+# GH-1514: grey-stroked ``fs``/``s`` table rules must not trigger chart regions.
+#
+# #1512 stopped thin neutral ``f``/``fs`` fills from counting, but a grey
+# stroke still fell through to the non-black colour check and returned True
+# for any colour other than exact black. The stroke check is now
+# chroma-aware, so neutral grey strokes only qualify via the width branch
+# (thick 2D-extent marks still do) while chromatic strokes still qualify.
+# ---------------------------------------------------------------------------
+
+
+def _page_with_grey_stroked_table_rules(doc):
+    """Pure-table page whose rules are grey-stroked filled rectangles (``fs``).
+
+    Mirrors ``_page_with_filled_table_rules`` but each 0.8pt filled rule and
+    divider carries a neutral grey stroke, the GH-1514 shape: the black
+    fill alone is a thin neutral rule (rejected by GH-1502), so only the
+    grey stroke can fire the stroke-colour branch.
+    """
+    page = doc.new_page()
+    for y in (120.0, 145.0, 245.0):
+        page.draw_rect(fitz.Rect(90.0, y, 520.0, y + 0.8), color=GREY, fill=BLACK)
+    for x in (240.0, 320.0, 400.0):
+        page.draw_rect(fitz.Rect(x, 120.0, x + 0.7, 245.8), color=GREY, fill=BLACK)
+    rows = [
+        (137, "Indicator", "2005", "2006", "2007"),
+        (162, "Real GDP", "3.4", "2.8", "2.5"),
+        (182, "Core PCE", "2.1", "2.2", "2.0"),
+        (202, "Unemployment", "5.1", "4.6", "4.5"),
+        (222, "Payroll growth", "1.8", "1.5", "1.3"),
+        (240, "Industrial prod", "3.2", "2.9", "2.4"),
+    ]
+    for y, lbl, c1, c2, c3 in rows:
+        page.insert_text(fitz.Point(95, y), lbl)
+        page.insert_text(fitz.Point(260, y), c1)
+        page.insert_text(fitz.Point(340, y), c2)
+        page.insert_text(fitz.Point(420, y), c3)
+    page.insert_text(
+        fitz.Point(95, 290),
+        "Note: Percent change from previous period, seasonally adjusted annual rate.",
+    )
+    return page
+
+
+def test_gh1514_grey_stroked_fs_rules_do_not_make_chart_region() -> None:
+    """Grey-stroked ``fs`` thin rules must not become a chart region.
+
+    Fails on the pre-fix head: the stroke branch returned True for grey
+    (non-black), so chart_region_bboxes returned a region.
+    """
+    doc = fitz.open()
+    page = _page_with_grey_stroked_table_rules(doc)
+    assert chart_region_bboxes(page) == []
+    assert _has_filled_rects_or_thick_strokes(page, (90.0, 120.0, 520.0, 245.8)) is False
+    doc.close()
+
+
+def test_gh1514_grey_s_thin_rules_do_not_make_chart_region() -> None:
+    """Stroke-only grey thin rules (``s``) must not become a chart region."""
+    doc = fitz.open()
+    page = doc.new_page()
+    for y in (120.0, 145.0, 170.0, 195.0):
+        page.draw_line(fitz.Point(RULE_X0, y), fitz.Point(RULE_X1, y), color=GREY, width=0.8)
+    page.insert_text(fitz.Point(90, 137), "Indicator   2005   2006")
+    assert chart_region_bboxes(page) == []
+    assert _has_filled_rects_or_thick_strokes(page, (72.0, 120.0, 540.0, 195.0)) is False
+    doc.close()
+
+
+def test_gh1514_positive_controls_chromatic_and_grey_thick_2d_still_detected() -> None:
+    """Chromatic strokes and grey thick 2D marks must still qualify."""
+    # 1. Chromatic thin stroke-only line chart still qualifies via colour.
+    doc = fitz.open()
+    page = doc.new_page()
+    for y in (120.0, 145.0, 170.0, 195.0):
+        page.draw_line(
+            fitz.Point(RULE_X0, y),
+            fitz.Point(RULE_X1, y),
+            color=(0.2, 0.4, 0.8),
+            width=0.8,
+        )
+    assert chart_region_bboxes(page) != []
+    assert _has_filled_rects_or_thick_strokes(page, (72.0, 120.0, 540.0, 195.0)) is True
+    doc.close()
+
+    # 2. Chromatic-stroked ``fs`` thin rule (black fill) still qualifies.
+    doc = fitz.open()
+    page = doc.new_page()
+    for y in (120.0, 145.0, 170.0, 195.0):
+        page.draw_rect(fitz.Rect(90.0, y, 520.0, y + 0.8), color=(0.2, 0.4, 0.8), fill=BLACK)
+    assert chart_region_bboxes(page) != []
+    doc.close()
+
+    # 3. Grey thick 2D-extent diagonal still qualifies via the width branch.
+    doc = fitz.open()
+    page = doc.new_page()
+    page.draw_line(fitz.Point(100, 500), fitz.Point(400, 200), color=GREY, width=2.0)
+    assert chart_region_bboxes(page) != []
+    doc.close()
+
+
+def test_gh1514_pipeline_ships_no_phantom_chart_region_on_grey_stroked_rules(
+    tmp_path, monkeypatch
+) -> None:
+    """Shipping-boundary pin: ``process(native_only=True)`` on a grey-stroked
+    ``fs`` table emits NO ``![chart region`` link and NO
+    ``chart_region_preserved`` event; a paired page with a genuine bar emits both."""
+    import json
+
+    from socr.core.config import EngineType, PipelineConfig
+    from socr.pipeline.orchestrator import UnifiedPipeline
+
+    pdf_path = tmp_path / "grey_stroked_fs.pdf"
+    doc = fitz.open()
+    _page_with_grey_stroked_table_rules(doc)
+    doc.save(pdf_path)
+    doc.close()
+
+    out_dir = tmp_path / "out"
+    pipe = UnifiedPipeline(
+        PipelineConfig(
+            primary_engine=EngineType.QWEN,
+            local_engine=EngineType.QWEN,
+            enabled_engines=[EngineType.QWEN],
+            native_only=True,
+            quiet=True,
+            judge_backend="heuristic",
+        )
+    )
+    monkeypatch.setattr(pipe, "_available_engines_for_agentic", lambda: [])
+    monkeypatch.setattr(pipe, "_resolve_judge_model", lambda *a, **k: "")
+    pipe.process(pdf_path, out_dir)
+
+    doc_dir = out_dir / "grey_stroked_fs"
+    md = (doc_dir / "pages" / "00001.md").read_text(encoding="utf-8")
+    assert "![chart region" not in md
+    audit = json.loads((doc_dir / "audit_log.json").read_text(encoding="utf-8"))
+    assert not any(e.get("kind") == "chart_region_preserved" for e in audit.get("events", []))
+
+    # Paired positive control: same grey page + a genuine black bar emits both.
+    pdf_bar = tmp_path / "grey_stroked_fs_with_bar.pdf"
+    doc_b = fitz.open()
+    pg_b = _page_with_grey_stroked_table_rules(doc_b)
+    pg_b.draw_rect(fitz.Rect(140.0, 150.0, 155.0, 244.0), color=None, fill=BLACK)
+    doc_b.save(pdf_bar)
+    doc_b.close()
+
+    out_bar = tmp_path / "out_bar"
+    pipe_b = UnifiedPipeline(
+        PipelineConfig(
+            primary_engine=EngineType.QWEN,
+            local_engine=EngineType.QWEN,
+            enabled_engines=[EngineType.QWEN],
+            native_only=True,
+            quiet=True,
+            judge_backend="heuristic",
+        )
+    )
+    monkeypatch.setattr(pipe_b, "_available_engines_for_agentic", lambda: [])
+    monkeypatch.setattr(pipe_b, "_resolve_judge_model", lambda *a, **k: "")
+    pipe_b.process(pdf_bar, out_bar)
+
+    doc_dir_b = out_bar / "grey_stroked_fs_with_bar"
     md_b = (doc_dir_b / "pages" / "00001.md").read_text(encoding="utf-8")
     assert "![chart region" in md_b
     audit_b = json.loads((doc_dir_b / "audit_log.json").read_text(encoding="utf-8"))
