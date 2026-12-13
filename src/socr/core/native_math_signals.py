@@ -493,6 +493,31 @@ _MATH_ALNUM_FIRST = 0x1D400
 _MATH_ALNUM_LAST = 0x1D7FF
 
 
+#: #1517: TeX OMX Math-Extension fonts (CMEX, EUEX, TXEX, PXEX, FMX, LMMathExtension,
+#: MLMMathExtension). These fonts encode big operators (\int -> 'Z', \sum -> 'P',
+#: \prod -> 'Q'), wide accents (\widetilde -> 'e'), and big delimiters (\Big) -> '!',
+#: \big( -> '\x10'), NEVER literal ASCII letters, control bytes, or non-bracket symbols.
+_MATH_EXTENSION_FONT_RE = re.compile(
+    r"(?:^|[+\-_])(?:CMEX\d*|EUEX\d*|TXEX\d*|PXEX\d*|FMX\d*)|MathExtension",
+    re.IGNORECASE,
+)
+_MATH_EXTENSION_GARBLED_PUNCT = frozenset("!@#$%&*;:<>?`~\"'^")
+
+
+def _math_extension_garbled_count(text: str, font: str) -> int:
+    """Count OMX-garbled characters emitted by a TeX Math-Extension font (#1517)."""
+    if not text or not font or not _MATH_EXTENSION_FONT_RE.search(font):
+        return 0
+    return sum(
+        1
+        for ch in text
+        if ch.isascii()
+        and (
+            ch.isalnum() or ord(ch) < 0x20 or ord(ch) == 0x7F or ch in _MATH_EXTENSION_GARBLED_PUNCT
+        )
+    )
+
+
 @dataclass(frozen=True)
 class GarbledMathSignals:
     """#960: evidence that the native text layer garbled the page's mathematics.
@@ -513,6 +538,8 @@ class GarbledMathSignals:
     misdecoded_script_letters: int = 0
     #: Characters in spans whose font sets math but is not in ``_MATH_FONT_RE``.
     unlisted_math_font_chars: int = 0
+    #: #1517: OMX-garbled big operators/delimiters/accents from TeX Math-Extension fonts.
+    math_extension_garbled_chars: int = 0
 
     @property
     def fired(self) -> bool:
@@ -521,6 +548,7 @@ class GarbledMathSignals:
             or self.math_alphanumeric
             or self.misdecoded_script_letters
             or self.unlisted_math_font_chars
+            or self.math_extension_garbled_chars
         )
 
     def nonzero(self) -> dict[str, int]:
@@ -530,6 +558,7 @@ class GarbledMathSignals:
             "math_alphanumeric": self.math_alphanumeric,
             "misdecoded_script_letters": self.misdecoded_script_letters,
             "unlisted_math_font_chars": self.unlisted_math_font_chars,
+            "math_extension_garbled_chars": self.math_extension_garbled_chars,
         }
         return {k: v for k, v in counts.items() if v}
 

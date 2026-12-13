@@ -110,6 +110,8 @@ from socr.core.native_math_signals import (  # noqa: F401
     _MATH_ALNUM_LAST,
     _MATH_CORRUPTION_GLYPHS,
     _MATH_DELIMITER_MOJIBAKE_CHARS,
+    _MATH_EXTENSION_FONT_RE,
+    _MATH_EXTENSION_GARBLED_PUNCT,
     _MATH_FAMILY_FONT_RE,
     _MATH_FONT_RE,
     _MATH_FUNCTIONS,
@@ -141,6 +143,7 @@ from socr.core.native_math_signals import (  # noqa: F401
     _is_printed_fraction,
     _is_vowel_free,
     _line_glyph_count,
+    _math_extension_garbled_count,
     _math_private_use_count,
     _MathSignalsMixin,
     _operand_tokens,
@@ -792,23 +795,25 @@ def text_layer_trusted(text: str) -> bool:
     return detector._encoding_corruption_ratio(text) <= detector.MAX_ENCODING_CORRUPTION
 
 
-def _garbled_math_span_counts(page) -> tuple[int, int]:
-    """(math private-use glyphs, chars in an unlisted math font) on *page* (#960).
+def _garbled_math_span_counts(page) -> tuple[int, int, int]:
+    """(math private-use glyphs, chars in an unlisted math font, OMX math-extension
+    garbled chars) on *page* (#960, #1517).
 
-    Both need the span's font, so they share one span walk.
+    All three need the span's font, so they share one span walk.
     """
-    private_use = unlisted = 0
+    private_use = unlisted = math_ext = 0
     for span in iter_page_spans(page):
         font = span.get("font") or ""
         text = span.get("text") or ""
         if _MATH_FAMILY_FONT_RE.search(font) and not _MATH_FONT_RE.search(font):
             unlisted += len(text)
         private_use += _math_private_use_count(text, font)
-    return private_use, unlisted
+        math_ext += _math_extension_garbled_count(text, font)
+    return private_use, unlisted, math_ext
 
 
 def detect_garbled_math(page, text: str) -> GarbledMathSignals:
-    """Read the #960 signals for one page. ``text`` is the native text that would ship.
+    """Read the #960/#1517 signals for one page. ``text`` is the native text that would ship.
 
     Raises on an unreadable page; the caller treats that as a hit (fail closed).
     """
@@ -825,12 +830,13 @@ def detect_garbled_math(page, text: str) -> GarbledMathSignals:
             and unicodedata.name(ch, "").split(" ", 1)[0] in MISDECODED_MATH_SCRIPTS
         ):
             scripts += 1
-    private_use, unlisted = _garbled_math_span_counts(page)
+    private_use, unlisted, math_ext = _garbled_math_span_counts(page)
     return GarbledMathSignals(
         private_use=private_use,
         math_alphanumeric=malnum,
         misdecoded_script_letters=scripts,
         unlisted_math_font_chars=unlisted,
+        math_extension_garbled_chars=math_ext,
     )
 
 
