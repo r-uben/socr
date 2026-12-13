@@ -31,7 +31,7 @@ from socr.tables.header_attribution import (
     compare_header_structure,
     compare_single_table_header_structure,
 )
-from socr.tables.second_reader import Agreement, compare_readings
+from socr.tables.second_reader import Agreement, compare_readings, row_numbers
 
 #: Subdirectory names searched under ``--readings-dir`` for independent readers.
 READER_SUBDIRS: dict[str, str] = {
@@ -389,17 +389,32 @@ def _extract_raw_table_blocks(raw_text: str) -> list[str] | None:
     return [cleaned[s:e].strip() for s, e in spans if cleaned[s:e].strip()]
 
 
+def _has_numeric_tokens(norm: str) -> bool:
+    """True when *norm* carries numeric tokens under the row rule ``_bi_agree`` relies on.
+
+    ``second_reader`` rows without numbers take no part in agreement, so a
+    numberless table (e.g. a chart legend) is already invisible at the reading
+    level. Reusing this predicate lets such a ship-side table go unmatched
+    while numbered real tables still reject on split-vs-merged extras.
+    """
+    return bool(row_numbers(norm))
+
+
 def _derive_matched_table_pairs(
     ship_raw: str,
     partner_raw: str,
 ) -> tuple[tuple[str, str], ...] | None:
-    """Pair every non-empty table in *ship_raw* monotonically 1-to-1 with *partner_raw*.
+    """Pair every numbered non-empty table in *ship_raw* monotonically 1-to-1 with *partner_raw*.
 
-    Allows unmatched extra chart tables on the partner side ONLY, and enforces
-    strictly increasing partner indices (no crossing pairs). Returns ``None`` when
-    both sides have a single table (handled directly by ``compare_header_structure``)
-    or when any non-empty ship-side table lacks a monotonic partner match (e.g.
-    split-vs-merged tables ``[A, B1, B2]`` vs ``[A, B]``).
+    Allows unmatched extra tables on the partner side and unmatched numberless
+    ship tables (chart legends: invisible to ``_bi_agree``'s row rule), and
+    enforces strictly increasing partner indices (no crossing pairs). A ship
+    table is rejected when it matches zero partner tables, and also when it
+    matches more than one (a chart with duplicate values can otherwise consume
+    the real table's match). Returns ``None`` when both sides have a single
+    table (handled directly by ``compare_header_structure``) or when any
+    numbered ship-side table lacks an unambiguous monotonic partner match
+    (e.g. split-vs-merged tables ``[A, B1, B2]`` vs ``[A, B]``).
     """
     ship_tables = _extract_raw_table_blocks(ship_raw)
     partner_tables = _extract_raw_table_blocks(partner_raw)
@@ -415,16 +430,16 @@ def _derive_matched_table_pairs(
     for s_raw, s_norm in zip(ship_tables, ship_norms, strict=True):
         if not s_norm.strip():
             continue
-        matched_idx: int | None = None
-        for j in range(next_partner, len(partner_tables)):
-            p_norm = partner_norms[j]
-            if not p_norm.strip():
-                continue
-            if _bi_agree(s_norm, p_norm):
-                matched_idx = j
-                break
-        if matched_idx is None:
+        if not _has_numeric_tokens(s_norm):
+            continue
+        matches = [
+            j
+            for j in range(next_partner, len(partner_tables))
+            if partner_norms[j].strip() and _bi_agree(s_norm, partner_norms[j])
+        ]
+        if len(matches) != 1:
             return None
+        matched_idx = matches[0]
         pairs.append((s_raw, partner_tables[matched_idx]))
         next_partner = matched_idx + 1
     return tuple(pairs) if pairs else None
@@ -451,6 +466,118 @@ def _header_attribution_reason(
     verdict = compare_header_structure(ship_raw, partner_raw)
     if verdict.outcome is AttributionOutcome.CONTRADICT:
         return verdict.reason
+    return None
+
+
+#: Raw numeric literals (sign kept) as printed in a cell or prose run.
+_DECIMAL_TOKEN_RE = re.compile(r"[-+~]?(?:\d+(?:[.,]\d+)*|\.\d+)")
+#: A clean US thousands-and-decimal value, e.g. ``1,234.56``.
+_US_FORMAT_RE = re.compile(r"^\d{1,3}(?:,\d{3})+\.\d+$")
+#: Exactly one separator plus exactly three trailing digits (``d,ddd``): readable
+#: as thousands (``9,399`` = 9399) or as a decimal (``9,399`` = 9.399).
+_SINGLE_COMMA_RE = re.compile(r"^\d+,\d{3}$")
+#: Valid thousands grouping with two or more comma groups (``1,234,567``).
+_MULTI_COMMA_RE = re.compile(r"^\d{1,3}(?:,\d{3}){2,}$")
+
+
+def _classify_separator_tokens(values: list[str]) -> tuple[set[str], set[str], set[str]]:
+    """Bucket raw number tokens into ``(dot_decimals, comma_ambiguous, malformed_comma)``.
+
+    Thousands-grouped integers (``1,234,567``) and clean US values
+    (``1,234.56``) are unambiguous and ignored by every bucket.
+    """
+    dot: set[str] = set()
+    comma: set[str] = set()
+    malformed: set[str] = set()
+    for raw in values:
+        core = raw.strip("()$% ") if raw else ""
+        if core.startswith(("+", "-", "~")):
+            core = core[1:]
+        if not core or not any(c.isdigit() for c in core):
+            continue
+        if _US_FORMAT_RE.match(core):
+            dot.add(core)
+            continue
+        if "." in core and "," in core:
+            continue
+        if "." in core:
+            if re.fullmatch(r"\d+\.\d+", core):
+                dot.add(core)
+            continue
+        if "," in core:
+            if _SINGLE_COMMA_RE.match(core):
+                comma.add(core)
+            elif _MULTI_COMMA_RE.match(core):
+                continue
+            else:
+                malformed.add(core)
+    return dot, comma, malformed
+
+
+def _decimal_separator_reason(ship_norm: str, *, existing_norm: str = "") -> str | None:
+    """Return a reason when *ship_norm* carries separator-ambiguous numbers that a
+    two-reader agreement alone cannot settle (GH-1445).
+
+    Fires when a table column mixes ``.`` decimals (``8.712``) with ``d,ddd``
+    tokens (``9,399``) in mirror shape at comparable scale (same integer and
+    fractional digit counts), when any token has a malformed thousands group
+    (``12,34``), or when *existing_norm* carries the same digits with the
+    opposite separator (``9.399`` vs ``9,399``). Clean thousands-only columns
+    (``1,234`` with no ``.ddd`` peers) never fire.
+    """
+    ship_raw_tokens = _DECIMAL_TOKEN_RE.findall(ship_norm or "")
+    existing_raw_tokens = _DECIMAL_TOKEN_RE.findall(existing_norm or "")
+
+    def _core(raw: str) -> str:
+        core = raw.strip("()$% ")
+        if core.startswith(("+", "-", "~")):
+            core = core[1:]
+        return core
+
+    for block in extract_markdown_table_blocks(ship_norm or ""):
+        grids: list[list[str]] = []
+        for line in block.splitlines():
+            cells = _split_md_cells(line)
+            if cells is None or _is_md_separator_row(cells):
+                continue
+            grids.append(cells)
+        width = max((len(row) for row in grids), default=0)
+        for col in range(1, width):
+            column_values = [row[col] if col < len(row) else "" for row in grids]
+            tokens = [tok for cell in column_values for tok in _DECIMAL_TOKEN_RE.findall(cell)]
+            dot, comma, malformed = _classify_separator_tokens(tokens)
+            if malformed:
+                return (
+                    f"malformed thousands group in separator-ambiguous number(s) "
+                    f"{sorted(malformed)[0]!r} (column {col + 1}): two readers agreeing "
+                    f"on the separator cannot be trusted without a third reader"
+                )
+            if dot and comma:
+                dot_scales = {
+                    (len(value.split(".", 1)[0]), len(value.split(".", 1)[1])) for value in dot
+                }
+                comma_scales = {
+                    (len(value.split(",", 1)[0]), len(value.split(",", 1)[1])) for value in comma
+                }
+                if dot_scales & comma_scales:
+                    return (
+                        f"column {col + 1} mixes '.' decimals ({sorted(dot)[0]!r}) with "
+                        f"'d,ddd' tokens ({sorted(comma)[0]!r}) at comparable scale: "
+                        f"two readers agreeing on the separator cannot be trusted "
+                        f"without a third reader"
+                    )
+
+    _ship_dot, ship_comma, _ship_bad = _classify_separator_tokens(ship_raw_tokens)
+    _ex_dot, _ex_comma, _ex_bad = _classify_separator_tokens(existing_raw_tokens)
+    existing_cores = {_core(tok) for tok in existing_raw_tokens}
+    for token in sorted(ship_comma):
+        dotted = token.replace(",", ".")
+        if dotted in existing_cores and token not in existing_cores:
+            return (
+                f"existing/native reading carries {dotted!r} but the agreeing pair "
+                f"writes {token!r}: the only difference is '.' vs ',' and two readers "
+                f"cannot settle it without a third reader"
+            )
     return None
 
 
@@ -482,10 +609,13 @@ def _find_dissenting_readers(
 
     dissents: list[dict[str, Any]] = []
     dissent_norms: list[tuple[str, str]] = []
+    third_agrees = False
     for key, cand_norm, cand_model in sorted(candidates, key=lambda item: item[0]):
         fwd = compare_readings(ship_norm, cand_norm, chart_picture=False)
         bwd = compare_readings(cand_norm, ship_norm, chart_picture=False)
         if fwd.outcome is Agreement.AGREE and bwd.outcome is Agreement.AGREE:
+            if key != "existing":
+                third_agrees = True
             continue
         if Agreement.DISAGREE in (fwd.outcome, bwd.outcome):
             outcome = Agreement.DISAGREE.value
@@ -542,6 +672,18 @@ def _find_dissenting_readers(
                 "reason": header_attribution_reason,
             }
         )
+    if not third_agrees:
+        separator_reason = _decimal_separator_reason(ship_norm, existing_norm=existing_norm)
+        if separator_reason:
+            dissents.append(
+                {
+                    "reader": "decimal_separator_guard",
+                    "model": "deterministic",
+                    "outcome": Agreement.UNKNOWN.value,
+                    "diff_count": 0,
+                    "reason": separator_reason,
+                }
+            )
     dissents.sort(key=lambda item: str(item["reader"]))
     return False, tuple(dissents)
 
