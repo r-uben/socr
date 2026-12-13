@@ -13,8 +13,10 @@ from socr.core.table_counts import carries_withheld_marker
 from socr.core.tables_trust import NON_RESOLVABLE_DISTRUST_KINDS
 from socr.refinalize import read_json as _read_json
 from socr.refinalize.table_preservation import (
+    _FURNITURE_BLOCK_RE,
     _clean_reading_for_ship,
     _corroborates_non_table_content,
+    _find_table_spans,
     _splice_tables_into_existing,
     _strip_table_marks_from_existing,
 )
@@ -22,6 +24,7 @@ from socr.tables.crop_ocr import (
     extract_markdown_table_blocks,
     has_unclosed_markup,
     normalize_html_table_for_comparison,
+    unfenced_if_closed,
 )
 from socr.tables.header_attribution import (
     AttributionOutcome,
@@ -370,6 +373,63 @@ def _has_competing_independent_pair(dissent_norms: list[tuple[str, str]]) -> boo
     return False
 
 
+def _extract_raw_table_blocks(raw_text: str) -> list[str] | None:
+    """Extract raw HTML ``<table>`` and Markdown pipe-table blocks outside page furniture.
+
+    Returns ``None`` on empty or truncated/unclosed markup so header attribution fails
+    closed to ``compare_header_structure``'s ``UNVERIFIABLE`` handling.
+    """
+    if not (raw_text or "").strip() or has_unclosed_markup(raw_text):
+        return None
+    unfenced, open_fence = unfenced_if_closed(raw_text)
+    if open_fence:
+        return None
+    cleaned = _FURNITURE_BLOCK_RE.sub("\n", unfenced)
+    spans = _find_table_spans(cleaned)
+    return [cleaned[s:e].strip() for s, e in spans if cleaned[s:e].strip()]
+
+
+def _derive_matched_table_pairs(
+    ship_raw: str,
+    partner_raw: str,
+) -> tuple[tuple[str, str], ...] | None:
+    """Pair every non-empty table in *ship_raw* monotonically 1-to-1 with *partner_raw*.
+
+    Allows unmatched extra chart tables on the partner side ONLY, and enforces
+    strictly increasing partner indices (no crossing pairs). Returns ``None`` when
+    both sides have a single table (handled directly by ``compare_header_structure``)
+    or when any non-empty ship-side table lacks a monotonic partner match (e.g.
+    split-vs-merged tables ``[A, B1, B2]`` vs ``[A, B]``).
+    """
+    ship_tables = _extract_raw_table_blocks(ship_raw)
+    partner_tables = _extract_raw_table_blocks(partner_raw)
+    if not ship_tables or not partner_tables:
+        return None
+    if len(ship_tables) == 1 and len(partner_tables) == 1:
+        return None
+
+    ship_norms = [normalize_html_table_for_comparison(tbl) for tbl in ship_tables]
+    partner_norms = [normalize_html_table_for_comparison(tbl) for tbl in partner_tables]
+    next_partner = 0
+    pairs: list[tuple[str, str]] = []
+    for s_raw, s_norm in zip(ship_tables, ship_norms, strict=True):
+        if not s_norm.strip():
+            continue
+        matched_idx: int | None = None
+        for j in range(next_partner, len(partner_tables)):
+            p_norm = partner_norms[j]
+            if not p_norm.strip():
+                continue
+            if _bi_agree(s_norm, p_norm):
+                matched_idx = j
+                break
+        if matched_idx is None:
+            return None
+        pairs.append((s_raw, partner_tables[matched_idx]))
+        next_partner = matched_idx + 1
+    return tuple(pairs) if pairs else None
+
+
 def _header_attribution_reason(
     ship_raw: str,
     partner_raw: str,
@@ -595,6 +655,7 @@ def verify_page_from_readings(
         ship_model = ma if ship_key == key_a else mb
         partner_model = mb if ship_key == key_a else ma
         cleaned = _clean_reading_for_ship(raw_ship)
+        matched_table_pairs = _derive_matched_table_pairs(raw_ship, raw_partner)
         contested, dissents = _find_dissenting_readers(
             ship_norm,
             loaded,
@@ -605,6 +666,7 @@ def verify_page_from_readings(
             min_tables=min_tables,
             ship_raw=raw_ship,
             partner_raw=raw_partner,
+            matched_table_pairs=matched_table_pairs,
         )
         if contested:
             return None
@@ -652,6 +714,7 @@ def verify_page_from_readings(
         if not _bi_agree(nk, existing_norm):
             return None
         stripped_existing = _strip_table_marks_from_existing(old_text, page_num)
+        matched_table_pairs = _derive_matched_table_pairs(stripped_existing, raw_rk)
         contested, dissents = _find_dissenting_readers(
             existing_norm,
             loaded,
@@ -660,6 +723,7 @@ def verify_page_from_readings(
             min_tables=min_tables,
             ship_raw=stripped_existing,
             partner_raw=raw_rk,
+            matched_table_pairs=matched_table_pairs,
         )
         if contested:
             return None

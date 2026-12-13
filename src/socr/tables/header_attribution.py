@@ -146,8 +146,8 @@ _FENCE_RE = re.compile(r"^\s*```[A-Za-z0-9_-]*\s*$")
 _FURNITURE_BLOCK_RE = re.compile(
     r"<(page_header|page_footer|page_number|watermark)>(.*?)</\1>", re.S | re.I
 )
-_FURNITURE_OPEN_RE = re.compile(r"<(?:page_header|page_footer)>", re.I)
-_FURNITURE_CLOSE_RE = re.compile(r"</(?:page_header|page_footer)>", re.I)
+_FURNITURE_OPEN_RE = re.compile(r"<(?:page_header|page_footer|page_number|watermark)>", re.I)
+_FURNITURE_CLOSE_RE = re.compile(r"</(?:page_header|page_footer|page_number|watermark)>", re.I)
 _TABLE_HTML_RE = re.compile(r"<table\b[^>]*>.*?</table>", re.S | re.I)
 _TABLE_OPEN_RE = re.compile(r"<table[\s>]", re.I)
 _TABLE_CLOSE_RE = re.compile(r"</table>", re.I)
@@ -192,6 +192,11 @@ _DECIMAL_RE = re.compile(r"\d+\.\d+|\.\d+|\d+\s*/\s*\d+")
 _SIGN_BEFORE_DIGIT_RE = re.compile(r"[-~\u2010\u2011\u2012\u2013\u2014\u2212]\s*\.?\d")
 _STANDALONE_YEAR_RE = re.compile(r"^(?:1[89]\d{2}|20\d{2})$")
 _LETTERS_RE = re.compile(r"[A-Za-z]{2,}")
+#: Single-underscore ``_italic_`` emphasis. Delimiters must sit off word
+#: characters so intra-word underscores in identifiers (``snake_case``)
+#: are never mistaken for emphasis. The inner group is lazy-optional so the
+#: engine tries the shortest emphasis first instead of spanning two spans.
+_MD_ITALIC_RE = re.compile(r"(?<!\w)_(\S(?:[\s\S]*?\S)??)_(?!\w)")
 
 _LATEX_GREEK = {
     r"\alpha": "α",
@@ -298,6 +303,7 @@ def _header_key(text: str) -> str:
     s = _WRAP_SEP_RE.sub(r"\1", s)
     s = s.replace("^", "")
     s = s.replace("*", "").replace("`", "").replace("__", "")
+    s = _MD_ITALIC_RE.sub(r"\1", s)
     s = _BANNER_LEAD_RE.sub("", s)
     s = _BANNER_TRAIL_RE.sub("", s)
     return " ".join(s.split())
@@ -446,13 +452,53 @@ def _is_pure_header_row(cells: list[str] | tuple[str, ...]) -> bool:
     return all(_cell_is_header_cell(cell) for cell in cells[1:])
 
 
+def _cell_has_standalone_year(cell: str) -> bool:
+    text = (cell or "").strip()
+    if not text:
+        return False
+    without_periods = _PERIOD_TOKEN_RE.sub(" ", text)
+    return any(_STANDALONE_YEAR_RE.match(tok) for tok in re.findall(r"\d+", without_periods) if tok)
+
+
+def _is_td_subheader_row(cells: list[str] | tuple[str, ...]) -> bool:
+    # A ``<td>`` row may continue a ``<th>`` header stack only when it is a
+    # pure non-numeric/period-label subheader. Any numeric data value —
+    # a decimal/signed cell (already non-header) or a year value (header-like
+    # by content alone) — makes the row data, not a subheader tier.
+    if len(cells) < 2:
+        return False
+    if not any((cell or "").strip() for cell in cells[1:]):
+        return False
+    if not _is_pure_header_row(cells):
+        return False
+    return not any(_cell_has_standalone_year(cell) for cell in cells[1:])
+
+
 def _header_indices(
     grid: list[list[str]],
     *,
     semantic: list[bool] | None = None,
 ) -> tuple[int, ...]:
     out: list[int] = []
+    # HTML semantics cap the content heuristic, but readers often emit the
+    # period subheader tier (Q1, Q2, May, June) as ``<td>`` under a ``<th>``
+    # super-header. Allow a pure non-numeric/period-label ``<td>`` row to
+    # continue the stack; stop on the first ``<td>`` row with a numeric data
+    # value (decimal/signed or year-valued). Markup-free ``<td>``-only tables
+    # keep the content heuristic.
+    has_semantic_header = semantic is not None and any(semantic)
     for idx in range(min(len(grid), _MAX_HEADER_TIERS)):
+        if (
+            has_semantic_header
+            and semantic is not None
+            and idx < len(semantic)
+            and not semantic[idx]
+        ):
+            row = grid[idx]
+            if not out or not _is_td_subheader_row(row):
+                break
+            out.append(idx)
+            continue
         row = grid[idx]
         if not _is_pure_header_row(row):
             break

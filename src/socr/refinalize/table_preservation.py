@@ -42,7 +42,7 @@ _FURNITURE_TAG_RE = re.compile(
     re.IGNORECASE,
 )
 _SIDEBAR_MARKUP_RUN_RE = re.compile(
-    r"(?:[ \t]*(?:<!--\s*Sidebar\s*-->|</?div\b[^<>]*>)[ \t]*)+",
+    r"(?:[ \t]*(?:<!--\s*Sidebar\s*-->|</?div(?=[\s>/])(?:\"[^\"<]*\"|'[^'<]*'|[^'\"<>])*>)[ \t]*)+",
     re.IGNORECASE,
 )
 

@@ -67,6 +67,7 @@ from socr.core.verdict import PageVerdict, VerdictClause, published_audit_passed
 from socr.refinalize import read_json, recount_tables, write_json, write_text
 from socr.refinalize.assets import _FAILED_TABLE_IMG_RE, _IMAGE_REF_RE, _normalize_body_image_links
 from socr.refinalize.assets import _normalize_figure_target as _normalize_asset_target
+from socr.refinalize.table_readers import _table_header_alignment_reason
 from socr.refinalize.tables import (
     _FURNITURE_EDGE_LINE_COUNT,
     _MATH_BLOCK_RE,
@@ -409,8 +410,9 @@ def verify_ncfail_page(
     """Verify two independent vision readings (``ocria`` + ``lighton``) for a full page.
 
     Returns the verified replacement payload dict, or ``None`` (fail closed) on any missing
-    reading, model-family collision, table-count mismatch, table cell disagreement, shared
-    omission relative to *old_text*, prose number mismatch, or low prose overlap.
+    reading, model-family collision, table-count mismatch, table cell disagreement,
+    misaligned spanning year header, shared omission relative to *old_text*, prose number
+    mismatch, or low prose overlap.
     """
     rec_o = _load_reader_json(readings_dir, "ocria", doc_name, page_num, rel_doc=rel_doc)
     rec_l = _load_reader_json(readings_dir, "lighton", doc_name, page_num, rel_doc=rel_doc)
@@ -429,6 +431,10 @@ def verify_ncfail_page(
         return None
     has_tables = nt_o > 0
     if has_tables and not _bi_agree(norm_o, norm_l):
+        return None
+    if has_tables and (
+        _table_header_alignment_reason(norm_o) or _table_header_alignment_reason(norm_l)
+    ):
         return None
 
     body_o = _strip_synthetic_vlm_images(_clean_reading_for_ship(raw_o)).strip()

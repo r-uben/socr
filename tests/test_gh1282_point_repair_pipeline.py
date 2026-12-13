@@ -357,7 +357,7 @@ def test_a_suspect_prior_ocr_layer_gets_no_repair_and_no_event(tmp_path, rotatio
 
     with (
         patch.object(state_mod, "layer_is_admissible_evidence", lambda ps: False),
-        patch("socr.pipeline.orchestrator.layer_is_admissible_evidence", lambda ps: False),
+        patch("socr.pipeline.page_ledger.layer_is_admissible_evidence", lambda ps: False),
     ):
         _, _, _, out, _ = _run(
             tmp_path, SLIPPED, rotation, check_runs=True, out_name="out", native=NATIVE

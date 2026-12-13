@@ -2164,7 +2164,7 @@ def _select_page_output_tagged(
                         missing_strikethrough_redline_suspect(p, grid_winner)
                         and grid_winner.status is PageStatus.SUCCESS
                     ):
-                        return replace(
+                        grid_winner = replace(
                             grid_winner,
                             status=PageStatus.WARNING,
                             failure_mode=(
@@ -2172,7 +2172,7 @@ def _select_page_output_tagged(
                                 if grid_winner.failure_mode is FailureMode.NONE
                                 else grid_winner.failure_mode
                             ),
-                        ), SelectionProvenance.STRUCTURE_CLASS_GRID_PASSING
+                        )
                     return grid_winner, SelectionProvenance.STRUCTURE_CLASS_GRID_PASSING
                 kept_text = grid_winner.text
                 note = kept_table_flag_note(state, page_num, kept_text)

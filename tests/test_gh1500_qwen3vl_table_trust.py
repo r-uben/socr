@@ -5,6 +5,13 @@ Regression fixture: ``fed-meetings-2002-08-13-greenbook-part2`` p. 64
 swapped ``Assets June`` and ``July^e`` column headers while emitting identical
 numeric cells and previously shipped as clean ``SUCCESS``.
 
+#1506 item 2: the main-pipeline guard in ``core/finalization.py`` is
+defence-in-depth only. Production records ``engine="qwen"`` with
+``provider_id`` ``"qwen-local-instruct"``/``"qwen-cloud"``, so these tests
+use synthetic ``engine="qwen3vl"`` and are not coverage for shipped ``qwen``
+pages. Live shipped coverage for qwen winners is the refinalize
+``winner_source == "qwen3vl"`` path (``tests/test_refinalize_tables.py``).
+
 Hermetic: uses ``finalized_page_records`` / ``_select_and_finalize_page``,
 ``build_tables_trust``, ``UnifiedPipeline._phase_assemble``, and
 ``UnifiedPipeline._restore_terminal_page_state`` without ollama or network calls.
@@ -245,7 +252,9 @@ def test_clean_controls_non_qwen3vl_and_prose_only_stay_success(tmp_path: Path) 
     assert not any(ev.kind == QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND for ev in state_prose.events)
     assert build_tables_trust("doc.pdf", state_prose.events).untrusted_pages == []
 
-    # Control 3: engine="qwen" does NOT trip the standalone qwen3vl guard.
+    # Control 3 (#1506 item 2): production shape engine="qwen" does NOT trip
+    # the defence-in-depth guard. This documents the dead lane, it is not
+    # desired coverage for qwen pages. See test_dead_guard... below.
     (tmp_path / "qwen").mkdir(parents=True, exist_ok=True)
     state_qwen = _state_with_output(
         tmp_path / "qwen",
@@ -255,6 +264,31 @@ def test_clean_controls_non_qwen3vl_and_prose_only_stay_success(tmp_path: Path) 
     )
     _select_and_finalize_page(state_qwen, 1)
     assert not any(ev.kind == QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND for ev in state_qwen.events)
+
+
+def test_dead_guard_defence_in_depth_production_shape_misses_synthetic_hits() -> None:
+    """#1506 item 2 pin: production ``engine="qwen"`` shapes miss while synthetic
+    ``engine="qwen3vl"`` hits. Changing the guard to match production must
+    update this test explicitly."""
+    from socr.core.finalization import _is_standalone_qwen3vl_lane
+
+    def _out(engine: str, provider_id: str = "", provider_model: str = "") -> PageOutput:
+        return PageOutput(
+            page_num=1,
+            text=P64_SWAPPED_TABLE,
+            status=PageStatus.SUCCESS,
+            engine=engine,
+            provider_id=provider_id,
+            provider_model=provider_model,
+        )
+
+    assert not _is_standalone_qwen3vl_lane(
+        _out("qwen", "qwen-local-instruct", "qwen3-vl:30b-a3b-instruct")
+    )
+    assert not _is_standalone_qwen3vl_lane(_out("qwen", "qwen-cloud", "qwen3.5:cloud"))
+    assert not _is_standalone_qwen3vl_lane(_out("qwen"))
+    assert _is_standalone_qwen3vl_lane(_out("qwen3vl"))
+    assert _is_standalone_qwen3vl_lane(_out("", "qwen3vl"))
 
 
 def test_value_only_two_reader_verification_never_clears_qwen3vl_header_guard(

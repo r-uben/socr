@@ -240,12 +240,17 @@ def _write_audit_and_trust(
         else {"pdf_filename": pdf_filename, "event_count": 0, "counts": {}, "events": []}
     )
     events: list[dict[str, Any]] = list(old_audit.get("events") or [])
-    already_present_pages = {
-        int(e.get("page_num") or 0)
-        for e in events
-        if e.get("kind") == TABLE_TWO_READER_VERIFIED_KIND
-    }
-    to_append = [e for e in verified_events if int(e["page_num"]) not in already_present_pages]
+    # #1506: dedupe by (page_num, kind), not by page alone. Filtering every
+    # incoming event by page dropped the qwen3vl distrust event whenever a
+    # verified event for that page was already in audit_log.json.
+    already_present = {(int(e.get("page_num") or 0), str(e.get("kind") or "")) for e in events}
+    to_append: list[dict[str, Any]] = []
+    seen = set(already_present)
+    for e in verified_events:
+        key = (int(e.get("page_num") or 0), str(e.get("kind") or ""))
+        if key not in seen:
+            seen.add(key)
+            to_append.append(e)
     if to_append:
         events.extend(to_append)
     counts: dict[str, int] = {}
@@ -345,12 +350,22 @@ def _sync_document_metadata(
 
 
 def _sidecar_verified_events(sidecar_paths: list[Path]) -> list[dict]:
-    """Collect any ``table_two_reader_verified`` events already committed in sidecars."""
+    """Collect ``table_two_reader_verified`` + qwen distrust events committed in sidecars.
+
+    Crash recovery reconciles audit_log from sidecars that were committed
+    before the audit write, so the qwen distrust event must be recovered
+    alongside the verified event (#1506).
+    """
+    from socr.core.audit_kinds import QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND
+
     found: list[dict] = []
     for sc_path in sidecar_paths:
         sc = _read_json(sc_path)
         for ev in sc.get("audit_events") or []:
-            if ev.get("kind") == TABLE_TWO_READER_VERIFIED_KIND:
+            if ev.get("kind") in (
+                TABLE_TWO_READER_VERIFIED_KIND,
+                QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND,
+            ):
                 found.append(ev)
     return found
 

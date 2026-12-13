@@ -182,7 +182,6 @@ from socr.pipeline.agentic import (
     is_failed_candidate,
     _promotion_inner_judge,
     settle_scanned_table_decision,
-    rejudge_candidate,
     route_page,
 )
 from socr.core.ollama_utils import DEFAULT_OLLAMA_HOST, probe_model_generation

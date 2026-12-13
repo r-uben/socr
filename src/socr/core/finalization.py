@@ -157,7 +157,16 @@ QWEN3VL_TABLE_HEADER_UNVERIFIED_DETAIL = (
 
 
 def _is_standalone_qwen3vl_lane(output: PageOutput) -> bool:
-    """True when *output* came from the standalone ``qwen3vl`` table lane."""
+    """True when *output* came from the standalone ``qwen3vl`` table lane.
+
+    Defence-in-depth (#1506 item 2): production records ``engine="qwen"``
+    (``EngineType.QWEN``) with ``provider_id`` ``"qwen-local-instruct"`` or
+    ``"qwen-cloud"`` and ``provider_model`` ``"qwen3-vl:30b-a3b-instruct"``,
+    so no current production page matches here. The predicate only fires for
+    callers that record ``engine``/``provider_id`` as ``"qwen3vl[:...]"``.
+    It is not coverage for shipped ``qwen`` table pages; live shipped coverage
+    for qwen winners is the refinalize ``winner_source == "qwen3vl"`` path.
+    """
     engine = _base_engine_name((getattr(output, "engine", "") or "").strip().lower())
     provider_id = (getattr(output, "provider_id", "") or "").strip().lower()
     return (
@@ -278,6 +287,11 @@ def _apply_qwen3vl_table_header_guard(
     while downgrading clean ``SUCCESS`` to ``WARNING`` (``audit_passed=False``,
     ``FailureMode.TABLE_UNVERIFIED`` when unset) and emitting
     ``QWEN3VL_TABLE_HEADER_UNVERIFIED_KIND``.
+
+    Defence-in-depth (#1506 item 2): on current production (``engine="qwen"``)
+    this guard never fires, so its tests use synthetic ``engine="qwen3vl"``
+    and must not be counted as coverage for ``qwen`` pages. See
+    ``_is_standalone_qwen3vl_lane``.
     """
     if not _is_standalone_qwen3vl_lane(output):
         return output

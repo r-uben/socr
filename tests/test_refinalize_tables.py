@@ -4012,3 +4012,152 @@ def test_header_attribution_guard_shipping_boundaries_and_controls(tmp_path: Pat
     )
     assert contested_bad is False
     assert [d["reader"] for d in dissents_bad] == ["header_attribution_guard"]
+
+
+def test_header_attribution_guard_existing_reader_tiers(tmp_path: Path) -> None:
+    """GH-1523: pin ``header_attribution_guard`` on ``existing+<reader>`` tiers
+    (``_try_existing`` passing ``ship_raw=stripped_existing, partner_raw=raw_rk``):
+
+    1. GH-1501 defective reading as the existing unverified page (``lighton``) paired with
+       ``ocria`` (tier ``4_existing_agrees``, ``existing+ocria``) drops off ``SUCCESS``
+       with ``header_attribution_guard`` in ``dissenting_readers``.
+    2. GH-1500 shifted-header reading as the existing unverified page (``lighton``, so
+       neither ``qwen3vl`` nor ``header_alignment_guard`` fires) paired with ``paddleocr``
+       (tier ``2d_existing_paddleocr_agree``, ``existing+paddleocr``) drops off
+       ``SUCCESS`` SOLELY due to ``header_attribution_guard`` (status flips to ``success``
+       if ``ship_raw``/``partner_raw`` in ``_try_existing`` are reverted).
+    3. Positive control: aligned GH-1501 reference as existing + ``ocria`` ships clean
+       ``SUCCESS`` with ``dissenting_count == 0``.
+    """
+    fix_dir = Path(__file__).parent / "fixtures" / "column_attribution"
+    f1501 = json.loads((fix_dir / "gh1501_lighton_shifted_spanning_years.json").read_text())
+    f1500 = json.loads((fix_dir / "gh1500_qwen3vl_swapped_headers.json").read_text())
+
+    def _unverified_existing_doc(subdir: str, doc_name: str, text: str, checksum: str) -> Path:
+        from socr.refinalize.table_preservation import _clean_reading_for_ship
+
+        return _make_finished_doc(
+            tmp_path / subdir,
+            doc_name,
+            page_text=(
+                "> [page 1 unchecked: source_evidence=UNKNOWN; scope=table:1; "
+                "reason=unverified]\n\n" + _clean_reading_for_ship(text)
+            ),
+            status="warning",
+            failure_mode="table_unverified",
+            clauses=[
+                {"check": "source_evidence", "result": "UNKNOWN", "scope": "table:1", "reason": "x"}
+            ],
+            audit_events=[
+                {"page_num": 1, "kind": "table_ladder_unverified", "data": {"table_id": "t0"}}
+            ],
+            trust_reasons=["table_ladder_unverified"],
+            checksum=checksum,
+            tables_meta={
+                "shipped_text": 1,
+                "verified_text": 0,
+                "unverified_text": 1,
+                "withheld": 0,
+            },
+            engine="lighton",
+            provider_model="lightonai/LightOnOCR-2-1B",
+        )
+
+    # 1. GH-1501 defective reading as existing page + ocria reference (4_existing_agrees).
+    chk_1501 = f1501["input_checksum"]
+    doc_1501 = _unverified_existing_doc(
+        "out_ex_1501",
+        f1501["doc"],
+        f1501["readings"]["defective_lighton"]["text"],
+        chk_1501,
+    )
+    r_1501 = tmp_path / "r_ex_1501"
+    _write_reading(
+        r_1501,
+        "out_ocria",
+        f1501["doc"],
+        1,
+        text=f1501["readings"]["reference"]["text"],
+        model="llamaindex/OCRia-1",
+        checksum=chk_1501,
+    )
+    res_1501 = refinalize_document(doc_1501, r_1501, apply=True)
+    assert len(res_1501) == 1
+    assert res_1501[0].outcome == "verified"
+    assert res_1501[0].tier == "4_existing_agrees"
+    assert res_1501[0].winner_pair == "existing+ocria"
+    assert res_1501[0].after_status == "warning"
+    sc_1501 = json.loads((doc_1501 / "pages" / "00001.json").read_text(encoding="utf-8"))
+    assert sc_1501["status"] == "warning"
+    assert sc_1501["audit_passed"] is False
+    ev_1501 = next(
+        e for e in sc_1501["audit_events"] if e.get("kind") == TABLE_TWO_READER_VERIFIED_KIND
+    )
+    assert "header_attribution_guard" in [
+        d["reader"] for d in ev_1501["data"]["dissenting_readers"]
+    ]
+    assert json.loads((doc_1501 / "tables_trust.json").read_text())["untrusted_pages"] == [1]
+    assert json.loads((doc_1501 / "metadata.json").read_text())["status"] == "partial"
+
+    # 2. GH-1500 shifted header as existing (lighton) + paddleocr reference
+    #    (2d_existing_paddleocr_agree).
+    chk_1500 = f1500["input_checksum"]
+    doc_1500 = _unverified_existing_doc(
+        "out_ex_1500",
+        f1500["doc"],
+        f1500["readings"]["defective_qwen3vl"]["text"],
+        chk_1500,
+    )
+    r_1500 = tmp_path / "r_ex_1500"
+    _write_reading(
+        r_1500,
+        "out_paddleocr",
+        f1500["doc"],
+        1,
+        text=f1500["readings"]["reference"]["text"],
+        model="PaddlePaddle/PaddleOCR-VL-1.8",
+        checksum=chk_1500,
+    )
+    res_1500 = refinalize_document(doc_1500, r_1500, apply=True)
+    assert len(res_1500) == 1
+    assert res_1500[0].outcome == "verified"
+    assert res_1500[0].tier == "2d_existing_paddleocr_agree"
+    assert res_1500[0].winner_pair == "existing+paddleocr"
+    assert res_1500[0].after_status == "warning"
+    assert res_1500[0].dissenting_count == 1
+    sc_1500 = json.loads((doc_1500 / "pages" / "00001.json").read_text(encoding="utf-8"))
+    assert sc_1500["audit_passed"] is False
+    ev_1500 = next(
+        e for e in sc_1500["audit_events"] if e.get("kind") == TABLE_TWO_READER_VERIFIED_KIND
+    )
+    assert [d["reader"] for d in ev_1500["data"]["dissenting_readers"]] == [
+        "header_attribution_guard"
+    ]
+    assert json.loads((doc_1500 / "tables_trust.json").read_text())["untrusted_pages"] == [1]
+    assert json.loads((doc_1500 / "metadata.json").read_text())["status"] == "partial"
+
+    # 3. Positive control: aligned existing + ocria ships clean SUCCESS.
+    doc_ok = _unverified_existing_doc(
+        "out_ex_ok",
+        "anon-doc-ex-ok",
+        f1501["readings"]["reference"]["text"],
+        "sha256:ex-ok",
+    )
+    r_ok = tmp_path / "r_ex_ok"
+    _write_reading(
+        r_ok,
+        "out_ocria",
+        "anon-doc-ex-ok",
+        1,
+        text=f1501["readings"]["reference"]["text"],
+        model="llamaindex/OCRia-1",
+        checksum="sha256:ex-ok",
+    )
+    res_ok = refinalize_document(doc_ok, r_ok, apply=True)
+    assert len(res_ok) == 1
+    assert res_ok[0].tier == "4_existing_agrees"
+    assert res_ok[0].after_status == "success"
+    assert res_ok[0].dissenting_count == 0
+    assert json.loads((doc_ok / "pages" / "00001.json").read_text())["audit_passed"] is True
+    assert json.loads((doc_ok / "tables_trust.json").read_text())["untrusted_pages"] == []
+    assert json.loads((doc_ok / "metadata.json").read_text())["status"] == "completed"
