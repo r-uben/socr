@@ -164,6 +164,7 @@ from socr.core.native_math_signals import (  # noqa: F401
     _MathSignalsMixin,
     _operand_tokens,
     corrupt_math_glyph_count,
+    corrupt_math_mojibake_count,
     count_pua_chars,
     is_math_font,
     iter_page_span_records,

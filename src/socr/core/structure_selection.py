@@ -11,7 +11,7 @@ import re
 from dataclasses import replace
 from enum import Enum
 
-from socr.core.native_math_signals import corrupt_math_glyph_count
+from socr.core.native_math_signals import corrupt_math_mojibake_count
 from socr.core.page_predicates import (
     _NATIVE_TEXT_LANES,
     engine_ships_native_text,
@@ -629,18 +629,12 @@ def garbled_math_suspect(p) -> bool:
 
 
 def unrecovered_corrupt_math_suspect(p) -> bool:
-    """Native text still carries operator/delimiter font-map mojibake (e.g. ``ð``, ``Þ``,
-    ``þ``, ``¼`` in operator position) without having been replaced by OCR/LaTeX recovery.
-
-    Kept separate from :func:`garbled_math_suspect` so live ``recover_corrupt_math``
-    region recovery in ``lane_equations.py`` still claims ``has_corrupt_math`` pages,
-    while any unrecovered native shipping path (``--native-only``, ``--no-recover-corrupt-math``,
-    or 1–3 mojibake glyphs below ``MIN_MATH_CORRUPTION_GLYPHS``) can never ship clean SUCCESS.
+    """Native text still carries delimiter/operator font-map mojibake (``ð``, ``Þ``,
+    ``þ``, ``Ð``, or operator-position ``¼``/``½``/``¾``) without having been replaced
+    by OCR/LaTeX recovery. Excludes C0 control bytes (owned by GH-990 / GH-1306).
     """
-    if getattr(p, "has_corrupt_math", False):
-        return True
     native_text = getattr(p, "native_text", None) or ""
-    return bool(native_text and corrupt_math_glyph_count(native_text) > 0)
+    return bool(native_text and corrupt_math_mojibake_count(native_text) > 0)
 
 
 def native_prose_layout_suspect(p) -> bool:

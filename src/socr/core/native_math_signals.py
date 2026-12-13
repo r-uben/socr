@@ -369,6 +369,21 @@ def corrupt_math_glyph_count(text: str) -> int:
     return sum(_line_glyph_count(line) for line in text.split("\n"))
 
 
+def corrupt_math_mojibake_count(text: str) -> int:
+    """Count delimiter/operator font-map mojibake glyphs (``ð``, ``Þ``, ``þ``, ``Ð``,
+    and operator-position ``¼``, ``½``, ``¾``) in ``text``, excluding C0 control bytes
+    (which are owned by the dedicated control-byte detector, GH-990 / GH-1306).
+    """
+    total = 0
+    for line in text.split("\n"):
+        for i, ch in enumerate(line):
+            if ch in _MATH_DELIMITER_MOJIBAKE_CHARS or (
+                ch in _VULGAR_FRACTION_CHARS and not _is_printed_fraction(line, i)
+            ):
+                total += 1
+    return total
+
+
 def line_has_corrupt_math(line: str) -> bool:
     """True if a line contains font-map mojibake standing in for math symbols."""
     return corrupt_math_glyph_count(line) > 0
