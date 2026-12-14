@@ -273,6 +273,31 @@ class Judge(Protocol):
     def judge(self, image_path: Path, ocr_text: str) -> JudgeVerdict: ...
 
 
+#: A backslash that is not the start of a valid JSON escape ('"', '\\', '/',
+#: 'b', 'f', 'n', 'r', 't', 'u', or a \uXXXX sequence). Judge models quote
+#: LaTeX ("\\beta", "\\frac") inside JSON strings without escaping it, which
+#: json.loads() rejects as "Invalid \\escape". The fix escapes only
+#: these illegal backslashes (\\ -> \\\\) and retries once; structurally
+#: malformed JSON still fails strict, so a rejection can never auto-promote.
+_INVALID_JSON_ESCAPE_RE = re.compile(r"\\(?![\"\\/bfnrtu]|u[0-9a-fA-F]{4})")
+
+
+def _json_loads_with_escape_retry(candidate: str) -> dict:
+    """``json.loads(candidate)`` with one invalid-escape sanitisation retry.
+
+    Only an ``Invalid \\escape`` decode error licenses the retry; every other
+    decode error (and a still-broken retry) raises unchanged, so structurally
+    malformed JSON stays a strict failure.
+    """
+    try:
+        return json.loads(candidate)
+    except json.JSONDecodeError as exc:
+        if "Invalid \\escape" not in str(exc):
+            raise
+        sanitized = _INVALID_JSON_ESCAPE_RE.sub(r"\\\\", candidate)
+        return json.loads(sanitized)
+
+
 def _extract_json(text: str) -> dict:
     """Pull the first JSON object out of model output.
 
@@ -282,17 +307,17 @@ def _extract_json(text: str) -> dict:
     stripped = text.strip()
     # Fast path: whole thing is JSON.
     try:
-        return json.loads(stripped)
+        return _json_loads_with_escape_retry(stripped)
     except json.JSONDecodeError:
         pass
     # Strip a ```json ... ``` fence if present.
     fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", stripped, re.DOTALL)
     if fence:
-        return json.loads(fence.group(1))
+        return _json_loads_with_escape_retry(fence.group(1))
     # Last resort: first '{' to last '}'.
     start, end = stripped.find("{"), stripped.rfind("}")
     if start != -1 and end != -1 and end > start:
-        return json.loads(stripped[start : end + 1])
+        return _json_loads_with_escape_retry(stripped[start : end + 1])
     raise ValueError(f"no JSON object found in judge output: {text[:200]!r}")
 
 

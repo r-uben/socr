@@ -12,7 +12,11 @@ that misrepresents the printed page:
 
 from __future__ import annotations
 
+import re
+
 import fitz
+
+from socr.core.native_math_signals import is_math_font
 
 _STRIKE_RULE_MAX_THICKNESS_PT = 2.5
 _STRIKE_RULE_MIN_LENGTH_PT = 4.0
@@ -22,6 +26,23 @@ _STRIKE_MIN_OVERLAP_FRAC = 0.5
 _STRIKE_MID_FRAC_MIN = 0.28
 _STRIKE_MID_FRAC_MAX = 0.72
 _DECORATIVE_RULE_LINE_OVERHANG_PT = 20.0
+#: A prose word needs at least this many alphabetic letters to count as struck
+#: prose: a single letter is a math variable or delimiter, never a redline.
+_STRIKE_PROSE_MIN_ALPHA_LETTERS = 2
+#: LaTeX ``\frac`` bar exclusion. TeX puts the numerator bottom and the
+#: denominator top ~1-2pt from the bar (10pt math; measured on Christiano 2010
+#: p.35: gaps 0.9pt and 1.6pt), while a strikethrough through a prose word sits
+#: a half line-height (~6-8pt) below the line above it. 4.0pt sits between.
+_FRAC_BAR_MAX_GAP_PT = 4.0
+#: The numerator/denominator must cover at least this share of the rule length.
+_FRAC_BAR_MIN_OVERLAP_FRAC = 0.5
+#: Numerator/denominator width vs rule length: a full prose line (hundreds of
+#: points) is never a fraction part, even when it abuts the rule.
+_FRAC_PART_MAX_WIDTH_RATIO = 3.0
+#: Math families ``is_math_font`` does not list but whose spans are mathematics,
+#: not prose: Symbol (Greek/symbols), its Adobe Symbol encoding being used for
+#: math glyphs on Word-generated PDFs. Symbol never sets prose words.
+_MATH_EXTRA_FONT_RE = re.compile(r"(?i)(^|[+_-])symbol\b")
 
 _MIN_BLOCK_WORDS = 4
 _MIN_INTERLEAVED_BLOCKS = 4
@@ -121,45 +142,137 @@ def _extract_thin_rules(
     return horiz_rules, vert_rules
 
 
-def _word_bboxes_from_span(sp: dict) -> list[tuple[float, float, float, float]]:
-    """Group consecutive non-whitespace characters in a ``rawdict`` span into word bboxes."""
+def _word_bboxes_from_span(sp: dict) -> list[tuple[tuple[float, float, float, float], str]]:
+    """Group consecutive non-whitespace characters in a ``rawdict`` span into
+    ``((x0, y0, x1, y1), word_text)`` pairs."""
     chars = sp.get("chars")
     if not chars:
         bbox = sp.get("bbox")
-        if bbox and (sp.get("text") or "").strip():
-            return [(float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))]
+        text = (sp.get("text") or "").strip()
+        if bbox and text:
+            return [((float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])), text)]
         return []
 
-    words: list[tuple[float, float, float, float]] = []
+    words: list[tuple[tuple[float, float, float, float], str]] = []
     cur: list[float] | None = None
+    cur_text: list[str] = []
     for ch in chars:
         c = ch.get("c", "")
         if not c or c.isspace():
             if cur is not None:
-                words.append((cur[0], cur[1], cur[2], cur[3]))
+                words.append(((cur[0], cur[1], cur[2], cur[3]), "".join(cur_text)))
                 cur = None
+                cur_text = []
             continue
         bx0, by0, bx1, by1 = ch["bbox"]
         fx0, fy0, fx1, fy1 = float(bx0), float(by0), float(bx1), float(by1)
         if cur is None:
             cur = [fx0, fy0, fx1, fy1]
+            cur_text = [c]
         else:
             cur[0] = min(cur[0], fx0)
             cur[1] = min(cur[1], fy0)
             cur[2] = max(cur[2], fx1)
             cur[3] = max(cur[3], fy1)
+            cur_text.append(c)
     if cur is not None:
-        words.append((cur[0], cur[1], cur[2], cur[3]))
+        words.append(((cur[0], cur[1], cur[2], cur[3]), "".join(cur_text)))
     return words
 
 
+def _is_prose_strike_word(word: str) -> bool:
+    """True when *word* is an identifiable prose word, not a math token.
+
+    Requires at least two alphabetic letters: single-letter tokens are math
+    variables or delimiters, and digits/punctuation/control/PUA glyphs are
+    operators or broken font maps, never struck prose. Accented Latin letters
+    count (``isalpha``); Greek letters count as letters, so a two-letter Greek
+    variable still needs its math font to be caught by the font guard.
+    """
+    return sum(1 for ch in (word or "") if ch.isalpha()) >= _STRIKE_PROSE_MIN_ALPHA_LETTERS
+
+
+def _is_math_strike_span(font: str) -> bool:
+    """True when spans in *font* are mathematics, never struck prose."""
+    family = font or ""
+    return is_math_font(family) is not None or bool(_MATH_EXTRA_FONT_RE.search(family))
+
+
+def _is_frac_bar_rule(
+    rule: tuple[float, float, float, float],
+    span_bboxes: list[tuple[float, float, float, float]],
+    *,
+    horiz: bool,
+) -> bool:
+    """True when *rule* sits vertically between a numerator span above and a
+    denominator span below (a LaTeX ``\\frac`` bar), not through prose.
+
+    Both neighbours must abut the rule (gap ``<= _FRAC_BAR_MAX_GAP_PT``), cover
+    at least half the rule length horizontally, and be narrower than three
+    rule lengths (a full prose line is never a fraction part). For vertical
+    text the roles transpose along the x axis.
+    """
+    rx0, ry0, rx1, ry1 = rule
+    rule_len = rx1 - rx0 if horiz else ry1 - ry0
+    if rule_len <= 0:
+        return False
+    min_ov = _FRAC_BAR_MIN_OVERLAP_FRAC * rule_len
+    max_part = _FRAC_PART_MAX_WIDTH_RATIO * rule_len
+
+    def _abuts(before: bool) -> bool:
+        for sx0, sy0, sx1, sy1 in span_bboxes:
+            if horiz:
+                span_axis0, span_axis1, span_perp = sx0, sx1, (sy1 if before else sy0)
+                rule_before = ry0 if before else ry1
+                gap = (rule_before - span_perp) if before else (span_perp - rule_before)
+                part_width = sx1 - sx0
+            else:
+                span_axis0, span_axis1, span_perp = sy0, sy1, (sx1 if before else sx0)
+                rule_before = rx0 if before else rx1
+                gap = (rule_before - span_perp) if before else (span_perp - rule_before)
+                part_width = sy1 - sy0
+            if not (0.0 <= gap <= _FRAC_BAR_MAX_GAP_PT):
+                continue
+            if part_width > max_part:
+                continue
+            rule_axis0, rule_axis1 = (rx0, rx1) if horiz else (ry0, ry1)
+            if min(span_axis1, rule_axis1) - max(span_axis0, rule_axis0) >= min_ov:
+                return True
+        return False
+
+    return _abuts(before=True) and _abuts(before=False)
+
+
 def detect_native_strikethrough_hits(page: fitz.Page) -> int:
-    """Count non-whitespace words crossed by a middle-band vector strikethrough rule."""
+    """Count crossed prose words hit by a middle-band vector strikethrough rule.
+
+    Math-font spans, non-prose tokens (single letters, digits, operators,
+    broken glyphs) and LaTeX fraction bars are excluded, so equations and
+    ``\\frac`` bars never read as redlines; genuine struck prose words still fire.
+    """
     horiz_rules, vert_rules = _extract_thin_rules(page)
     if not horiz_rules and not vert_rules:
         return 0
 
     text_dict = page.get_text("rawdict")
+    span_bboxes: list[tuple[float, float, float, float]] = []
+    for blk in text_dict.get("blocks", ()):
+        if blk.get("type", 0) != 0:
+            continue
+        for ln in blk.get("lines", ()):
+            for sp in ln.get("spans", ()):
+                bbox = sp.get("bbox")
+                if bbox:
+                    span_bboxes.append(
+                        (float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
+                    )
+    frac_bars = {
+        rule
+        for horiz, rules in ((True, horiz_rules), (False, vert_rules))
+        for rule in rules
+        if _is_frac_bar_rule(rule, span_bboxes, horiz=horiz)
+    }
+
     hits = 0
     for blk in text_dict.get("blocks", ()):
         if blk.get("type", 0) != 0:
@@ -173,7 +286,11 @@ def detect_native_strikethrough_hits(page: fitz.Page) -> int:
             lx0, ly0, lx1, ly1 = ln["bbox"]
             line_axis0, line_axis1 = (float(lx0), float(lx1)) if horiz else (float(ly0), float(ly1))
             for sp in ln.get("spans", ()):
-                for wx0, wy0, wx1, wy1 in _word_bboxes_from_span(sp):
+                if _is_math_strike_span(sp.get("font", "")):
+                    continue
+                for (wx0, wy0, wx1, wy1), word in _word_bboxes_from_span(sp):
+                    if not _is_prose_strike_word(word):
+                        continue
                     ww = wx1 - wx0
                     wh = wy1 - wy0
                     if not (ww > _STRIKE_SPAN_MIN_SIZE_PT and wh > _STRIKE_SPAN_MIN_SIZE_PT):
@@ -186,7 +303,10 @@ def detect_native_strikethrough_hits(page: fitz.Page) -> int:
                         perp0, perp_len = wx0, ww
                     min_ov = max(_STRIKE_MIN_OVERLAP_PT, _STRIKE_MIN_OVERLAP_FRAC * word_len)
 
-                    for rx0, ry0, rx1, ry1 in rules:
+                    for rule in rules:
+                        if rule in frac_bars:
+                            continue
+                        rx0, ry0, rx1, ry1 = rule
                         if horiz:
                             rule_axis0, rule_axis1 = rx0, rx1
                             mid = 0.5 * (ry0 + ry1)

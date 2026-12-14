@@ -47,6 +47,15 @@ _THREAD_NOISE_LINE_RE = re.compile(
     r"pthread_setaffinity_np|onnxruntime.*thread|OMP:|KMP_|libgomp",
     re.IGNORECASE,
 )
+# CLI startup chatter that precedes the real traceback: PyMuPDF FutureWarning
+# ("FutureWarning: ... warnings.warn(...)") and INFO log lines (" - INFO - ").
+# These head-lines are hundreds of bytes on every run, so a head slice returns
+# only chatter and hides the actionable error at the end of stderr.
+_STARTUP_NOISE_LINE_RE = re.compile(r"FutureWarning:|warnings\.warn\(| - INFO - ")
+#: Max chars of the actionable stderr tail kept for logs/manifest. Derived from
+#: the pre-fix 500-char budget, now taken from the end of stderr so the real
+#: provider error (HTTP 429/500, RECITATION, auth) is always preserved.
+_CLI_STDERR_TAIL_MAX_CHARS = 500
 
 
 def ordered_enabled_engines(enabled: set[EngineType]) -> list[EngineType]:
@@ -277,7 +286,12 @@ def extract_cli_actionable_error(
 
 
 def sanitize_cli_stderr(stderr: str, stdout: str = "") -> str:
-    """Drop known thread-pool noise; return the actionable tail for logs/manifest."""
+    """Drop known thread-pool and startup noise; return the actionable tail.
+
+    Startup chatter (``FutureWarning``, ``warnings.warn(``, INFO lines) is
+    dropped when real error lines remain, so the returned text ends with the
+    traceback/provider error. When stderr is only chatter, the chatter is kept.
+    """
     lines: list[str] = []
     for chunk in (stderr or "").splitlines():
         if _THREAD_NOISE_LINE_RE.search(chunk):
@@ -292,8 +306,13 @@ def sanitize_cli_stderr(stderr: str, stdout: str = "") -> str:
             stripped = chunk.strip()
             if stripped:
                 lines.append(stripped)
+    actionable = [line for line in lines if not _STARTUP_NOISE_LINE_RE.search(line)]
+    if actionable:
+        lines = actionable
     text = " ".join(lines)
-    return text[:500] + ("..." if len(text) > 500 else "")
+    if len(text) > _CLI_STDERR_TAIL_MAX_CHARS:
+        return "..." + text[-_CLI_STDERR_TAIL_MAX_CHARS:]
+    return text
 
 
 _TOKEN_USAGE_RE = re.compile(
