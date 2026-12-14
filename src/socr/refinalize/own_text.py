@@ -110,6 +110,8 @@ _ANALYSIS_FIELDS = (
     "own_layer_figure_words",
     # #1510: the short figure-box labels, likewise.
     "own_layer_figure_short_tokens",
+    # TeX ligature split fragments, likewise.
+    "own_layer_split_fragments",
     "is_born_digital",
     "control_byte_digit_hits",
     "control_byte_scan_failed",
@@ -127,6 +129,7 @@ _DROP_FIELDS = (
     "own_layer_word_reference",
     "own_layer_figure_words",
     "own_layer_figure_short_tokens",
+    "own_layer_split_fragments",
 )
 
 

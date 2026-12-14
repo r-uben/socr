@@ -23,14 +23,17 @@ correct page legitimately does not carry as text (each measured on the Fed gold 
 difference over words of at least :data:`MIN_WORD_LETTERS` letters, with three rescues for
 differences that are not losses: a line-break hyphen (the layer's ``Home-``/``builders`` is
 the shipped ``Homebuilders``), a join of consecutive shipped words (the layer's fused
-``onthe``, the page's split ``head winds``), and a ligature whose second glyph the layer
-dropped (``infation`` for ``inflation``). Every rescue is word-aligned: a word is never found
-inside another one. A rescue can hide a loss, never invent one.
+``onthe``, the page's split ``head winds``), a ligature whose second glyph the layer
+dropped (``infation`` for ``inflation``), and a TeX ligature split fragment the shipped
+page carries whole (``ective`` for ``effective``). Every rescue is word-aligned: a word is
+never found inside another one. A rescue can hide a loss, never invent one. Accented names
+are folded on both sides first, so ``Jim´enez`` and ``Jiménez`` meet as one word.
 """
 
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -65,6 +68,51 @@ _LINE_END_HYPHENS = ("-", "­")
 #: Typographic ligatures a damaged layer drops or splits (``fi`` printed as one glyph).
 _LIGATURES = ("ffi", "ffl", "fi", "fl", "ff")
 
+#: Spacing diacritics TeX typesets as their own glyph beside a base letter
+#: (``Jord`a`` for Jordà, ``Jim´enez`` for Jiménez, ``Gonc¸alves`` for Gonçalves,
+#: ``tatˆonnement`` for tâtonnement, ``zakrajˇsek`` for Zakrajšek; TeX's spacing
+#: ogonek rides in place of the ogonek of ``Jarociński``). They split the
+#: letter-run in :data:`_WORD_RE`, so they are deleted before tokenizing: the fold
+#: applies on both sides of the comparison, so both spellings meet in the middle.
+_SPACING_DIACRITICS = frozenset("\u02c6\u02c7\u00b4\u0060\u00a8\u00b8\u02da\u02dc\u00af\u02db")
+
+#: Non-letter glyphs a TeX Type-1 font's ``fi``/``fl``/``ff`` ligature reaches the
+#: text layer as (each measured on the David Murakami batch: Aoki p. 11 prints
+#: ``fi`` as ``…`` and ``ff`` as ``¤``/``‡``; other pages use ``¢``): Latin-1
+#: symbols, daggers, ellipsis, quote marks. A C0/C1 control byte
+#: (``\x0b``..``\x15``) is the same fact in other fonts, and is recognised by
+#: category (:func:`_is_split_glyph`), not by this set.
+_TEX_LIGATURE_GLYPHS = frozenset(
+    "\u00a2\u00a3\u00a4\u00a5\u00a6\u00a7\u00ab\u00bb\u00b6\u00b7\u00bf"
+    "\u2018\u2019\u201c\u201d\u201e\u2020\u2021\u2026\u2039\u203a"
+)
+#: ...minus the quote marks: a trailing apostrophe is ordinary punctuation
+#: (``households'``) far more often than a ligature, so a quote never opens a
+#: split across two tokens.
+_TEX_LIGATURE_GLYPHS_CROSS_TOKEN = _TEX_LIGATURE_GLYPHS - frozenset(
+    "\u2018\u2019\u201c\u201d\u201e"
+)
+
+
+def _fold_diacritics(text: str) -> str:
+    """*text* with every accent gone: NFD-decompose, then drop combining marks
+    (category ``Mn``) and the spacing diacritics above. TeX builds an accented
+    ``i`` from the accent and a dotless ``i`` (``(Gal´ı`` for Galí), which NFD
+    does not decompose, so the dotless ``i`` is folded to a plain ``i``."""
+    decomposed = unicodedata.normalize("NFD", text or "")
+    return "".join(
+        "i" if ch == "\u0131" else ch
+        for ch in decomposed
+        if unicodedata.category(ch) != "Mn" and ch not in _SPACING_DIACRITICS
+    )
+
+
+def _is_split_glyph(ch: str, *, cross_token: bool = False) -> bool:
+    """Whether *ch* is a glyph that ends one letter-run and starts the next as a
+    TeX ligature split: a control byte, or a :data:`_TEX_LIGATURE_GLYPHS` glyph."""
+    glyphs = _TEX_LIGATURE_GLYPHS_CROSS_TOKEN if cross_token else _TEX_LIGATURE_GLYPHS
+    return unicodedata.category(ch) == "Cc" or ch in glyphs
+
 
 @dataclass(frozen=True)
 class WordReference:
@@ -78,6 +126,13 @@ class WordReference:
     #: (``CPI``, ``GDP``, ``M2``): too short for :data:`MIN_WORD_LETTERS`
     #: but still content, owed only when no figure picture ships
     figure_short_tokens: str = ""
+    #: TeX ligature splits the layer printed, as ``prefix``:``fragment`` entries
+    #: (``e``:``ective`` for ``e¤ective``): the fragment is the suffix of the word
+    #: the shipped page carries whole (``effective`` = ``e`` + ``ff`` + ``ective``),
+    #: so it is rescued only against a shipped word of that exact shape. Prefix
+    #: empty (``:gure`` for ``…gure``) means nothing precedes the split glyph in
+    #: the layer, so any shipped prefix before the ligature is accepted.
+    split_fragments: str = ""
 
 
 #: The soft hyphen: an invisible break hint a layer may print inside a word
@@ -95,6 +150,101 @@ def _ligature_variants(word: str) -> set[str]:
     form a layer that dropped the ligature's second glyph prints. Not the form with the whole
     ligature deleted, which would rescue unrelated words (``iation``)."""
     return {word.replace(lig, "f") for lig in _LIGATURES if lig in word}
+
+
+def _ligature_split_pieces(text: str) -> list[tuple[str, str]]:
+    """The ``(prefix, fragment)`` pairs of every TeX ligature split inside one
+    layer token. A split is a :func:`_is_split_glyph` glyph (or run of them)
+    between two letter-runs; *fragment* is the run after it (:data:`_WORD_RE`
+    keeps it as an owed word of its own), *prefix* the run before it, empty for
+    a token that starts with the glyph (``…gure``). Runs shorter than
+    :data:`MIN_WORD_LETTERS` are never owed, so they are not recorded."""
+    runs = [(m.start(), m.end(), m.group(0)) for m in _ANY_WORD_RE.finditer(text or "")]
+    out = []
+    for start, end, run in runs:
+        if len(run) < MIN_WORD_LETTERS:
+            continue
+        i = start - 1
+        while i >= 0 and _is_split_glyph(text[i]):
+            i -= 1
+        if i == start - 1:
+            continue  # nothing between this run and the preceding char: not a ligature split
+        # The letter-run immediately before the split glyph(s) (if any) is the
+        # prefix the shipped whole word must share before its ligature.
+        end_of_prefix = i + 1
+        start_of_prefix = end_of_prefix
+        while start_of_prefix > 0 and text[start_of_prefix - 1].isalpha():
+            start_of_prefix -= 1
+        out.append((text[start_of_prefix:end_of_prefix].casefold(), run.casefold()))
+    return out
+
+
+def _ligature_split_rescues(
+    split_fragments: str, deficit: set[str], shipped_words: list[str]
+) -> Counter:
+    """How many occurrences of each deficit word the shipped page carries whole
+    after a ligature split: a ``prefix``:``fragment`` reference entry rescues its
+    fragment once per shipped word of the shape ``prefix`` + ligature +
+    ``fragment`` (``effective`` for ``e``:``ective``). Nothing else is rescued
+    here, so a word the page dropped outright (``core``) still fails."""
+    entries: dict[str, list[str]] = {}
+    for entry in (split_fragments or "").split():
+        prefix, sep, fragment = entry.partition(":")
+        if sep:
+            entries.setdefault(fragment, []).append(prefix)
+    found: Counter = Counter()
+    for fragment, prefixes in entries.items():
+        if fragment not in deficit:
+            continue
+        for prefix in prefixes:
+            for shipped_word in shipped_words:
+                if len(shipped_word) <= len(fragment):
+                    continue
+                if not shipped_word.endswith(fragment):
+                    continue
+                if prefix:
+                    # The layer printed letters before the split glyph: the
+                    # shipped word must share them before its ligature.
+                    if not shipped_word.startswith(prefix):
+                        continue
+                    ligature = shipped_word[len(prefix) : -len(fragment)]
+                else:
+                    # The split opens the layer token: nothing says which
+                    # letters (if any) preceded the ligature, so only its
+                    # position, directly before the fragment, is checked.
+                    ligature = None
+                    for cand in _LIGATURES:
+                        if shipped_word[: -len(fragment)].endswith(cand):
+                            ligature = cand
+                            break
+                if ligature in _LIGATURES:
+                    found[fragment] += 1
+                    break
+    return found
+
+
+def _ligature_split_across(prev_text: str, text: str) -> list[tuple[str, str]]:
+    """The ``(prefix, fragment)`` pair when a TeX ligature split falls on the
+    PyMuPDF token boundary: the previous token ends in a split glyph (``su¢``)
+    and this one opens with the word's remainder (``ciently``). The prefix is
+    the previous token's last letter-run (``su``), case-folded."""
+    if not prev_text or not text:
+        return []
+    prev_text = prev_text.rstrip(".,;:!?()[]")
+    prev_runs = _ANY_WORD_RE.findall(prev_text)
+    first = _ANY_WORD_RE.match(text)
+    if not prev_runs or first is None or first.start() != 0:
+        return []
+    i = len(prev_text) - 1
+    while i >= 0 and _is_split_glyph(prev_text[i], cross_token=True):
+        i -= 1
+    if i == len(prev_text) - 1:
+        return []  # the previous token does not end in a split glyph
+    fragment = first.group(0)
+    if len(fragment) < MIN_WORD_LETTERS:
+        return []
+    prefix = prev_runs[-1].casefold()
+    return [(prefix, fragment.casefold())]
 
 
 def _joins(parts: list[str], targets: set[str]) -> Counter:
@@ -139,11 +289,13 @@ def missing_words(
     deficit = owed - have
     parts = [w.casefold() for w in _ANY_WORD_RE.findall((shipped or "").replace(_SOFT_HYPHEN, ""))]
     joins = _joins(parts, set(deficit))
+    rescued = _ligature_split_rescues(reference.split_fragments, set(deficit), parts)
     short: Counter = Counter()
     for word, n in deficit.items():
         if have.get(word, 0) == 0 and word in ligatures:
             continue
         n -= min(n, joins.get(word, 0))
+        n -= min(n, rescued.get(word, 0))
         if n:
             short[word] = n
     out = []
@@ -208,6 +360,8 @@ def reference_from_words(
     body: list[str] = []
     figure: list[str] = []
     figure_short: list[str] = []
+    splits: list[str] = []
+    prev_text: str | None = None
     i = 0
     while i < len(kept):
         word, in_figure = kept[i]
@@ -222,12 +376,16 @@ def reference_from_words(
             text = text.rstrip("".join(_LINE_END_HYPHENS)) + str(nxt[4])
             i += 1
         (figure if in_figure else body).extend(word_tokens_in_order(text))
+        splits.extend(f"{p}:{f}" for p, f in _ligature_split_pieces(text))
+        if prev_text is not None:
+            splits.extend(f"{p}:{f}" for p, f in _ligature_split_across(prev_text, text))
+        prev_text = text
         if in_figure:
             # #1510: short legend labels (``CPI``) are owed like words, in their own
             # place, so they are never rescued by a word that happens to contain them.
             figure_short.extend(figure_short_tokens_in_order(text))
         i += 1
-    return WordReference(" ".join(body), " ".join(figure), " ".join(figure_short))
+    return WordReference(" ".join(body), " ".join(figure), " ".join(figure_short), " ".join(splits))
 
 
 def has_line_break_hyphen(text: str) -> bool:
@@ -238,8 +396,14 @@ def has_line_break_hyphen(text: str) -> bool:
 
 def word_tokens_in_order(text: str) -> list[str]:
     """The compared words of *text*, case-folded, in order. A soft hyphen inside a word is
-    dropped (a line-end one is handled by :func:`reference_from_words` first)."""
-    text = (text or "").replace(_SOFT_HYPHEN + "\n", _SOFT_HYPHEN).replace(_SOFT_HYPHEN, "")
+    dropped (a line-end one is handled by :func:`reference_from_words` first). Every
+    accent is folded first (:func:`_fold_diacritics`): TeX prints a name like
+    ``Jiménez`` in the layer as ``Jim´enez`` (the accent a glyph of its own), and
+    a plain letter-run scan would see ``Jim`` and ``enez``. Both sides of the
+    comparison fold the same way, so the layer's spacing accent and the model's
+    composed letter meet as one word."""
+    text = _fold_diacritics(text)
+    text = text.replace(_SOFT_HYPHEN + "\n", _SOFT_HYPHEN).replace(_SOFT_HYPHEN, "")
     return [w.casefold() for w in _WORD_RE.findall(text)]
 
 

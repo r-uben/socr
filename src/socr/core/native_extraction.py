@@ -383,14 +383,15 @@ class _NativeExtractionMixin:
             logger.warning("#1218: the layer's table-row numbers could not be read", exc_info=True)
             return ""
 
-    def _own_layer_word_reference(self, page: fitz.Page) -> tuple[str, str, str]:
+    def _own_layer_word_reference(self, page: fitz.Page) -> tuple[str, str, str, str]:
         """#1294: the words the page's layer owes a shipped page, and its figure words.
 
         From ``tables.layer_words.word_reference_from_page`` with the document's repeated and
         folio slots (``_read_document_furniture``). Guarded like
-        ``_own_layer_drop_reference``: a failure returns ``("", "", "")``, logged, which the
-        words clause reads as "not checked". The third value is #1510's short figure
-        tokens (``CPI`` & co).
+        ``_own_layer_drop_reference``: a failure returns ``("", "", "", "")``, logged, which
+        the words clause reads as "not checked". The third value is #1510's short figure
+        tokens (``CPI`` & co); the fourth is the TeX ligature split fragments
+        (``e``:``ective``) the words clause rescues against whole shipped words.
         """
         try:
             from socr.tables.layer_words import word_reference_from_page
@@ -400,10 +401,15 @@ class _NativeExtractionMixin:
                 repeated_slots=getattr(self, "_repeated_slots", frozenset()),
                 folio_slots=getattr(self, "_doc_folio_slots", frozenset()),
             )
-            return ref.text or "", ref.figure_text or "", ref.figure_short_tokens or ""
+            return (
+                ref.text or "",
+                ref.figure_text or "",
+                ref.figure_short_tokens or "",
+                ref.split_fragments or "",
+            )
         except Exception:
             logger.warning("#1294: the layer's words could not be read", exc_info=True)
-            return "", "", ""
+            return "", "", "", ""
 
     def _painted_layer_text(self, page: fitz.Page) -> str | None:
         """#1306: the page's painted glyphs, or ``None`` when they could not be read.
