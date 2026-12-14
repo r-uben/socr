@@ -285,14 +285,17 @@ def test_ambiguous_two_blocks_one_merged_box(tmp_path):
 
 
 def test_missing_witness_no_located_box(tmp_path):
+    """Triforce #2: zero located boxes still MISSING by status, but the
+    witness falls back to a full-page crop so the ladder can look."""
     pdf_path = _build_pdf(tmp_path, "borderless")
     with prepare_table_witnesses(pdf_path, page_num=1, markdown=_MD_ONE_TABLE) as witnesses:
         assert len(witnesses) == 1
         w = witnesses[0]
         assert w.status is WitnessStatus.MISSING
-        assert w.scope is WitnessScope.NONE
+        assert w.scope is WitnessScope.PAGE
         assert w.box is None
-        assert w.crop_path is None
+        assert w.crop_path is not None
+        assert w.crop_path.exists()
         assert w.boxes_found_on_page == 0
         assert w.note
 

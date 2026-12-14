@@ -1,0 +1,253 @@
+"""Triforce #2: table verification deadlock (0 verified despite ladder accepts).
+
+Fix 1: text-layer ``row_binding == UNVERIFIABLE`` must not overwrite a VLM
+``table_ladder_accepted`` verdict on the same shipped block (digest match).
+``CONTRADICTED`` stays fail-closed.
+
+Fix 2: when born-digital crop localization finds no box, the witness falls
+back to ``witness_scope="page"`` and the ladder actually runs instead of
+``CAUSE_NO_WITNESS`` with ``rung_trail=[]``.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from unittest.mock import patch
+
+import fitz
+
+from socr.core.audit_log import AuditEvent
+from socr.core.config import EngineType, PipelineConfig
+from socr.core.document import DocumentHandle
+from socr.core.result import FailureMode, PageOutput, PageStatus
+from socr.core.state import DocumentState
+from socr.judge.table_verdict import (
+    CAUSE_NO_WITNESS,
+    TABLE_LADDER_ACCEPTED_KIND,
+    TABLE_LADDER_UNVERIFIED_KIND,
+    TABLE_ROW_BINDING_UNVERIFIABLE_KIND,
+    RungResult,
+    TableJudgeVerdict,
+)
+from socr.pipeline.orchestrator import UnifiedPipeline
+from socr.tables.binding import BindingEvidence
+from socr.tables.row_binding_check import RowBindingResult, TableOutcome
+from socr.tables.witness import WitnessScope, WitnessStatus, prepare_table_witnesses
+
+_TABLE_MD = (
+    "| c0 | c1 | c2 | c3 |\n"
+    "| --- | --- | --- | --- |\n"
+    "| 10 | 11 | 12 | 13 |\n"
+    "| 20 | 21 | 22 | 23 |\n"
+    "| 30 | 31 | 32 | 33 |\n"
+)
+
+
+def _ruled_pdf(tmp_path: Path, name: str = "doc.pdf") -> Path:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    doc = fitz.open()
+    page = doc.new_page()
+    cols = [100, 220, 300, 380]
+    rows = [100 + i * 22 for i in range(4)]
+    for r, y in enumerate(rows):
+        for c, x in enumerate(cols):
+            page.insert_text((x + 4, y + 12), f"{r}{c}", fontsize=9)
+    for yy in rows:
+        page.draw_line((100, yy), (460, yy))
+    for xx in cols + [460]:
+        page.draw_line((xx, rows[0]), (xx, rows[-1]))
+    pdf_path = tmp_path / name
+    doc.save(pdf_path)
+    doc.close()
+    return pdf_path
+
+
+def _borderless_pdf(tmp_path: Path, name: str = "doc.pdf") -> Path:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    doc = fitz.open()
+    page = doc.new_page()
+    cols = [100, 220, 300, 380]
+    rows = [100 + i * 22 for i in range(4)]
+    for r, y in enumerate(rows):
+        for c, x in enumerate(cols):
+            page.insert_text((x + 4, y + 12), f"{r}{c}", fontsize=9)
+    pdf_path = tmp_path / name
+    doc.save(pdf_path)
+    doc.close()
+    return pdf_path
+
+
+def _pass_verdict(confidence: str = "high") -> TableJudgeVerdict:
+    return TableJudgeVerdict(verdict="PASS", confidence=confidence, findings=[])
+
+
+class _QueueRung:
+    def __init__(self, results: list[RungResult], rung_id: str = "fake") -> None:
+        self._results = list(results)
+        self.rung_id = rung_id
+        self.calls: list[tuple] = []
+
+    def __call__(self, crop_path, markdown, prior_findings):
+        self.calls.append((crop_path, markdown, prior_findings))
+        if not self._results:
+            raise AssertionError(f"{self.rung_id} called more times than results provided")
+        return self._results.pop(0)
+
+
+def _make_pipeline() -> UnifiedPipeline:
+    cfg = PipelineConfig(
+        primary_engine=EngineType.QWEN,
+        agentic=True,
+        judge_backend="heuristic",
+        enabled_engines=[EngineType.QWEN],
+        quiet=True,
+        save_figures=False,
+        write_manifest=False,
+        table_judge_ladder=True,
+    )
+    pipeline = UnifiedPipeline(cfg)
+    pipeline._binding_evidence_for_witness = lambda *a, **kw: (None, BindingEvidence.ABSTAIN)
+    pipeline._build_table_cell_adjudicator = lambda: None
+    return pipeline
+
+
+def _make_state(pdf_path: Path) -> DocumentState:
+    with patch.object(DocumentHandle, "__post_init__", lambda self: None):
+        handle = DocumentHandle(path=pdf_path, page_count=1)
+    return DocumentState(handle=handle)
+
+
+def _bo(text: str) -> PageOutput:
+    return PageOutput(
+        page_num=1,
+        text=text,
+        status=PageStatus.SUCCESS,
+        engine="qwen",
+        audit_passed=True,
+    )
+
+
+def _events_of_kind(state: DocumentState, kind: str) -> list[AuditEvent]:
+    return [e for e in state.events if e.kind == kind]
+
+
+def _run_ladder_accept(
+    tmp_path: Path, pdf_builder=_ruled_pdf
+) -> tuple[UnifiedPipeline, DocumentState, PageOutput, _QueueRung]:
+    pipeline = _make_pipeline()
+    pdf_path = pdf_builder(tmp_path / "pdf")
+    state = _make_state(pdf_path)
+    bo = _bo(_TABLE_MD)
+    rung = _QueueRung([RungResult(rung="fake1", ok=True, verdict=_pass_verdict("high"))])
+    pipeline._run_table_judge_gate(state, 1, state.pages[1], bo, [rung])
+    return pipeline, state, bo, rung
+
+
+def _fake_row_binding(monkeypatch, outcome: TableOutcome) -> None:
+    def _fake(page, markdown, regions=None):
+        # limit to the one table block in the fixture text
+        from socr.tables.reconcile import find_table_blocks
+
+        n = len(find_table_blocks(markdown))
+        return ([RowBindingResult(outcome=outcome, rows=()) for _ in range(n)], 0)
+
+    monkeypatch.setattr("socr.tables.row_binding_check.check_page_row_binding", _fake)
+
+
+def test_ladder_accepted_unverifiable_does_not_overwrite(tmp_path, monkeypatch) -> None:
+    pipeline, state, bo, rung = _run_ladder_accept(tmp_path)
+    # Ladder accepted: disposition stays None, acceptance carries a digest.
+    assert rung.calls, "ladder did not run"
+    accepted = _events_of_kind(state, TABLE_LADDER_ACCEPTED_KIND)
+    assert len(accepted) == 1
+    assert accepted[0].data.get("markdown_sha256")
+    assert state.pages[1].table_ladder_disposition is None
+
+    monkeypatch.setattr(pipeline, "_row_binding_applies", lambda *a, **kw: True)
+    _fake_row_binding(monkeypatch, TableOutcome.UNVERIFIABLE)
+
+    changed = pipeline._run_row_binding_check(state, 1, state.pages[1], bo, bo)
+
+    # The text layer could not settle labels, but the VLM already accepted
+    # this exact shipped block: no TABLE_UNVERIFIED overwrite, no demotion.
+    assert bo.status == PageStatus.SUCCESS
+    assert state.pages[1].table_ladder_disposition is None
+    assert bo.failure_mode is FailureMode.NONE
+    assert state.pages[1].row_binding_unverifiable_tables == []
+    assert _events_of_kind(state, TABLE_ROW_BINDING_UNVERIFIABLE_KIND) == []
+    # The fact is still on the sidecar record.
+    assert state.pages[1].row_binding["p1-t0"]["outcome"] == "unverifiable"
+    assert changed is False
+
+
+def test_ladder_accepted_contradicted_still_fails_closed(tmp_path, monkeypatch) -> None:
+    pipeline, state, bo, rung = _run_ladder_accept(tmp_path)
+    assert len(_events_of_kind(state, TABLE_LADDER_ACCEPTED_KIND)) == 1
+
+    monkeypatch.setattr(pipeline, "_row_binding_applies", lambda *a, **kw: True)
+    _fake_row_binding(monkeypatch, TableOutcome.CONTRADICTED)
+
+    pipeline._run_row_binding_check(state, 1, state.pages[1], bo, bo)
+
+    assert state.pages[1].table_ladder_disposition == FailureMode.TABLE_WITHHELD
+    assert state.pages[1].row_binding_contradicted_tables == [0]
+
+
+def test_unverifiable_without_acceptance_still_fails_closed(tmp_path, monkeypatch) -> None:
+    pipeline = _make_pipeline()
+    pdf_path = _ruled_pdf(tmp_path / "pdf")
+    state = _make_state(pdf_path)
+    bo = _bo(_TABLE_MD)
+    # No ladder acceptance event at all: UNVERIFIABLE must demote as before.
+    monkeypatch.setattr(pipeline, "_row_binding_applies", lambda *a, **kw: True)
+    _fake_row_binding(monkeypatch, TableOutcome.UNVERIFIABLE)
+
+    pipeline._run_row_binding_check(state, 1, state.pages[1], bo, bo)
+
+    assert state.pages[1].table_ladder_disposition == FailureMode.TABLE_UNVERIFIED
+    assert bo.status == PageStatus.WARNING
+
+
+def test_accepted_digest_mismatch_still_fails_closed(tmp_path, monkeypatch) -> None:
+    """A different shipped block (digest differs) is not protected."""
+    pipeline, state, bo, rung = _run_ladder_accept(tmp_path)
+    assert len(_events_of_kind(state, TABLE_LADDER_ACCEPTED_KIND)) == 1
+    # Ship different table bytes than the ladder judged.
+    bo.text = "| x | y |\n| --- | --- |\n| 99 | 88 |\n"
+    monkeypatch.setattr(pipeline, "_row_binding_applies", lambda *a, **kw: True)
+    _fake_row_binding(monkeypatch, TableOutcome.UNVERIFIABLE)
+
+    pipeline._run_row_binding_check(state, 1, state.pages[1], bo, bo)
+
+    assert state.pages[1].table_ladder_disposition == FailureMode.TABLE_UNVERIFIED
+    assert bo.status == PageStatus.WARNING
+
+
+def test_missing_witness_falls_back_to_page_scope(tmp_path) -> None:
+    pdf_path = _borderless_pdf(tmp_path / "pdf")
+    with prepare_table_witnesses(pdf_path, page_num=1, markdown=_TABLE_MD) as witnesses:
+        assert len(witnesses) == 1
+        w = witnesses[0]
+        assert w.status is WitnessStatus.MISSING
+        assert w.scope is WitnessScope.PAGE
+        assert w.crop_path is not None
+        assert w.crop_path.exists()
+
+
+def test_missing_witness_runs_ladder_instead_of_no_witness(tmp_path) -> None:
+    pipeline = _make_pipeline()
+    pdf_path = _borderless_pdf(tmp_path / "pdf")
+    state = _make_state(pdf_path)
+    bo = _bo(_TABLE_MD)
+    rung = _QueueRung([RungResult(rung="fake1", ok=True, verdict=_pass_verdict("high"))])
+
+    pipeline._run_table_judge_gate(state, 1, state.pages[1], bo, [rung])
+
+    assert rung.calls, "ladder never ran: still abstaining on MISSING"
+    assert state.pages[1].table_ladder_disposition is None
+    unverified = _events_of_kind(state, TABLE_LADDER_UNVERIFIED_KIND)
+    assert not any(e.data.get("cause") == CAUSE_NO_WITNESS for e in unverified)
+    assert not any(e.data.get("rung_trail") == [] for e in unverified)
+    accepted = _events_of_kind(state, TABLE_LADDER_ACCEPTED_KIND)
+    assert len(accepted) == 1
+    assert accepted[0].data.get("witness_scope") == "page"

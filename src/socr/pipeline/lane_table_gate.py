@@ -792,6 +792,22 @@ class TableGateLaneMixin:
         if not blocks:
             return False
         _out_lines = out.text.splitlines()
+        # Triforce #2: table_id -> digest the VLM ladder accepted for this
+        # page. The table-judge gate ran before this check on the same
+        # shipped text, so a text-layer UNVERIFIABLE on the same block must
+        # not erase that acceptance. CONTRADICTED is never exempted.
+        from socr.judge.table_verdict import TABLE_LADDER_ACCEPTED_KIND as _LADDER_ACCEPTED
+
+        _ladder_accepted_sha: dict[str, str] = {}
+        for _ev in getattr(state, "events", []) or []:
+            if getattr(_ev, "page_num", None) != page_num:
+                continue
+            if getattr(_ev, "kind", "") != _LADDER_ACCEPTED:
+                continue
+            _tid = str((_ev.data or {}).get("table_id", "") or "")
+            _sha = str((_ev.data or {}).get("markdown_sha256", "") or "")
+            if _tid and _sha:
+                _ladder_accepted_sha[_tid] = _sha
 
         def _valid_repairs(table_index: int) -> list[dict] | None:
             """#1282: the cells restored in this table, if the table that ships still carries
@@ -806,7 +822,7 @@ class TableGateLaneMixin:
             block_lines = _out_lines[_b.start : _b.end + 1]
             return reps if self._repairs_ship(reps, out, block_lines) else None
 
-        def _record(table_index: int, outcome: str, rows: list[dict], error: str = "") -> None:
+        def _record(table_index: int, outcome: str, rows: list[dict], error: str = "") -> bool:
             table_id = f"p{page_num}-t{table_index}"
             payload = table_payload(
                 page_num,
@@ -827,7 +843,17 @@ class TableGateLaneMixin:
                 payload["withheld_markdown"] = "\n".join(_out_lines[_b.start : _b.end + 1])
             ps.row_binding[table_id] = payload
             if outcome == TableOutcome.BOUND.value:
-                return
+                return False
+            # Triforce #2: a text-layer UNVERIFIABLE on the same shipped
+            # block the VLM ladder already accepted is not a demotion. The
+            # record above keeps the fact; no distrust event, no unverified
+            # mark, and no TABLE_UNVERIFIED overwrite. CONTRADICTED never
+            # takes this exemption (always fail-closed below).
+            if outcome == TableOutcome.UNVERIFIABLE.value:
+                _accepted_sha = _ladder_accepted_sha.get(table_id, "")
+                _shipped_sha = str(payload.get("table_sha", "") or "")
+                if _accepted_sha and _shipped_sha and _accepted_sha == _shipped_sha:
+                    return True
             kind = (
                 TABLE_ROW_BINDING_CONTRADICTED_KIND
                 if outcome == TableOutcome.CONTRADICTED.value
@@ -879,6 +905,7 @@ class TableGateLaneMixin:
                 )
             else:
                 ps.row_binding_unverifiable_tables.append(table_index)
+            return False
 
         worst = TableOutcome.BOUND.value
         try:
@@ -900,11 +927,12 @@ class TableGateLaneMixin:
                 rows = row_evidence_dicts(result)
                 # #1282: a table with a repaired row is never recorded BOUND (no mark lifts)
                 outcome = effective_outcome(result.outcome.value, bool(_valid_repairs(idx)))
-                _record(idx, outcome, rows)
+                _ladder_protected = _record(idx, outcome, rows)
                 if outcome == TableOutcome.CONTRADICTED.value:
                     worst = TableOutcome.CONTRADICTED.value
                 elif (
                     outcome == TableOutcome.UNVERIFIABLE.value
+                    and not _ladder_protected
                     and worst != TableOutcome.CONTRADICTED.value
                 ):
                     worst = TableOutcome.UNVERIFIABLE.value
@@ -914,14 +942,19 @@ class TableGateLaneMixin:
             )
             self.rollback_row_binding_page_state(state, page_num, ps)
             ps.row_binding_table_count = len(blocks)
+            _any_unprotected = False
             for idx, _block in enumerate(blocks):
-                _record(
+                _protected = _record(
                     idx,
                     TableOutcome.UNVERIFIABLE.value,
                     [],
                     error=f"check_error:{type(exc).__name__}",
                 )
-            worst = TableOutcome.UNVERIFIABLE.value
+                if not _protected:
+                    _any_unprotected = True
+            worst = (
+                TableOutcome.UNVERIFIABLE.value if _any_unprotected else TableOutcome.BOUND.value
+            )
         if worst == TableOutcome.BOUND.value:
             return False
         self._apply_row_binding_policy(
@@ -989,11 +1022,11 @@ class TableGateLaneMixin:
         table ship SUCCESS.
 
         Never raises and never silently passes: a table with no image
-        (MISSING, corroboration-contradicted AMBIGUOUS, or a failed page
+        (corroboration-contradicted AMBIGUOUS, or a failed page
         render), or any infra error while preparing witnesses or running
         the ladder, demotes that table to UNVERIFIED rather than being
-        skipped. Count-mismatch AMBIGUOUS is judged against a full-page
-        crop (GH-373) rather than abstained. Sets
+        skipped. Count-mismatch AMBIGUOUS and MISSING (Triforce #2) are
+        judged against a full-page crop (GH-373) rather than abstained. Sets
         ``ps.table_ladder_disposition`` -- NEVER ``bo.audit_passed`` (the
         winner-selection trap) and never mutates ``bo.failure_mode`` in
         place (the #252 round-1 rule: a finalized copy is demoted later, at
@@ -1121,11 +1154,11 @@ class TableGateLaneMixin:
                         "markdown_sha256": sha256_text(witness.markdown),
                     }
                     if witness.crop_path is None:
-                        # MISSING / corroboration-contradicted AMBIGUOUS /
-                        # page-render failed: not S1-shaped -- nobody could
-                        # look at this table at all. Count-mismatch
-                        # AMBIGUOUS with a page crop falls through and is
-                        # judged (GH-373).
+                        # Corroboration-contradicted AMBIGUOUS / MISSING
+                        # with a failed page render: not S1-shaped -- nobody
+                        # could look at this table at all. Count-mismatch
+                        # AMBIGUOUS and MISSING (Triforce #2) with a page
+                        # crop fall through and are judged (GH-373).
                         table_results.append(
                             TableLadderResult(
                                 table_id=witness.table_id,
@@ -1523,6 +1556,20 @@ class TableGateLaneMixin:
                         "table_id": result.table_id,
                         "rung_trail": rung_trail,
                         "witness_scope": scope_by_table.get(result.table_id, "none"),
+                        # Triforce #2: the digest of the table bytes the ladder
+                        # judged, so the text-layer row-binding check that runs
+                        # after this gate can tell "the same shipped block the
+                        # VLM accepted" from a different table. ACCEPTED only
+                        # (the row-binding exemption reads only this kind).
+                        **(
+                            {
+                                "markdown_sha256": witness_identity.get(result.table_id, {}).get(
+                                    "markdown_sha256", ""
+                                )
+                            }
+                            if kind is TABLE_LADDER_ACCEPTED_KIND
+                            else {}
+                        ),
                         # P1: the two overruling reasons. Absent on an ordinary
                         # ladder acceptance, which is a different fact.
                         **(
