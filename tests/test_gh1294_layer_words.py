@@ -193,7 +193,7 @@ def test_page_reference_excuses_a_stamp_repeated_at_the_top_of_every_page(tmp_pa
     with pymupdf.open(path) as doc:
         detector._read_document_furniture(doc)
         a = detector._own_layer_word_reference(doc[0])
-    assert a == ("inflation remained elevated", "", "")
+    assert a == ("inflation remained elevated", "", "", "")
 
 
 # --- the clause --------------------------------------------------------------------------
@@ -536,7 +536,9 @@ def test_a_page_missing_words_is_kept_on_resume_and_an_error_one_is_reprocessed(
     resume: list[int] = []
     with monkeypatch.context() as m:
         if reassessment == "failed":
-            m.setattr(BornDigitalDetector, "_own_layer_word_reference", lambda s, p: ("", "", ""))
+            m.setattr(
+                BornDigitalDetector, "_own_layer_word_reference", lambda s, p: ("", "", "", "")
+            )
         _run(out, pdf, monkeypatch, lose_label=True, pages_read=resume, ladder=True)
     assert 2 in resume and 1 not in resume, resume
     assert _first_page(out) == before

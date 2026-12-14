@@ -968,6 +968,9 @@ class PageAssessment:
     #: #1510: the short labels inside the page's chart and image boxes (``CPI``,
     #: ``M2``), owed when no figure picture ships. In memory only.
     own_layer_figure_short_tokens: str = ""
+    #: TeX ligature split fragments the layer printed (``e``:``ective``), so the
+    #: words clause can rescue them against whole shipped words. In memory only.
+    own_layer_split_fragments: str = ""
     #: #1306: the glyphs the page PAINTS (``damaged_layer.painted_form``): the text read
     #: ignoring ``/ActualText`` replacement text, minus invisible (render mode 3 or alpha 0)
     #: and off-page text. A hidden accessibility wrapper is in the extracted layer but not
@@ -1722,6 +1725,7 @@ class BornDigitalDetector(_PriorOcrLayerMixin, _NativeExtractionMixin, _MathSign
             assessment.own_layer_word_reference,
             assessment.own_layer_figure_words,
             assessment.own_layer_figure_short_tokens,
+            assessment.own_layer_split_fragments,
         ) = self._own_layer_word_reference(page)
         assessment.painted_layer_text = self._painted_layer_text(page)
         # #1144 round 4: the page's /Rotate value, needed by the prose-recovery

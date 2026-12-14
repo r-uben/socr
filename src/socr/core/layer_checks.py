@@ -872,6 +872,8 @@ def _missing_words_outcome(
     reference = reference if isinstance(reference, str) else ""
     figure = figure if isinstance(figure, str) else ""
     figure_short = figure_short if isinstance(figure_short, str) else ""
+    split_fragments = getattr(p, "own_layer_split_fragments", "")
+    split_fragments = split_fragments if isinstance(split_fragments, str) else ""
     # Either field counts: a page whose only words sit in a chart is still checked --
     # including a chart whose only labels are short (``CPI`` alone, #1510).
     if not reference.strip() and not figure.strip() and not figure_short.strip():
@@ -883,7 +885,7 @@ def _missing_words_outcome(
     shipped = _HTML_COMMENT_RE.sub(" ", _IMAGE_LINK_RE.sub(" ", text))
     missing = tuple(
         missing_words(
-            WordReference(reference, figure, figure_short),
+            WordReference(reference, figure, figure_short, split_fragments),
             reading_numbers_text(shipped, output.page_num),
             figure_shipped=bool(_IMAGE_LINK_RE.search(text)),
             excused=_stripped_footnote_words(output, p),

@@ -167,6 +167,8 @@ class PageState:
     #: #1510: short labels inside the page's chart and image boxes (``CPI``, ``M2``),
     #: owed when no figure picture ships. Empty = not checked. In memory only.
     own_layer_figure_short_tokens: str = ""
+    #: TeX ligature split fragments (``e``:``ective``); in memory only.
+    own_layer_split_fragments: str = ""
     #: #1306: the glyphs the page paints, from ``PageAssessment.painted_layer_text``; ``None`` =
     #: not read. The evidence that a footnote wrapper in the layer is hidden text. In memory.
     painted_layer_text: str | None = None
@@ -1073,6 +1075,7 @@ class DocumentState:
                 ps.own_layer_figure_short_tokens = (
                     getattr(pa, "own_layer_figure_short_tokens", "") or ""
                 )
+                ps.own_layer_split_fragments = getattr(pa, "own_layer_split_fragments", "") or ""
                 ps.painted_layer_text = getattr(pa, "painted_layer_text", None)
                 # #1156: a failed scan is "unknown", which is not trust. #1027 keeps its own,
                 # narrower key (``invisible_text_over_raster``) and is not widened here.
