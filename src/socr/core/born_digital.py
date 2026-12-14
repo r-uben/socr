@@ -78,9 +78,12 @@ from socr.core.native_extraction import (  # noqa: F401
     _is_lane_stacked,
     _line_is_in_region_text,
     _NativeExtractionMixin,
+    _page_is_chart_dominant,
     _region_token_index,
     _regions_are_band_siblings,
+    _table_bbox_inside_chart,
     _union_coverage,
+    _word_outside_chart,
     clean_native_text,
     count_digit_corruption,
 )
