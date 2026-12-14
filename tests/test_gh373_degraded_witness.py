@@ -300,9 +300,9 @@ class TestCountMismatchIsJudged:
         assert table_row not in result_on.markdown
 
     def test_accepting_count_mismatch_differs_from_missing(self, tmp_path: Path) -> None:
-        """Count mismatch (1 box, 2 blocks) is judged; MISSING (0 boxes)
-        still abstains. Same accepting rung, same process(), only the
-        locator geometry changes."""
+        """Triforce #2: both count mismatch (1 box, 2 blocks) and MISSING
+        (0 boxes) are judged on the page now. Same accepting rung, same
+        process(), only the locator geometry changes."""
         mismatch = _process(
             UnifiedPipeline(_make_config()),
             _ruled_pdf(tmp_path / "mismatch", "doc.pdf"),
@@ -320,13 +320,15 @@ class TestCountMismatchIsJudged:
 
         assert _unverified(mismatch.error) is False
         assert _rejected(mismatch.error) is False
-        assert _unverified(missing.error) is True
+        # Triforce #2: MISSING is judged on the page too, so the accepting
+        # rung accepts it instead of abstaining as UNVERIFIED.
+        assert _unverified(missing.error) is False
         assert _rejected(missing.error) is False
 
     def test_accepting_count_mismatch_differs_from_corroboration_contradicted(
         self, tmp_path: Path
     ) -> None:
-        """Only count-mismatch AMBIGUOUS gets the degraded look.
+        """Count-mismatch AMBIGUOUS and MISSING get the degraded look.
         Corroboration-contradicted AMBIGUOUS keeps abstaining."""
         mismatch = _process(
             UnifiedPipeline(_make_config()),

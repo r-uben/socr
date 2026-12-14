@@ -292,7 +292,8 @@ class TestGateSkipRules:
 
 class TestWitnessFailOpen:
     def test_missing_witness_is_unverified(self, tmp_path: Path) -> None:
-        """Borderless page: 0 located boxes -> WitnessStatus.MISSING -> UNVERIFIED."""
+        """Triforce #2: borderless page (0 located boxes) falls back to a
+        page-scope witness, so the accepting rung IS reached and accepts."""
         pipeline = _make_pipeline()
         pdf_path = _borderless_pdf(tmp_path)
         state = _make_state(pdf_path)
@@ -302,32 +303,13 @@ class TestWitnessFailOpen:
         rung = _accept_rung()
         pipeline._run_table_judge_gate(state, 1, ps, bo, [rung])
 
-        assert ps.table_ladder_disposition == FailureMode.TABLE_UNVERIFIED
-        assert rung.calls == []  # never reached: witness never LOCATED
-        events = _events_of_kind(state, TABLE_LADDER_UNVERIFIED_KIND)
-        assert len(events) == 1
-        # No rung ever ran for a witness that was never LOCATED -- an empty
-        # rung trail, not an absent one (GH-353 rung-trail follow-up).
-        #
-        # GH-560: and the record says so outright. This terminal used to be
-        # labelled "infra problem, retryable on resume" like a rung outage,
-        # which promised a retry nothing performs -- the P1 latch correctly
-        # does not fire for a no-witness terminal, so the document is skipped
-        # on the next run.
-        # GH-581: the unverified event's cause/latched/guard_detail keys.
-        # This page never latched (nothing was unavailable -- it was simply
-        # unwitnessed), and its cause names that.
-        assert events[0].data == {
-            "table_id": "p1-t0",
-            "rung_trail": [],
-            "witness_scope": "none",
-            "retryable": False,
-            "guard_detail": None,
-            "latched": False,
-            "cause": "no_witness",
-        }
-        assert "no table witness could be prepared" in events[0].detail
-        assert "retryable on resume" not in events[0].detail
+        assert ps.table_ladder_disposition is None
+        assert len(rung.calls) == 1  # reached: page fallback was judged
+        assert _events_of_kind(state, TABLE_LADDER_UNVERIFIED_KIND) == []
+        accepted = _events_of_kind(state, TABLE_LADDER_ACCEPTED_KIND)
+        assert len(accepted) == 1
+        assert accepted[0].data["witness_scope"] == "page"
+        assert accepted[0].data["rung_trail"] != []
 
     def test_count_mismatch_ambiguous_is_judged_not_abstained(self, tmp_path: Path) -> None:
         """1 box, 2 emitted blocks -> count mismatch -> AMBIGUOUS with a page
@@ -511,20 +493,20 @@ class TestLadderOutcomes:
         assert ps.table_ladder_disposition is None
         events = _events_of_kind(state, TABLE_LADDER_ACCEPTED_KIND)
         assert len(events) == 1
-        assert events[0].data == {
-            "table_id": "p1-t0",
-            "rung_trail": [
-                {
-                    "rung": "fake1",
-                    "ok": True,
-                    "executing": pipeline.config.table_judge_rung1_model,
-                    "error": "",
-                    "unavailable": False,
-                    "refusal": False,
-                }
-            ],
-            "witness_scope": "located",
-        }
+        assert events[0].data["table_id"] == "p1-t0"
+        assert events[0].data["witness_scope"] == "located"
+        assert events[0].data["rung_trail"] == [
+            {
+                "rung": "fake1",
+                "ok": True,
+                "executing": pipeline.config.table_judge_rung1_model,
+                "error": "",
+                "unavailable": False,
+                "refusal": False,
+            }
+        ]
+        # Triforce #2 additive key: digest the row-binding check matches.
+        assert events[0].data["markdown_sha256"]
 
     def test_rejected_mismatch_sets_withheld_disposition_and_emits_withheld_event(
         self, tmp_path: Path
@@ -980,6 +962,8 @@ class TestRetryLatchNonLatchingControls:
         )
 
     def test_missing_witness_does_not_latch(self, tmp_path: Path) -> None:
+        """Triforce #2: a MISSING witness now judges on the page (accepted
+        here), so there is no UNVERIFIED terminal to latch either."""
         pipeline = _make_pipeline()
         pdf_path = _borderless_pdf(tmp_path)
         state = _make_state(pdf_path)
@@ -988,7 +972,7 @@ class TestRetryLatchNonLatchingControls:
 
         pipeline._run_table_judge_gate(state, 1, ps, bo, [_accept_rung()])
 
-        assert ps.table_ladder_disposition == FailureMode.TABLE_UNVERIFIED
+        assert ps.table_ladder_disposition is None
         assert ps.table_judge_retry_pending is False
 
     def test_empty_rung_list_configured_off_does_not_latch(self, tmp_path: Path) -> None:

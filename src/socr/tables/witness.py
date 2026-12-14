@@ -73,8 +73,13 @@ the HEADER_MANGLED catch the first live run hid by abstaining.
 
 Corroboration-contradicted ``AMBIGUOUS`` does **not** get a page crop.
 Counts matched and the index pairing is known-wrong; showing any crop
-(swapped, merged, or the page) would be another guess. ``MISSING`` stays
-¬S1: no geometric evidence a table region exists.
+(swapped, merged, or the page) would be another guess.
+
+Triforce #2: ``MISSING`` (zero located boxes, e.g. a borderless or
+rotated/landscape table the geometric detectors miss) also falls back to
+``WitnessScope.PAGE`` when the page renders. Abstaining with
+``CAUSE_NO_WITNESS`` never ran the ladder at all on such pages; the full
+page image is the same evidence the count-mismatch path already judges.
 
 Crops are rendered into temp files with caller-owned lifetime scoped to a
 context manager, guaranteeing unlink on exit so a gate that raises mid-ladder
@@ -107,7 +112,8 @@ class WitnessStatus(str, Enum):
     #: Exactly one box paired with this block — the crop is trustworthy.
     LOCATED = "located"
     #: The page located zero boxes for its blocks — no geometric anchor at all
-    #: (e.g. a borderless table). No crop is rendered.
+    #: (e.g. a borderless table). Triforce #2: the witness falls back to a
+    #: full-page crop (WitnessScope.PAGE) when the page renders.
     MISSING = "missing"
     #: Block count and box count on the page disagree (locator over-merge,
     #: an extra spurious box, ...) — no box can be confidently assigned to
@@ -125,9 +131,10 @@ class WitnessScope(str, Enum):
 
     #: 1:1 box crop. Status is LOCATED.
     LOCATED = "located"
-    #: Full-page image. Status is count-mismatch AMBIGUOUS.
+    #: Full-page image. Status is count-mismatch AMBIGUOUS, or MISSING
+    #: (Triforce #2 fallback) when no box was located but the page renders.
     PAGE = "page"
-    #: No image. MISSING, corroboration-contradicted AMBIGUOUS, or render failure.
+    #: No image. Corroboration-contradicted AMBIGUOUS or render failure.
     NONE = "none"
 
 
@@ -141,9 +148,9 @@ class TableWitness:
     markdown: str  # the emitted block's own markdown (header + separator + rows)
     status: WitnessStatus
     box: TableBox | None = None  # set only when status == LOCATED
-    crop_path: Path | None = None  # set when a crop was rendered (LOCATED or
-    # count-mismatch AMBIGUOUS); valid only for the lifetime of the
-    # ``prepare_table_witnesses`` context.
+    crop_path: Path | None = None  # set when a crop was rendered (LOCATED,
+    # count-mismatch AMBIGUOUS, or Triforce #2 MISSING page fallback);
+    # valid only for the lifetime of the ``prepare_table_witnesses`` context.
     boxes_found_on_page: int = 0  # diagnostic: len(locate_tables(page))
     note: str = ""
     scope: WitnessScope = WitnessScope.NONE
@@ -216,8 +223,10 @@ def prepare_table_witnesses(
                 )
             # Count-mismatch AMBIGUOUS (from _classify, not corroboration)
             # gets one full-page crop shared by every block on the page.
+            # Triforce #2: MISSING (zero boxes) does too -- a borderless or
+            # rotated table the detectors miss is still judged on the page.
             page_crop: Path | None = None
-            if status is WitnessStatus.AMBIGUOUS:
+            if status in (WitnessStatus.AMBIGUOUS, WitnessStatus.MISSING):
                 page_crop = _render_page_safe(pdf_path, page_num, crop_dpi)
                 if page_crop is not None:
                     crop_paths.append(page_crop)
@@ -276,7 +285,10 @@ def prepare_table_witnesses(
                     )
                     crop_path = None
                     scope = WitnessScope.NONE
-                    if status is WitnessStatus.AMBIGUOUS and page_crop is not None:
+                    if (
+                        status in (WitnessStatus.AMBIGUOUS, WitnessStatus.MISSING)
+                        and page_crop is not None
+                    ):
                         crop_path = page_crop
                         scope = WitnessScope.PAGE
                     witnesses.append(

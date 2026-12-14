@@ -39,6 +39,7 @@ silently dropped from the note either -- see the ``not_retryable`` bucket in
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -50,6 +51,7 @@ from socr.core.result import FailureMode, PageOutput, PageStatus  # noqa: E402
 from socr.core.state import DocumentState  # noqa: E402
 from socr.judge.table_verdict import TABLE_LADDER_UNVERIFIED_KIND  # noqa: E402
 from socr.pipeline.orchestrator import UnifiedPipeline  # noqa: E402
+from socr.tables.witness import TableWitness, WitnessScope, WitnessStatus  # noqa: E402
 
 _TABLE_MD = "| a | b |\n| --- | --- |\n| 1 | 2 |\n"
 
@@ -117,6 +119,43 @@ def _run(pdf: Path, rungs: list) -> DocumentState:
     return state
 
 
+class _StubWitnessCtx:
+    def __init__(self, witnesses: list[TableWitness]) -> None:
+        self._witnesses = witnesses
+
+    def __enter__(self):
+        return self._witnesses
+
+    def __exit__(self, *a):
+        return False
+
+
+def _run_unwitnessed(tmp_path: Path, rungs: list) -> DocumentState:
+    """Triforce #2: a borderless page is now judged on the page image, so
+    it no longer makes a ``no_witness`` terminal. Stub a genuinely
+    crop-less witness (MISSING + NONE, e.g. a failed page render) to keep
+    measuring the no-witness wording."""
+    pipeline = _pipeline()
+    pdf_path = _ruled_pdf(tmp_path / "stubbed")
+    state, out = _state(pdf_path)
+    witnesses = [
+        TableWitness(
+            table_id="p1-t0",
+            page_num=1,
+            block_index=0,
+            markdown=_TABLE_MD,
+            status=WitnessStatus.MISSING,
+            scope=WitnessScope.NONE,
+        )
+    ]
+    with patch(
+        "socr.tables.witness.prepare_table_witnesses",
+        return_value=_StubWitnessCtx(witnesses),
+    ):
+        pipeline._run_table_judge_gate(state, 1, state.pages[1], out, rungs)
+    return state
+
+
 def _unverified_event(state: DocumentState):
     events = [e for e in state.events if getattr(e, "kind", "") == TABLE_LADDER_UNVERIFIED_KIND]
     assert len(events) == 1, f"expected one unverified terminal, got {events}"
@@ -125,7 +164,7 @@ def _unverified_event(state: DocumentState):
 
 def test_a_witness_with_no_crop_is_not_called_retryable(tmp_path: Path) -> None:
     """The bug: no rung ran, no witness existed, and the record promised a retry."""
-    state = _run(_borderless_pdf(tmp_path / "b"), [])
+    state = _run_unwitnessed(tmp_path / "b", [])
 
     event = _unverified_event(state)
     assert event.data["rung_trail"] == [], "a rung ran; this is not the no-witness case"
@@ -171,7 +210,7 @@ def test_the_document_note_separates_the_two(tmp_path: Path) -> None:
     operator reads this sentence and decides whether to re-run."""
     pipeline = _pipeline()
 
-    unwitnessed = _run(_borderless_pdf(tmp_path / "nb"), [])
+    unwitnessed = _run_unwitnessed(tmp_path / "nb", [])
     note = pipeline._table_judge_ladder_note(unwitnessed)
     assert note is not None, "a TABLE_UNVERIFIED page produced no document note"
     assert "no table witness could be prepared" in note
@@ -201,7 +240,7 @@ def test_a_page_holding_both_kinds_reports_both(tmp_path: Path) -> None:
     from socr.core.audit_log import AuditEvent
 
     pipeline = _pipeline()
-    state = _run(_borderless_pdf(tmp_path / "mb"), [])
+    state = _run_unwitnessed(tmp_path / "mb", [])
     event = _unverified_event(state)
     assert event.data.get("retryable") is False
 
@@ -233,7 +272,7 @@ def test_the_disposition_and_the_latch_are_untouched(tmp_path: Path) -> None:
     """#560 asks for wording only. If this fix moved the page out of
     TABLE_UNVERIFIED, or started latching a no-witness terminal, it would be
     changing document status and resume behaviour under cover of a rewording."""
-    unwitnessed = _run(_borderless_pdf(tmp_path / "db"), [])
+    unwitnessed = _run_unwitnessed(tmp_path / "db", [])
     ps = unwitnessed.pages[1]
 
     assert ps.table_ladder_disposition is FailureMode.TABLE_UNVERIFIED, (
@@ -262,7 +301,7 @@ def test_the_wording_survives_a_resume(tmp_path: Path) -> None:
     import json
 
     pipeline = _pipeline()
-    first = _run(_borderless_pdf(tmp_path / "rb"), [])
+    first = _run_unwitnessed(tmp_path / "rb", [])
     original = pipeline._table_judge_ladder_note(first)
     assert original is not None and "no table witness could be prepared" in original
 
@@ -277,7 +316,7 @@ def test_the_wording_survives_a_resume(tmp_path: Path) -> None:
 
     # A fresh run over the same document, with nothing in memory. This is the
     # real restore entry point, reading the sidecar just flushed above.
-    resumed, page_out = _state(_borderless_pdf(tmp_path / "rb"))
+    resumed, page_out = _state(first.handle.path)
     resumed.pages[1].attempts.clear()
     resumed.pages[1].best_output = None
     assert not resumed.events
