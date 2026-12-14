@@ -26,6 +26,64 @@ from socr.core.native_links import (
 logger = logging.getLogger("socr.core.born_digital")
 
 
+def _table_bbox_inside_chart(bbox, chart_boxes) -> bool:
+    """True when chart regions cover most of a detected-table bbox.
+
+    Triforce #1: ``find_tables`` can return a box over a chart's own tick
+    grid. "Most" is the union coverage already used for regions
+    (``_REGION_COVERAGE_DROP``): a box mostly covered by chart regions is
+    chart content, and partial overlap keeps the table verdict, so a mixed
+    page never loses its genuine table. Never raises.
+    """
+    try:
+        x0, y0, x1, y1 = (float(v) for v in bbox)
+        inner = fitz.Rect(x0, y0, x1, y1)
+        if not inner.is_valid or inner.is_empty:
+            return False
+        return _union_coverage(inner, list(chart_boxes)) >= _REGION_COVERAGE_DROP
+    except Exception:
+        return False
+
+
+def _word_outside_chart(word, chart_boxes) -> bool:
+    """True when a PyMuPDF word's top-left corner lies in no chart region.
+
+    Same convention as ``_word_in_any_bbox`` (re-implemented locally: that
+    helper is private to ``socr.tables.chart_clusters`` and this module may
+    not import privates across packages). Never raises.
+    """
+    try:
+        wx, wy = word[0], word[1]
+    except (TypeError, IndexError):
+        return True
+    for b in chart_boxes:
+        if b.x0 <= wx <= b.x1 and b.y0 <= wy <= b.y1:
+            return False
+    return True
+
+
+def _page_is_chart_dominant(page: fitz.Page) -> bool:
+    """True when both chart detectors agree this page is chart-dominant.
+
+    Triforce #1: ``chart_region_bboxes`` clusters drawing ink, which on a
+    ruled table merges the table's own rules into the "chart" bbox. The
+    page-level verdict ``has_chart_marks`` requires actual chart data
+    marks, so masking by region bboxes alone would demote ruled tables
+    with a small bar. Masking requires both signals; a page whose chart
+    signal stands on the table's own frame keeps its table verdict.
+    Never raises; a detector failure abstains from masking.
+    """
+    try:
+        from socr.figures.extractor import has_chart_marks
+        from socr.tables.reconstruct import chart_region_bboxes
+
+        if not has_chart_marks(page):
+            return False
+        return bool(chart_region_bboxes(page))
+    except Exception:
+        return False
+
+
 # GH-994: a "Table N" / "TABLE IV" caption at the start of a line.
 _TABLE_CAPTION_RE = re.compile(r"^\s*(Table|TABLE)\s+([0-9]+[A-Za-z]?|[IVXLC]+)\b")
 # GH-994: a horizontal stroke is a drawn line within this many pt of level, or a filled
@@ -464,6 +522,15 @@ class _NativeExtractionMixin:
         Describing this gate as co-occupancy only is how the bug gets
         reintroduced from the docstring (GH-348).
 
+        Triforce #1: when ``chart_region_bboxes`` positively identifies
+        vector chart/plot regions on this page, words and detected tables
+        inside those regions are chart content, not table evidence. Both
+        passes run on the remainder of the page only: a ``find_tables``
+        result whose bbox lies wholly inside a chart region does not count,
+        and the lane gate runs over words outside chart regions. A genuine
+        table outside the chart regions still fires (fail-closed), so a
+        mixed chart-plus-table page keeps ``has_tables=True``.
+
         Pass 2 is the path GH-248 names, and it is reached ONLY when pass 1
         returns nothing — see ``TestDetectTablesFallthrough`` in
         ``tests/test_gh248_lane_reuse.py``, which pins this method rather than
@@ -474,7 +541,32 @@ class _NativeExtractionMixin:
         # caller), so an unset memo falls back to measuring -- it must never
         # reuse another page's regions, which is why the memo is reset per page.
         memo = getattr(self, "_detected_regions_this_page", None)
-        found, _bboxes = memo if memo is not None else self._detect_table_regions(page)
+        found, bboxes = memo if memo is not None else self._detect_table_regions(page)
+
+        from socr.tables.reconstruct import chart_region_bboxes
+
+        try:
+            chart_boxes = list(chart_region_bboxes(page) or [])
+        except Exception:
+            chart_boxes = []
+
+        if chart_boxes and _page_is_chart_dominant(page):
+            if found:
+                if not bboxes:
+                    # A bbox-less table cannot be shown to be chart content;
+                    # fail closed and keep the table verdict.
+                    return True
+                if any(not _table_bbox_inside_chart(b, chart_boxes) for b in bboxes):
+                    return True
+            try:
+                words = page.get_text("words")
+            except Exception:
+                return False
+            outside = [w for w in words if _word_outside_chart(w, chart_boxes)]
+            from socr.tables.reconstruct import has_recurring_numeric_columns
+
+            return has_recurring_numeric_columns(outside)
+
         if found:
             return True
 

@@ -32,6 +32,10 @@ transcription errors:
 - A table whose rows carry no labels in print. If the printed table has no row
   labels, the transcription must not invent them, and an empty first column is
   faithful.
+- Graphical plots, curves, and multi-panel charts cannot be transcribed as
+  Markdown text or tables. Image links, figure placeholders, or axis and
+  caption transcriptions are faithful provided all captions, notes, prose,
+  equations, and actual tables are accurate and no data values are invented.
 
 Still reject, wherever it occurs: a wrong or missing number, a wrong or
 missing sign (a dropped minus, a swapped parenthesis), a missing or extra row
@@ -62,3 +66,4 @@ suggested_action, confidence, issues):
 - "suggested_action": "accept" if faithful; otherwise "retry_same" if the same
   engine might fix it (e.g. transient truncation) or "escalate_engine" if a
   stronger/different engine is needed (e.g. dense math the current engine garbled).
+  Escape backslashes as \\ in JSON string values (LaTeX commands such as \beta must be valid JSON).
