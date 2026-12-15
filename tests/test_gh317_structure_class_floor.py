@@ -1334,14 +1334,15 @@ def test_paired_process_regression(tmp_path: Path, caplog: pytest.LogCaptureFixt
     assert UNIQUE_NATIVE_ROW not in blob_page.text
     assert UNIQUE_NATIVE_ROW not in replay_md
 
-    # The floor is whole-page: page one's own prose is withheld along with its
-    # grid, at EVERY surface. Page two is untouched, which is what says the
-    # floor is scoped to the page that failed.
+    # Booktabs table bbox fallback bounds the table region independently of
+    # reconstruction, so #1266's geometry floor withholds the table (asserted
+    # via UNIQUE_NATIVE_ROW above) while preserving page one's surrounding
+    # prose at EVERY surface. Page two is untouched.
     for surface in (md_floor, frag_floor, winning_text_floor, blob_page.text, replay_md):
         assert "[page 1 failed: unverifiable table — see image]" in surface
         assert "![Failed table page 1](figures/failed_table_p1.png)" in surface
-        assert PROSE_BEFORE not in surface
-        assert PROSE_AFTER not in surface
+        assert PROSE_BEFORE in surface
+        assert PROSE_AFTER in surface
 
     assert PROSE_PAGE_TWO in md_floor
     assert PROSE_PAGE_TWO in replay_md

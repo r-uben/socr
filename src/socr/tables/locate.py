@@ -108,7 +108,7 @@ def _ruled_tables(page) -> list[TableBox]:
     return out
 
 
-def _booktabs_tables(page) -> list[TableBox]:
+def booktabs_tables(page) -> list[TableBox]:
     """Tables localised from their horizontal rules (top/mid/bottom).
 
     Groups long horizontal drawn lines into vertically-contiguous bands that share
@@ -117,6 +117,9 @@ def _booktabs_tables(page) -> list[TableBox]:
     """
     rules = _horizontal_rules(page)
     return bands_from_rules(rules, page.rect, source="booktabs")
+
+
+_booktabs_tables = booktabs_tables
 
 
 def bands_from_rules(

@@ -1731,10 +1731,10 @@ class BornDigitalDetector(_PriorOcrLayerMixin, _NativeExtractionMixin, _MathSign
             # chart pages), fall back to the vector booktabs rule-band detector
             # so the table region is bounded and surrounding prose can survive.
             try:
-                from socr.tables.locate import _booktabs_tables
+                from socr.tables.locate import booktabs_tables
 
                 bt_boxes: list[tuple[float, float, float, float]] = []
-                for tb in _booktabs_tables(page):
+                for tb in booktabs_tables(page):
                     x0, y0, x1, y1 = (float(v) for v in tb.bbox)
                     if all(math.isfinite(v) for v in (x0, y0, x1, y1)) and x1 > x0 and y1 > y0:
                         bt_boxes.append((x0, y0, x1, y1))

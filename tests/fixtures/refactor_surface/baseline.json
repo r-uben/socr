@@ -30,7 +30,7 @@
     "src/socr/core/born_digital.py": {
       "BornDigitalDetector.__init__": "function:9c69c9f6646134dc7894619eda43ffac1fc7cb81192ba1bdfcb8681c72c8f6a8",
       "BornDigitalDetector._assess_page": "function:9a2c6ecdc2417bae5cf88a61bf5f3bb8cd1c2022ae066bc7f921b58a069e2370",
-      "BornDigitalDetector._assess_page_impl": "function:34191e372e6c4d1d562f6a6754b3d3893394226fd30f0e853329f4b09980cc94",
+      "BornDigitalDetector._assess_page_impl": "function:43fbd39fa5aa4663fb7e9dcef6340851c32b72259722003e2f6defea84150ea0",
       "BornDigitalDetector._assess_page_signals": "function:e43156316d958c040f7a551159229f6ae393e41df170d5e253ee96e593d0c543",
       "BornDigitalDetector._assess_prior_ocr_layer": "function:7a62340a8b1498d95c4a4b1b06a4f7382da2d4b68a5bee9f5511b9b6f6a78a26",
       "BornDigitalDetector._check_token_coverage": "function:ca48a306665418a88851b810019e5706f527fe90d329704a187e3ca442634208",
