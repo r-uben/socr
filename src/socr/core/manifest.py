@@ -1518,6 +1518,33 @@ def _select_page_output_tagged(
             # only status and failure mode change. ``audit_passed`` is the winner-selection
             # flag and stays as it was.
             winner = p.best_output
+            # #1552: a ``chart_asset`` winner ships ``native_text`` alongside its chart
+            # PNG, so native-text distrust predicates must demote it IN PLACE (keeping
+            # ``engine="chart_asset"`` and the chart image ref intact, never clean SUCCESS).
+            if (
+                winning_engine.startswith(_NATIVE_TEXT_LANES)
+                and not winning_engine.startswith("native")
+                and winner.status is PageStatus.SUCCESS
+            ):
+                _chart_native_mode: FailureMode | None = None
+                if _invisible_text_suspect(p):
+                    _chart_native_mode = FailureMode.NATIVE_INVISIBLE_TEXT_SCAN
+                elif minus_as_digit_suspect(p):
+                    _chart_native_mode = FailureMode.NATIVE_MINUS_AS_DIGIT
+                elif garbled_math_suspect(p) or unrecovered_corrupt_math_suspect(p):
+                    _chart_native_mode = FailureMode.NATIVE_GARBLED_MATH
+                elif native_prose_layout_suspect(p):
+                    _chart_native_mode = FailureMode.NATIVE_PROSE_LAYOUT_CORRUPT
+                if _chart_native_mode is not None:
+                    winner = replace(
+                        winner,
+                        status=PageStatus.WARNING,
+                        failure_mode=(
+                            _chart_native_mode
+                            if winner.failure_mode is FailureMode.NONE
+                            else winner.failure_mode
+                        ),
+                    )
             # A numeric defect concerns the native reading, not the selection of its
             # bytes. Keep modifications such as in-place equation crops intact.
             if (

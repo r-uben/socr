@@ -31,6 +31,10 @@ import pytest
 
 from socr.core.born_digital import BornDigitalDetector, detect_garbled_math
 from socr.core.config import EngineType, PipelineConfig
+from socr.core.document import DocumentHandle
+from socr.core.manifest import SelectionProvenance, _select_page_output_tagged
+from socr.core.result import PageOutput
+from socr.core.state import DocumentState
 from socr.core.native_math_signals import (
     _advp_colon_decimal_hits,
     _flattened_math_exponents,
@@ -241,3 +245,64 @@ def test_advp_colon_and_flattened_exponents_demote_at_shipping_boundary(
     assert sidecar2["status"] == PageStatus.WARNING.value
     assert sidecar2["failure_mode"] == FailureMode.NATIVE_GARBLED_MATH.value
     assert res2.status is not DocumentStatus.SUCCESS
+
+
+def _chart_asset_state(
+    pdf_path: Path, native_text: str, **flags
+) -> tuple[DocumentState, PageOutput]:
+    """A passing ``chart_asset`` winner over a born-digital page with the given native flags.
+
+    The chart lane ships ``native_text`` with a PNG ref appended, so a flag
+    about ``native_text`` contradicts this winner exactly as it contradicts a
+    ``native`` winner (#1552). ``needs_ocr_enhancement`` plus the attempt makes
+    the native fallback a WARNING, never a clean SUCCESS.
+    """
+    state = DocumentState(handle=DocumentHandle.from_path(pdf_path))
+    page = state.pages[1]
+    page.is_born_digital = True
+    page.native_text = native_text
+    page.needs_ocr_enhancement = True
+    for key, value in flags.items():
+        setattr(page, key, value)
+    best = PageOutput(
+        page_num=1,
+        text=native_text + "\n\n![chart](figures/page-1.png)",
+        status=PageStatus.SUCCESS,
+        engine="chart_asset",
+        audit_passed=True,
+    )
+    page.best_output = best
+    page.attempts.append(best)
+    return state, best
+
+
+def test_chart_asset_winner_with_mojibake_does_not_ship_success(tmp_path: Path) -> None:
+    """#1552: a passing chart winner over unrecovered math mojibake falls through to WARNING."""
+    pdf = _make_pdf(tmp_path / "chart_moji.pdf", "chart page body text\n")
+    state, _best = _chart_asset_state(
+        pdf,
+        "The boundary condition is s ð 0 and y Þ 1 in equilibrium.\n",
+        garbled_math_signals={"mojibake": 2},
+    )
+    out, _prov = _select_page_output_tagged(state, 1)
+    assert out.engine == "chart_asset"
+    assert "![chart](figures/page-1.png)" in out.text
+    assert out.status is PageStatus.WARNING
+    assert out.failure_mode is FailureMode.NATIVE_GARBLED_MATH
+    assert out.status is not PageStatus.SUCCESS
+
+
+def test_chart_asset_winner_with_minus_as_digit_does_not_ship_success(tmp_path: Path) -> None:
+    """#1552: a passing chart winner over a minus-as-digit layer falls through to WARNING."""
+    pdf = _make_pdf(tmp_path / "chart_minus.pdf", "chart page body text\n")
+    state, _best = _chart_asset_state(
+        pdf,
+        "The value 2 44 appears in the table.\n",
+        minus_as_digit_hits=1,
+    )
+    out, _prov = _select_page_output_tagged(state, 1)
+    assert out.engine == "chart_asset"
+    assert "![chart](figures/page-1.png)" in out.text
+    assert out.status is PageStatus.WARNING
+    assert out.status is not PageStatus.SUCCESS
+    assert out.failure_mode is FailureMode.NATIVE_MINUS_AS_DIGIT
