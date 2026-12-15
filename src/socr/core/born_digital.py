@@ -1722,6 +1722,27 @@ class BornDigitalDetector(_PriorOcrLayerMixin, _NativeExtractionMixin, _MathSign
         # signals body has 11 return sites and a detection signal missing from
         # one of them is a silent zero, which a consumer reads as "no tables".
         detected_count, detected_bboxes = self._detected_regions_this_page
+        if detected_count == 0 and assessment.has_tables and assessment.is_born_digital:
+            # Booktabs/horizontal-rule tables (e.g. JF/REStud) are missed by
+            # page.find_tables() ("lines" strategy), leaving detected_table_bboxes
+            # empty so #1266's geometry prose floor fails closed to a whole-page
+            # blank marker and wipes out all surrounding prose. Only when the
+            # page is ALREADY known to have tables (never promoting prose or
+            # chart pages), fall back to the vector booktabs rule-band detector
+            # so the table region is bounded and surrounding prose can survive.
+            try:
+                from socr.tables.locate import booktabs_tables
+
+                bt_boxes: list[tuple[float, float, float, float]] = []
+                for tb in booktabs_tables(page):
+                    x0, y0, x1, y1 = (float(v) for v in tb.bbox)
+                    if all(math.isfinite(v) for v in (x0, y0, x1, y1)) and x1 > x0 and y1 > y0:
+                        bt_boxes.append((x0, y0, x1, y1))
+                if bt_boxes:
+                    detected_count = len(bt_boxes)
+                    detected_bboxes = bt_boxes
+            except Exception:
+                pass
         assessment.detected_table_count = detected_count
         assessment.detected_table_bboxes = list(detected_bboxes)
         assessment.own_layer_drop_reference = self._own_layer_drop_reference(page)
