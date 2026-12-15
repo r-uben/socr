@@ -131,7 +131,9 @@ class WordReference:
     #: the shipped page carries whole (``effective`` = ``e`` + ``ff`` + ``ective``),
     #: so it is rescued only against a shipped word of that exact shape. Prefix
     #: empty (``:gure`` for ``…gure``) means nothing precedes the split glyph in
-    #: the layer, so any shipped prefix before the ligature is accepted.
+    #: the layer, so the shipped word must start with the ligature and the
+    #: fragment (``figure``), or with the one letter the layer dropped with the
+    #: glyph (``effective``), never with a longer prefix (``configure``).
     split_fragments: str = ""
 
 
@@ -157,8 +159,10 @@ def _ligature_split_pieces(text: str) -> list[tuple[str, str]]:
     layer token. A split is a :func:`_is_split_glyph` glyph (or run of them)
     between two letter-runs; *fragment* is the run after it (:data:`_WORD_RE`
     keeps it as an owed word of its own), *prefix* the run before it, empty for
-    a token that starts with the glyph (``…gure``). Runs shorter than
-    :data:`MIN_WORD_LETTERS` are never owed, so they are not recorded."""
+    a token that starts with the glyph (``…gure``). The glyph run must follow a
+    letter or open the token: a glyph after a digit or another non-letter
+    (``1…gure``) is not a split. Runs shorter than :data:`MIN_WORD_LETTERS` are
+    never owed, so they are not recorded."""
     runs = [(m.start(), m.end(), m.group(0)) for m in _ANY_WORD_RE.finditer(text or "")]
     out = []
     for start, end, run in runs:
@@ -169,6 +173,8 @@ def _ligature_split_pieces(text: str) -> list[tuple[str, str]]:
             i -= 1
         if i == start - 1:
             continue  # nothing between this run and the preceding char: not a ligature split
+        if i >= 0 and not text[i].isalpha():
+            continue  # the glyph follows a non-letter ("1…gure"): not a split
         # The letter-run immediately before the split glyph(s) (if any) is the
         # prefix the shipped whole word must share before its ligature.
         end_of_prefix = i + 1
@@ -193,11 +199,16 @@ def _ligature_split_rescues(
         if sep:
             entries.setdefault(fragment, []).append(prefix)
     found: Counter = Counter()
+    # One shipped occurrence rescues at most one split entry, so N layer
+    # occurrences of a fragment need N shipped matches to pass.
+    remaining: Counter = Counter(shipped_words)
     for fragment, prefixes in entries.items():
         if fragment not in deficit:
             continue
         for prefix in prefixes:
             for shipped_word in shipped_words:
+                if remaining.get(shipped_word, 0) <= 0:
+                    continue
                 if len(shipped_word) <= len(fragment):
                     continue
                 if not shipped_word.endswith(fragment):
@@ -209,15 +220,23 @@ def _ligature_split_rescues(
                         continue
                     ligature = shipped_word[len(prefix) : -len(fragment)]
                 else:
-                    # The split opens the layer token: nothing says which
-                    # letters (if any) preceded the ligature, so only its
-                    # position, directly before the fragment, is checked.
+                    # The split opens the layer token: the shipped word must
+                    # start with the ligature and the fragment ("figure" for
+                    # ":gure"), or with the one letter the layer dropped with
+                    # the glyph ("effective" for "\x0bective"). A longer
+                    # shipped prefix ("configure", "definitely") never
+                    # rescues it.
+                    remainder = shipped_word[: -len(fragment)]
                     ligature = None
                     for cand in _LIGATURES:
-                        if shipped_word[: -len(fragment)].endswith(cand):
+                        if remainder.endswith(cand):
                             ligature = cand
+                            remainder = remainder[: -len(cand)]
                             break
+                    if ligature is None or len(remainder) > 1:
+                        continue
                 if ligature in _LIGATURES:
+                    remaining[shipped_word] -= 1
                     found[fragment] += 1
                     break
     return found

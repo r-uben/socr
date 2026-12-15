@@ -143,6 +143,36 @@ class TestLigatureSplits:
         assert missing_words(ref, "households demand", figure_shipped=False) == []
 
 
+# --- 2b. #1565: the rescue must not excuse a genuinely dropped word ---------
+
+
+class TestLigatureRescueStrict:
+    def test_a_lost_repeat_still_fails(self) -> None:
+        # Two layer occurrences of the split fragment, one shipped whole
+        # word: the second fragment stays owed.
+        words = [
+            _w(72, 100, "e\x0bective", block=1),
+            _w(120, 100, "e\x0bective", block=1, wno=1),
+        ]
+        ref = reference_from_words(words, _never)
+        assert ref.split_fragments.split() == ["e:ective", "e:ective"]
+        assert missing_words(ref, "effective", figure_shipped=False) == ["ective"]
+        assert missing_words(ref, "effective effective", figure_shipped=False) == []
+
+    def test_an_empty_prefix_is_not_rescued_by_a_longer_shipped_word(self) -> None:
+        ref = reference_from_words([_w(72, 100, "\x0cnitely", block=1)], _never)
+        assert ref.split_fragments == ":nitely"
+        assert missing_words(ref, "definitely", figure_shipped=False) == ["nitely"]
+        assert missing_words(ref, "finitely", figure_shipped=False) == []
+
+    def test_a_glyph_after_a_digit_is_not_a_split(self) -> None:
+        ref = reference_from_words([_w(72, 100, "1\x0cgure", block=1)], _never)
+        assert ref.split_fragments == ""
+        assert missing_words(ref, "figure", figure_shipped=False) == ["gure"]
+        assert missing_words(ref, "configure", figure_shipped=False) == ["gure"]
+        assert missing_words(ref, "the outlook", figure_shipped=False) == ["gure"]
+
+
 # --- 3. genuine omissions still fail (fail-closed) ---------------------------
 
 
