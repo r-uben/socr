@@ -456,9 +456,9 @@ MISDECODED_MATH_SCRIPTS = frozenset(
 #: font that merely contains "math" or "MT" (e.g. ``TimesNewRomanPSMT``) does not match.
 _MATH_FAMILY_FONT_RE = re.compile(
     r"(?i)^(?:[A-Z]{6}\+)?("
-    r"R?MT(?:MI|SYN?|EX)B?$|MathematicalPi|UniMath|MnSymbol|Universal-GreekwithMath|"
-    r"Libertin(?:e|us)\w*Math|EuclidMath|XCharterMath|Fourier-Math|MathDesign|Cambria Math|"
-    r"MathTechnical|LucidaMath|AdvMathPack|TeX-math)"
+    r"R?MT(?:MI|SYN?|EX)B?$|MT-?Extra|BLEX|RBLMI|MathematicalPi|UniMath|MnSymbol|"
+    r"Universal-GreekwithMath|Libertin(?:e|us)\w*Math|EuclidMath|XCharterMath|"
+    r"Fourier-Math|MathDesign|Cambria Math|MathTechnical|LucidaMath|AdvMathPack|TeX-math)"
 )
 
 #: #960 review: a private-use glyph in a dingbat font is a bullet, arrow or check mark, never
@@ -729,6 +729,42 @@ def _flattened_math_exponents(page) -> int:
     return hits
 
 
+_SHREDDED_SYMBOL_MATH_OPS = frozenset("=+−≤≥∑∫∏∞≠≈∂")
+_MIN_SHREDDED_SYMBOL_OP_LINES = 2
+_MAX_SHREDDED_SYMBOL_OP_LINE_CHARS = 8
+
+
+def _shredded_symbol_math_ops(page) -> int:
+    """Count isolated Symbol/SymbolMT lines carrying only short math operators.
+
+    Word/MathType PDFs (e.g. Christiano et al. 2010) emit displayed equations
+    by placing each Symbol-font operator (``=``, ``+``, ``−``, ``≤``) on its
+    own standalone PyMuPDF line while leaving Greek letters and prose in
+    ordinary body fonts. Prose with an inline Symbol Greek letter or bullet
+    never produces standalone Symbol-only operator lines; requiring at least
+    two such lines catches shredded Symbol equations with zero prose FPs.
+    """
+    try:
+        blocks = page.get_text("dict").get("blocks", [])
+    except Exception:
+        return 0
+    hits = 0
+    for block in blocks:
+        if block.get("type") != 0:
+            continue
+        for line in block.get("lines", []):
+            spans = [s for s in line.get("spans", []) if (s.get("text") or "").strip()]
+            if not spans:
+                continue
+            if all(_SYMBOL_ENCODED_FONT_RE.search(s.get("font", "") or "") for s in spans):
+                txt = "".join(s.get("text", "") for s in spans).strip()
+                if len(txt) <= _MAX_SHREDDED_SYMBOL_OP_LINE_CHARS and any(
+                    ch in _SHREDDED_SYMBOL_MATH_OPS for ch in txt
+                ):
+                    hits += 1
+    return hits if hits >= _MIN_SHREDDED_SYMBOL_OP_LINES else 0
+
+
 @dataclass(frozen=True)
 class GarbledMathSignals:
     """#960/#1517/#1529: evidence that the native text layer garbled the page's math.
@@ -761,6 +797,8 @@ class GarbledMathSignals:
     advp_colon_decimals: int = 0
     #: Raised superscript exponents on math-font lines flattened into adjacent factors.
     flattened_math_exponents: int = 0
+    #: Isolated Symbol/SymbolMT lines carrying only short math operators (shredded MathType eqs).
+    shredded_symbol_math_ops: int = 0
 
     @property
     def fired(self) -> bool:
@@ -774,6 +812,7 @@ class GarbledMathSignals:
             or self.split_script_runs
             or self.advp_colon_decimals
             or self.flattened_math_exponents
+            or self.shredded_symbol_math_ops
         )
 
     def nonzero(self) -> dict[str, int]:
@@ -788,6 +827,7 @@ class GarbledMathSignals:
             "split_script_runs": self.split_script_runs,
             "advp_colon_decimals": self.advp_colon_decimals,
             "flattened_math_exponents": self.flattened_math_exponents,
+            "shredded_symbol_math_ops": self.shredded_symbol_math_ops,
         }
         return {k: v for k, v in counts.items() if v}
 
