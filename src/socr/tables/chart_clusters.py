@@ -578,6 +578,13 @@ def _has_filled_rects_or_thick_strokes(page, bbox: tuple[float, float, float, fl
     return False
 
 
+#: Public alias of :func:`_has_filled_rects_or_thick_strokes` for cross-package
+#: callers (#1563 per-region drop rule): cross-package imports must not use
+#: private names, so the alias is the import surface and the underscore
+#: function stays the owner.
+has_filled_rects_or_thick_strokes = _has_filled_rects_or_thick_strokes
+
+
 def chart_region_bboxes(page) -> list[object]:
     """Return ``fitz.Rect`` bboxes covering chart-drawing clusters on *page*.
 

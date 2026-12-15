@@ -84,6 +84,113 @@ def _page_is_chart_dominant(page: fitz.Page) -> bool:
         return False
 
 
+def _core_margin_rects(page, clusters) -> list:
+    """Per-region drawn bounds, padded by the page's own expansion margin.
+
+    ``chart_region_clusters`` returns ``(core, expanded)`` where ``expanded``
+    sweeps x0 to the page's left edge to catch axis tick labels. For table
+    filtering (#1563) that sweep must not cover a table to the left of a
+    chart, so the x0 sweep is replaced by the right side's own margin
+    (``expanded.x1 - core.x1``): the padding the expanded bbox already uses
+    vertically and on the right, derived from the page — no margin constant
+    is invented, and no leftward sweep remains. Never raises.
+    """
+    rects: list = []
+    try:
+        pw, ph = page.rect.width, page.rect.height
+    except Exception:
+        return rects
+    for core, expanded in clusters:
+        try:
+            cx0, cy0, cx1, cy1 = (float(v) for v in core)
+            my0 = max(0.0, cy0 - float(expanded.y0))
+            my1 = max(0.0, float(expanded.y1) - cy1)
+            mx = max(0.0, float(expanded.x1) - cx1)
+            rects.append(
+                fitz.Rect(
+                    max(0.0, cx0 - mx),
+                    max(0.0, cy0 - my0),
+                    min(pw, cx1 + mx),
+                    min(ph, cy1 + my1),
+                )
+            )
+        except (TypeError, ValueError, AttributeError):
+            continue
+    return rects
+
+
+def _strictly_contains(outer, inner) -> bool:
+    """True when ``inner`` lies strictly inside ``outer`` on every side.
+
+    A ``find_tables`` container that pads a chart core on all four sides is
+    a hallucinated page-box, not the chart's frame (#1563, Aoki p. 63); a
+    real table frame coincides with its cluster instead. Never raises.
+    """
+    try:
+        return (
+            outer.x0 < inner.x0
+            and outer.y0 < inner.y0
+            and outer.x1 > inner.x1
+            and outer.y1 > inner.y1
+        )
+    except Exception:
+        return False
+
+
+def _has_table_caption(page: fitz.Page) -> bool:
+    """True when a page text line opens with a ``Table N`` caption. Never raises.
+
+    #1563: an explicit caption is table evidence the chart mask must not
+    discard. The marker is ``_TABLE_CAPTION_RE`` (GH-994), so both the
+    caption test and the flattened-table test agree on what a caption is.
+    """
+    try:
+        text = page.get_text("text") or ""
+    except Exception:
+        return False
+    return any(_TABLE_CAPTION_RE.match(line) for line in text.splitlines())
+
+
+def _cluster_has_marks_outside_table(page, core, table_bbox) -> bool:
+    """True when the chart cluster's core holds chart marks outside a table bbox.
+
+    #1563 per-region drop rule: a detected-table bbox may only be dropped
+    as chart content when the SPECIFIC chart cluster covering it carries
+    genuine data marks outside that bbox. ``core`` is the cluster's
+    drawn bbox (unexpanded) and ``table_bbox`` a ``find_tables`` bbox; the
+    cluster minus the table is up to four strips, and the cluster counts
+    when any strip holds chart-like marks (``_has_filled_rects_or_thick_strokes``).
+    A table that IS the cluster — its own frame and coloured cell fills,
+    with no ink outside — has empty strips and therefore no outside marks,
+    so it is never dropped. Never raises; failure abstains from dropping.
+    """
+    try:
+        cx0, cy0, cx1, cy1 = (float(v) for v in core)
+        tx0, ty0, tx1, ty1 = (float(v) for v in table_bbox)
+        ox0, ox1 = max(cx0, tx0), min(cx1, tx1)
+        oy0, oy1 = max(cy0, ty0), min(cy1, ty1)
+        strips = []
+        if ty0 > cy0 and oy0 >= cy0:
+            strips.append((cx0, cy0, cx1, min(cy1, ty0)))
+        if ty1 < cy1:
+            strips.append((cx0, max(cy0, ty1), cx1, cy1))
+        if oy1 > oy0:
+            if tx0 > cx0:
+                strips.append((cx0, oy0, min(cx1, tx0), oy1))
+            if tx1 < cx1:
+                strips.append((max(cx0, tx1), oy0, cx1, oy1))
+        from socr.tables.reconstruct import has_filled_rects_or_thick_strokes
+
+        for s0, s1, s2, s3 in strips:
+            if s2 <= s0 or s3 <= s1:
+                continue
+            if has_filled_rects_or_thick_strokes(page, (s0, s1, s2, s3)):
+                return True
+        return False
+    except Exception:
+        return False
+
+
 # GH-994: a "Table N" / "TABLE IV" caption at the start of a line.
 _TABLE_CAPTION_RE = re.compile(r"^\s*(Table|TABLE)\s+([0-9]+[A-Za-z]?|[IVXLC]+)\b")
 # GH-994: a horizontal stroke is a drawn line within this many pt of level, or a filled
@@ -537,6 +644,19 @@ class _NativeExtractionMixin:
         table outside the chart regions still fires (fail-closed), so a
         mixed chart-plus-table page keeps ``has_tables=True``.
 
+        #1563: masking is PER REGION on the chart's CORE drawn bounds, not
+        per page on the left-extended label bounds. A detected-table bbox is
+        dropped only when the specific chart cluster covering it
+        (``_REGION_COVERAGE_DROP`` of the margin rects) carries genuine chart
+        marks outside that bbox (``_cluster_has_marks_outside_table``); a
+        table to the left of a chart is never covered by the core, and a
+        coloured-shaded ruled table whose frame IS the cluster has no
+        outside marks and is never dropped. The lane gate runs over words
+        outside the CORE bboxes for the same reason. A page carrying an
+        explicit ``Table N`` caption and any table evidence (a ``find_tables``
+        hit, or an unmasked lane grid) fails closed to ``has_tables=True``
+        instead of being masked away.
+
         Pass 2 is the path GH-248 names, and it is reached ONLY when pass 1
         returns nothing — see ``TestDetectTablesFallthrough`` in
         ``tests/test_gh248_lane_reuse.py``, which pins this method rather than
@@ -549,34 +669,87 @@ class _NativeExtractionMixin:
         memo = getattr(self, "_detected_regions_this_page", None)
         found, bboxes = memo if memo is not None else self._detect_table_regions(page)
 
-        from socr.tables.reconstruct import chart_region_bboxes
+        from socr.tables.reconstruct import (
+            chart_region_clusters,
+            has_numeric_columns,
+            has_recurring_numeric_columns,
+        )
 
         try:
-            chart_boxes = list(chart_region_bboxes(page) or [])
+            clusters = list(chart_region_clusters(page) or [])
         except Exception:
-            chart_boxes = []
+            clusters = []
 
-        if chart_boxes and _page_is_chart_dominant(page):
+        caption = _has_table_caption(page)
+
+        if clusters and _page_is_chart_dominant(page):
+            try:
+                core_raw = [fitz.Rect(*[float(v) for v in core]) for core, _ in clusters]
+            except (TypeError, ValueError):
+                core_raw = [fitz.Rect(0, 0, 0, 0) for _ in clusters]
+            core_rects = _core_margin_rects(page, clusters) or core_raw
+
+            def _table_evidence_unmasked() -> bool:
+                try:
+                    return has_numeric_columns(page)
+                except Exception:
+                    return False
+
             if found:
                 if not bboxes:
                     # A bbox-less table cannot be shown to be chart content;
                     # fail closed and keep the table verdict.
                     return True
-                if any(not _table_bbox_inside_chart(b, chart_boxes) for b in bboxes):
+                kept = False
+                for bbox in bboxes:
+                    # Union coverage over ALL margin rects (a table bbox can
+                    # span two adjacent chart clusters); per-region ownership
+                    # for the marks tests is the clusters overlapping it.
+                    if not _table_bbox_inside_chart(bbox, core_rects):
+                        kept = True
+                        break
+                    try:
+                        tb = fitz.Rect(*[float(v) for v in bbox])
+                    except (TypeError, ValueError):
+                        kept = True
+                        break
+                    overlapping = [i for i, rect in enumerate(core_rects) if rect.intersects(tb)]
+                    if not overlapping:
+                        kept = True
+                        break
+                    # Drop in two shapes: (a) the bbox strictly pads a whole
+                    # chart core — a hallucinated container, not a frame; or
+                    # (b) every overlapping cluster carries genuine chart
+                    # marks outside the bbox. A ruled table frame coincides
+                    # with its cluster and has no outside marks: shape (b)
+                    # fails, so it is kept.
+                    if any(_strictly_contains(tb, core_raw[i]) for i in overlapping):
+                        continue
+                    if all(
+                        _cluster_has_marks_outside_table(page, clusters[i][0], bbox)
+                        for i in overlapping
+                    ):
+                        continue  # genuine chart content: drop this bbox only
+                    kept = True
+                    break
+                if kept:
                     return True
             try:
                 words = page.get_text("words")
             except Exception:
                 return False
-            outside = [w for w in words if _word_outside_chart(w, chart_boxes)]
-            from socr.tables.reconstruct import has_recurring_numeric_columns
-
-            return has_recurring_numeric_columns(outside)
+            outside = [w for w in words if _word_outside_chart(w, core_rects)]
+            if has_recurring_numeric_columns(outside):
+                return True
+            # #1563 caption fail-closed: masking would say "no table", but a
+            # page with an explicit ``Table N`` caption plus table evidence
+            # must keep its table verdict.
+            if caption and (found or _table_evidence_unmasked()):
+                return True
+            return False
 
         if found:
             return True
-
-        from socr.tables.reconstruct import has_numeric_columns
 
         return has_numeric_columns(page)
 

@@ -199,6 +199,190 @@ def test_mixed_chart_and_table_page_has_tables_true(tmp_path: Path) -> None:
     )
 
 
+# --- #1563: chart masking must not drop a real table next to a chart ---------
+
+_TABLE_ROWS = [
+    ("Indicator", "2005", "2006", "2007"),
+    ("Real GDP", "3.4", "2.8", "2.5"),
+    ("Core PCE", "2.1", "2.2", "2.0"),
+    ("Unemployment", "5.1", "4.6", "4.5"),
+    ("Payroll growth", "1.8", "1.5", "1.3"),
+    ("Industrial prod", "3.2", "2.9", "2.4"),
+]
+_TABLE_COLS = (260, 340, 420)
+_TABLE_ROWYS = (137, 162, 182, 202, 222, 240)
+_BLACK = (0, 0, 0)
+
+
+def _draw_full_grid(page, x0: float, x1: float, y0: float, y1: float, colx) -> None:
+    """A 2-D ruled frame (outer rect + vertical dividers + horizontal rules)."""
+    page.draw_rect(fitz.Rect(x0, y0, x1, y1), color=_BLACK, fill=None, width=1)
+    for x in colx:
+        page.draw_line(fitz.Point(x, y0), fitz.Point(x, y1), color=_BLACK, width=1)
+    for y in (y0, (y0 + 25), y1):
+        page.draw_line(fitz.Point(x0, y), fitz.Point(x1, y), color=_BLACK, width=1)
+
+
+def _draw_grid_words(page, x0: float, colx, rowys) -> None:
+    for y, (lbl, c1, c2, c3) in zip(rowys, _TABLE_ROWS):
+        page.insert_text(fitz.Point(x0 + 5, y), lbl, fontsize=9)
+        page.insert_text(fitz.Point(colx[0], y), c1, fontsize=9)
+        page.insert_text(fitz.Point(colx[1], y), c2, fontsize=9)
+        page.insert_text(fitz.Point(colx[2], y), c3, fontsize=9)
+
+
+def _draw_bars(page, xs, baseline: int, height: int = 180) -> None:
+    red, blue, green = (0.9, 0.1, 0.1), (0.1, 0.1, 0.9), (0.1, 0.8, 0.1)
+    for i, (col, x) in enumerate(zip([red, blue, green, red, blue], xs)):
+        page.draw_rect(
+            fitz.Rect(x, baseline - i * 20 - height, x + 60, baseline), color=col, fill=col, width=1
+        )
+
+
+def _write_table_next_to_chart_pdf(path: Path) -> Path:
+    """#1563 case 1: a ruled table whose frame merges with the chart's cluster."""
+    doc = fitz.open()
+    page = doc.new_page(width=612, height=792)
+    page.insert_text((72, 40), "Figure 3 and Table 1 on one page", fontsize=12)
+    page.insert_text((72, 58), "Table 1: regression results", fontsize=10)
+    _draw_full_grid(page, 72, 540, 120, 245, colx=(240, 320, 400))
+    _draw_grid_words(page, 72, _TABLE_COLS, _TABLE_ROWYS)
+    # Chart tops (~y 260) sit 15pt below the table frame (y 245): inside the
+    # 30pt cluster gap, so the table frame and the chart draw as one region.
+    _draw_bars(page, [150, 230, 310, 390, 450], baseline=440)
+    doc.save(path)
+    doc.close()
+    return path
+
+
+def _write_shaded_table_pdf(path: Path) -> Path:
+    """#1563 case 2: a coloured-shaded ruled table with no chart at all."""
+    doc = fitz.open()
+    page = doc.new_page(width=612, height=792)
+    page.insert_text((72, 40), "Table 2: shaded results", fontsize=12)
+    page.insert_text((72, 58), "Coloured shading shows grouped rows.", fontsize=10)
+    for rx, ry, w, h in [(95, 150, 145, 30), (260, 150, 80, 30), (340, 150, 80, 30)]:
+        page.draw_rect(fitz.Rect(rx, ry, rx + w, ry + h), color=None, fill=(0.5, 0.7, 0.9))
+    _draw_full_grid(page, 72, 540, 120, 245, colx=(240, 320, 400))
+    _draw_grid_words(page, 72, _TABLE_COLS, _TABLE_ROWYS)
+    doc.save(path)
+    doc.close()
+    return path
+
+
+def _write_left_table_pdf(path: Path) -> Path:
+    """#1563 case 3: a ruled table to the left of a chart, in its y-band."""
+    doc = fitz.open()
+    page = doc.new_page(width=612, height=792)
+    page.insert_text((72, 40), "Figure 4: left table, right chart", fontsize=12)
+    page.insert_text((72, 58), "The table sits left of the chart.", fontsize=10)
+    _draw_full_grid(page, 60, 250, 200, 330, colx=(130, 170, 210))
+    _draw_grid_words(page, 60, (135, 175, 215), (217, 250, 272, 292, 310, 327))
+    _draw_bars(page, [300, 360, 420, 480, 520], baseline=400, height=120)
+    doc.save(path)
+    doc.close()
+    return path
+
+
+def test_table_next_to_chart_keeps_tables(tmp_path: Path) -> None:
+    """#1563: a ruled table merged with a chart cluster still fires (caption fail-closed)."""
+    pdf = _write_table_next_to_chart_pdf(tmp_path / "table_next_to_chart.pdf")
+    with fitz.open(pdf) as doc:
+        page = doc[0]
+        assert chart_region_bboxes(page), "fixture must identify a chart region"
+        assert BornDigitalDetector()._detect_table_regions(page)[0] > 0
+        assessment = BornDigitalDetector()._assess_page(page, 1)
+    assert assessment.has_tables is True, "ruled table next to a chart must keep has_tables=True"
+
+
+def test_table_next_to_chart_ships_numbers_not_chart_asset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1563 pipeline pin: the mixed page ships its table numbers, not a chart asset."""
+    from socr.core.config import EngineType, PipelineConfig
+    from socr.pipeline.orchestrator import UnifiedPipeline
+
+    class _StubEngine:
+        name = "qwen"
+
+        def is_available(self) -> bool:
+            return True
+
+        def process_pages(self, pdf_path, page_nums, config, dpi, **_kw):
+            from socr.core.result import PageOutput, PageStatus
+
+            return [
+                PageOutput(
+                    page_num=n,
+                    text="PROVIDER_READ",
+                    status=PageStatus.SUCCESS,
+                    engine="qwen",
+                )
+                for n in page_nums
+            ]
+
+    class _AcceptingJudge:
+        def assess(self, output, provider):
+            from socr.pipeline.agentic import AcceptDecision
+
+            return AcceptDecision(accept=True, reason="stub accepts")
+
+    pdf = _write_table_next_to_chart_pdf(tmp_path / "mixed_table_chart.pdf")
+    pipe = UnifiedPipeline(
+        PipelineConfig(
+            agentic=True,
+            quiet=True,
+            primary_engine=EngineType.QWEN,
+            local_engine=EngineType.QWEN,
+            enabled_engines=[EngineType.QWEN],
+            native_first=True,
+            native_only=True,
+            write_manifest=False,
+            judge_backend="heuristic",
+            dual_pass_tables=False,
+            detect_equations=False,
+            save_figures=False,
+        )
+    )
+    monkeypatch.setattr("socr.pipeline.orchestrator.get_engine", lambda _t: _StubEngine())
+    pipe._build_page_judge = lambda _state: _AcceptingJudge()
+    pipe._resolve_crop_vlm_model = lambda: None
+    out_dir = tmp_path / "out"
+    pipe.process(pdf, output_dir=out_dir)
+
+    sidecar = json.loads((out_dir / "mixed_table_chart" / "pages" / "00001.json").read_text())
+    assert sidecar["engine"] != "chart_asset", sidecar["engine"]
+    page_md = (out_dir / "mixed_table_chart" / "pages" / "00001.md").read_text()
+    assert "| --- |" in page_md, "markdown table must ship"
+    assert "3.4" in page_md and "2005" in page_md, "table numbers must ship"
+
+
+def test_shaded_ruled_table_keeps_tables(tmp_path: Path) -> None:
+    """#1563: coloured cell fills inside a ruled grid are not chart marks."""
+    from socr.figures.extractor import has_chart_marks
+
+    pdf = _write_shaded_table_pdf(tmp_path / "shaded_table.pdf")
+    with fitz.open(pdf) as doc:
+        page = doc[0]
+        # Preconditions: the bug shape — coloured fills pass BOTH gates alone.
+        assert has_chart_marks(page), "fixture must pass the chart-marks gate"
+        assert chart_region_bboxes(page), "fixture must identify a chart region"
+        assessment = BornDigitalDetector()._assess_page(page, 1)
+    assert assessment.has_tables is True, (
+        "coloured-shaded ruled table with no chart must keep has_tables=True"
+    )
+
+
+def test_table_left_of_chart_keeps_tables(tmp_path: Path) -> None:
+    """#1563: the left-extended label bounds must never cover a left table."""
+    pdf = _write_left_table_pdf(tmp_path / "left_table.pdf")
+    with fitz.open(pdf) as doc:
+        page = doc[0]
+        assert chart_region_bboxes(page), "fixture must identify a chart region"
+        assessment = BornDigitalDetector()._assess_page(page, 1)
+    assert assessment.has_tables is True, "table to the left of a chart must keep has_tables=True"
+
+
 def test_judge_page_prompt_exempts_graphical_plots() -> None:
     """Prompt contract: plots/IRFs are faithful as placeholders when nothing is invented."""
     import socr
