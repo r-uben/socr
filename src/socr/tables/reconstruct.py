@@ -100,6 +100,9 @@ from socr.tables.chart_clusters import (
     chart_region_bboxes as chart_region_bboxes,
 )
 from socr.tables.chart_clusters import (
+    has_filled_rects_or_thick_strokes as has_filled_rects_or_thick_strokes,
+)
+from socr.tables.chart_clusters import (
     chart_region_clusters as chart_region_clusters,
 )
 from socr.tables.chart_clusters import (
