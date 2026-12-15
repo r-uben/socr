@@ -284,10 +284,11 @@ def test_chart_asset_winner_with_mojibake_does_not_ship_success(tmp_path: Path) 
         "The boundary condition is s ð 0 and y Þ 1 in equilibrium.\n",
         garbled_math_signals={"mojibake": 2},
     )
-    out, prov = _select_page_output_tagged(state, 1)
+    out, _prov = _select_page_output_tagged(state, 1)
+    assert out.engine == "chart_asset"
+    assert "![chart](figures/page-1.png)" in out.text
     assert out.status is PageStatus.WARNING
     assert out.failure_mode is FailureMode.NATIVE_GARBLED_MATH
-    assert prov is SelectionProvenance.NATIVE_FALLBACK
     assert out.status is not PageStatus.SUCCESS
 
 
@@ -299,8 +300,9 @@ def test_chart_asset_winner_with_minus_as_digit_does_not_ship_success(tmp_path: 
         "The value 2 44 appears in the table.\n",
         minus_as_digit_hits=1,
     )
-    out, prov = _select_page_output_tagged(state, 1)
+    out, _prov = _select_page_output_tagged(state, 1)
+    assert out.engine == "chart_asset"
+    assert "![chart](figures/page-1.png)" in out.text
     assert out.status is PageStatus.WARNING
     assert out.status is not PageStatus.SUCCESS
     assert out.failure_mode is FailureMode.NATIVE_MINUS_AS_DIGIT
-    assert prov is SelectionProvenance.NATIVE_FALLBACK
