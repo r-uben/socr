@@ -175,7 +175,7 @@ PROFILE_MISTRAL = ProviderProfile(
     id="mistral",
     backend="mistral-api",
     model="mistral-ocr-latest",
-    auto_eligible=False,
+    auto_eligible=True,
 )
 
 PROFILE_DEEPSEEK = ProviderProfile(

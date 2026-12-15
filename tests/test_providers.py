@@ -129,7 +129,8 @@ def test_profile_has_id_backend_model():
 
 
 def test_auto_eligible_filters_ladder():
-    # Default ladder (include_ineligible=False) must exclude DeepSeek and Mistral.
+    # Default ladder (include_ineligible=False) excludes DeepSeek/Nougat while
+    # keeping Mistral auto-eligible (direct REST API, cheaper than Gemini).
     ladder = provider_ladder(
         {
             EngineType.QWEN,
@@ -143,7 +144,8 @@ def test_auto_eligible_filters_ladder():
     )
     engines = {p.engine for p in ladder}
     assert EngineType.DEEPSEEK not in engines
-    assert EngineType.MISTRAL not in engines
+    assert EngineType.NOUGAT not in engines
+    assert EngineType.MISTRAL in engines
     assert EngineType.QWEN in engines
     assert EngineType.GEMINI in engines
 
@@ -193,12 +195,13 @@ def test_retired_gemini_model_is_still_priced_as_gemini():
 # these confirm DeepSeek/Mistral are excluded by default and reachable explicitly.
 
 
-def test_default_ladder_excludes_deepseek_and_mistral():
-    """Default ladder (include_ineligible=False, all providers) must omit both."""
+def test_default_ladder_excludes_deepseek_and_includes_mistral():
+    """Default ladder (include_ineligible=False) omits DeepSeek/Nougat and includes Mistral."""
     ladder = provider_ladder(None)
     engines = {p.engine for p in ladder}
     assert EngineType.DEEPSEEK not in engines
-    assert EngineType.MISTRAL not in engines
+    assert EngineType.NOUGAT not in engines
+    assert EngineType.MISTRAL in engines
 
 
 def test_include_ineligible_includes_deepseek_and_mistral():

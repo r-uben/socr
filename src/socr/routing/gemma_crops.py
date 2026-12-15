@@ -68,6 +68,14 @@ def _two_column_clips(
     import fitz
 
     rect = page.rect
+    width = rect.x1 - rect.x0
+    if width <= 0:
+        return None
+    # Mirror _single_column_clips' [0.25, 0.75] interior guard: an edge gap
+    # near the margin (e.g. a narrow rightmost column on a single-column table
+    # page) is not a two-column prose gutter and would slice the table.
+    if not (rect.x0 + width * 0.25 <= gutter_x <= rect.x0 + width * 0.75):
+        return None
     if _split_intersects_forbidden(True, gutter_x, forbidden):
         return None
     return (
@@ -122,6 +130,13 @@ def plan_gemma_page_crops(page) -> GemmaCropPlan:
     import fitz
 
     rect = page.rect
+    # Sideways landscape pages (upright_rotation_for != 0) have text running
+    # along the rotated axis: splitting along unrotated portrait x/y slices
+    # sideways tables across their columns and reverses reading order once
+    # render_gemma_crops applies mat.prerotate(rotation). Fail closed to a
+    # single upright full-page render.
+    if upright_rotation_for(page):
+        return GemmaCropPlan(clips=(("full", fitz.Rect(rect)),), full_page_unverified=True)
     forbidden, forbidden_known = _forbidden_rects(page)
     if not forbidden_known:
         # Table/equation regions are unknown: no crop split can be proven safe.
