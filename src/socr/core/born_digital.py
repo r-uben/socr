@@ -86,6 +86,7 @@ from socr.core.native_extraction import (  # noqa: F401
     _regions_are_band_siblings,
     _strictly_contains,
     _table_bbox_inside_chart,
+    _UNICODE_LIGATURES,
     _union_coverage,
     _word_outside_chart,
     clean_native_text,

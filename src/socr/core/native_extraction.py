@@ -360,15 +360,30 @@ _ZERO_WIDTH_STRIP = frozenset({chr(0x200B), chr(0x00AD)})  # ZWSP, soft hyphen
 _EXOTIC_SPACES = frozenset(
     chr(c) for c in (0x00A0, 0x2002, 0x2003, 0x2007, 0x2008, 0x2009, 0x200A, 0x202F)
 )
+# Unicode typographic ligatures (U+FB00..U+FB06) emitted by PDF text layers
+# (e.g. Journal of Finance, AER, REStud). Expanding them to plain ASCII letters
+# is lossless for prose, fixes text search ("ﬁnancial" -> "financial"), and
+# lets native_paragraphs' vocabulary match ligature-bearing words across
+# line-end hyphens. Never touches PUA glyphs or math alphanumerics.
+_UNICODE_LIGATURES: dict[str, str] = {
+    "\ufb00": "ff",
+    "\ufb01": "fi",
+    "\ufb02": "fl",
+    "\ufb03": "ffi",
+    "\ufb04": "ffl",
+    "\ufb05": "st",
+    "\ufb06": "st",
+}
 
 
 def clean_native_text(text: str) -> tuple[str, int, int]:
-    """Strip semantically-empty invisibles and normalize exotic spaces.
+    """Strip semantically-empty invisibles, normalize exotic spaces, expand ligatures.
 
     Returns ``(cleaned, n_stripped, n_spaces_normalized)``. Lossless for content:
-    only removes zero-width chars (ZWSP, soft hyphen) and collapses typographic
-    spaces to U+0020. Does NOT touch Private Use Area glyphs — those are a content
-    signal (see :func:`count_pua_chars`) and are flagged, never silently altered.
+    removes zero-width chars (ZWSP, soft hyphen), collapses typographic spaces to
+    U+0020, and expands Latin typographic ligatures (U+FB00..U+FB06) to ASCII.
+    Does NOT touch Private Use Area glyphs — those are a content signal (see
+    :func:`count_pua_chars`) and are flagged, never silently altered.
     Deliberately not NFKC: that would fold math alphanumerics (𝒯, superscripts)
     into ASCII and create a NEW silent math corruption.
     """
@@ -381,6 +396,8 @@ def clean_native_text(text: str) -> tuple[str, int, int]:
         elif ch in _EXOTIC_SPACES:
             spaced += 1
             out.append(" ")
+        elif ch in _UNICODE_LIGATURES:
+            out.append(_UNICODE_LIGATURES[ch])
         else:
             out.append(ch)
     return "".join(out), stripped, spaced

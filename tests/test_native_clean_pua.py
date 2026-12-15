@@ -53,6 +53,26 @@ class TestCleanNativeText:
         assert cleaned == "ordinary prose, nothing to do."
         assert zw == 0 and sp == 0
 
+    def test_expands_unicode_ligatures_without_touching_math(self) -> None:
+        raw = (
+            "non\ufb01nancial \ufb02ows e\ufb00ect e\ufb03cient ba\ufb04e "
+            "fa\ufb05 ca\ufb06 x\u00b2 \U0001d4af"
+        )
+        cleaned, zw, sp = clean_native_text(raw)
+        assert cleaned == "nonfinancial flows effect efficient baffle fast cast x\u00b2 \U0001d4af"
+        assert zw == 0 and sp == 0
+        # Idempotent on already-expanded text
+        assert clean_native_text(cleaned)[0] == cleaned
+
+    def test_ligature_expansion_unlocks_paragraph_dehyphenation(self) -> None:
+        from socr.core.native_paragraphs import _join_lines, native_vocabulary
+
+        # Unsplit word in the PDF layer carried a ﬁ ligature; after clean_native_text,
+        # the document vocabulary sees "financial" and joins "fi-" + "nancial".
+        cleaned_page = clean_native_text("Macro\ufb01nancial and \ufb01nancial crises")[0]
+        vocab = native_vocabulary([cleaned_page])
+        assert _join_lines("severe fi-", "nancial crises", vocab) == "severe financial crises"
+
 
 class TestCountPua:
     def test_counts_bmp_pua(self) -> None:
