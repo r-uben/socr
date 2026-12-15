@@ -146,7 +146,7 @@
       "_uri_links": "function:54cbe17117f6d1ba7bf5fc7d8b9688d18084b18d6e66f5496ba55608b1aa2f7b",
       "_word_char_spans": "function:b6fe7ec1d8ebbc5838b6322613402d597cc167115c5b6e1e8848171e3abfa48a",
       "block_is_page_furniture": "function:306987e7da7fc8c3f42e487229c21e6fe6ca34bdedb920259183b31ab48ea38b",
-      "clean_native_text": "function:3cdab8b622fde8b5b772696bfc52ae82c3f8389f797eaaf76361710bfead01b7",
+      "clean_native_text": "function:38ba523491ff5d59df68cf538b6b2315ccc5fd280f8905195e929f6aef169bac",
       "corrupt_math_glyph_count": "function:666099afe45c2ce32fd27fa754f26d069db69dd24f46e2848281029679ef7350",
       "count_digit_corruption": "function:9e5434d766674ef6f3636c2313ca594ebf17e4d75abf6a03cd59af71a7a4f8bb",
       "count_pua_chars": "function:d4af4b81663a2702c458a69ea362ffe8a06dcb1dd38eb887ee58264094a13b14",
