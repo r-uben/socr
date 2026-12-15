@@ -506,7 +506,9 @@ class TestLadderOutcomes:
             }
         ]
         # Triforce #2 additive key: digest the row-binding check matches.
-        assert events[0].data["markdown_sha256"]
+        from socr.core.verdict import table_block_digest
+
+        assert events[0].data["markdown_sha256"] == table_block_digest(_TABLE_MD, 0)
 
     def test_rejected_mismatch_sets_withheld_disposition_and_emits_withheld_event(
         self, tmp_path: Path

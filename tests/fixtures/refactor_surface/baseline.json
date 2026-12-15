@@ -822,7 +822,7 @@
       "UnifiedPipeline._run_engine_on_pages": "function:7dde2437586967ec89bf66aac0b20cc47f4fb8d5183bcddc033325a57a9c5f2b",
       "UnifiedPipeline._run_fingerprint": "function:939b5f028a5f80e7efcc5c1edba4528c46c840d0641d32f22b2af08de8818251",
       "UnifiedPipeline._run_native_cell_binding_check": "function:950ea7203580172fd97c2c245131909d4ef9e3891a546adcf53c276d0399cb8f",
-      "UnifiedPipeline._run_row_binding_check": "function:1fa26f45247f88bbf047ae3f844843c3d926d3b715f3fc2c7c3cb51ea4937aff",
+      "UnifiedPipeline._run_row_binding_check": "function:d8b28708ce1441e115a51435d4476a473e9a7794f3a52fc84e27c87b3bfb8696",
       "UnifiedPipeline._run_table_judge_gate": "function:60b73247243ec88188751e5abfeeec3a43281c851c94d73e5aed04f4987367bd",
       "UnifiedPipeline._sanitize_agentic_page_image_refs": "function:8d28546437b37314299731cd92eb3136dc09500ae6f283e757b2b6f39fd9a6b8",
       "UnifiedPipeline._save_markdown": "function:7dbc6154dec25363398c0f97621a3af527ada030f5518ada634ad0754f5773a8",
