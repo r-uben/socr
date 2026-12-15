@@ -796,18 +796,30 @@ class TableGateLaneMixin:
         # page. The table-judge gate ran before this check on the same
         # shipped text, so a text-layer UNVERIFIABLE on the same block must
         # not erase that acceptance. CONTRADICTED is never exempted.
-        from socr.judge.table_verdict import TABLE_LADDER_ACCEPTED_KIND as _LADDER_ACCEPTED
+        # #1561: only the LATEST ladder terminal per table_id protects --
+        # an ACCEPTED earlier followed by REJECTED/UNVERIFIED/WITHHELD for
+        # the same table_id is NOT protected, even with a matching digest.
+        from socr.judge.table_verdict import (
+            TABLE_LADDER_ACCEPTED_KIND as _LADDER_ACCEPTED,
+            TABLE_LADDER_EVENT_KINDS as _LADDER_TERMINALS,
+        )
 
-        _ladder_accepted_sha: dict[str, str] = {}
+        _latest_terminal: dict[str, tuple[str, str]] = {}
         for _ev in getattr(state, "events", []) or []:
             if getattr(_ev, "page_num", None) != page_num:
                 continue
-            if getattr(_ev, "kind", "") != _LADDER_ACCEPTED:
+            if getattr(_ev, "kind", "") not in _LADDER_TERMINALS:
                 continue
             _tid = str((_ev.data or {}).get("table_id", "") or "")
+            if not _tid:
+                continue
             _sha = str((_ev.data or {}).get("markdown_sha256", "") or "")
-            if _tid and _sha:
-                _ladder_accepted_sha[_tid] = _sha
+            _latest_terminal[_tid] = (getattr(_ev, "kind", ""), _sha)
+        _ladder_accepted_sha: dict[str, str] = {
+            _tid: _sha
+            for _tid, (_kind, _sha) in _latest_terminal.items()
+            if _kind == _LADDER_ACCEPTED and _sha
+        }
 
         def _valid_repairs(table_index: int) -> list[dict] | None:
             """#1282: the cells restored in this table, if the table that ships still carries
