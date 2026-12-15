@@ -1464,11 +1464,18 @@ def _select_page_output_tagged(
             or getattr(p, "native_table_unverifiable", False)
             or getattr(p, "native_table_structure_defective", False)
             or getattr(p, "native_table_header_unattributed", False)
+        )
+        # #1552: the five text-level predicates below are about ``native_text``
+        # itself, and the chart lane ships ``native_text`` too -- so they are
+        # scoped to ``_NATIVE_TEXT_LANES`` (same reason as #263 below), not
+        # the ``native`` prefix alone. The table flags above stay on the
+        # ``native`` prefix: only the native lane reconstructs a native table.
+        native_text_distrusted = winning_engine.startswith(_NATIVE_TEXT_LANES) and (
             # #913: a native winner whose text layer reads a minus as "2" (or whose scan
             # failed) must not short-circuit to a clean pass. There is no other text to
             # ship under --native-only, so it falls through to the native fallback below:
             # same text, WARNING, never clean SUCCESS.
-            or minus_as_digit_suspect(p)
+            minus_as_digit_suspect(p)
             or _invisible_text_suspect(p)
             or garbled_math_suspect(p)
             or unrecovered_corrupt_math_suspect(p)
@@ -1508,6 +1515,7 @@ def _select_page_output_tagged(
         best_output_truncated = id(p.best_output) in _truncated_grid_reading_ids(p)
         if not (
             native_distrusted
+            or native_text_distrusted
             or native_text_shredded
             or prior_ocr_layer_in_a_native_lane
             or best_output_truncated
