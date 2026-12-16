@@ -195,6 +195,8 @@ _ASSIGNMENT_SITES = {
     # tests/test_gh635_chart_reader.py asserts the two produce the same bytes.
     ("figures/chart_reader.py", "crop_digest"),
     ("routing/gemma_crops.py", "render_gemma_crops"),
+    ("engines/qwen.py", "_process_multipanel_page"),
+    ("routing/panel_crops.py", "_upright_transform"),
 }
 
 
