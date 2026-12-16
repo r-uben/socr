@@ -95,6 +95,25 @@ def test_extract_json_valid_escapes_untouched() -> None:
     assert data["issues"] == ["line\nbreak and A"]
 
 
+def test_extract_json_mixed_escaped_and_unescaped_latex_does_not_corrupt() -> None:
+    # Already-escaped \\phi alongside unescaped \pi previously turned \\phi into \\\phi.
+    raw = r'{"faithful": false, "issues": ["kept \\phi but dropped \pi and \xi"]}'
+    data = _extract_json(raw)
+    assert data["faithful"] is False
+    assert r"\phi" in data["issues"][0]
+    assert r"\pi" in data["issues"][0]
+    assert r"\xi" in data["issues"][0]
+
+
+def test_extract_json_invalid_u_latex_escape_sanitised() -> None:
+    # \underline / \upsilon trigger Invalid \uXXXX escape in json.loads.
+    raw = r'{"faithful": false, "issues": ["used \underline instead of \overline and \upsilon"]}'
+    data = _extract_json(raw)
+    assert data["faithful"] is False
+    assert r"\underline" in data["issues"][0]
+    assert r"\upsilon" in data["issues"][0]
+
+
 @pytest.mark.parametrize(
     "bad",
     [

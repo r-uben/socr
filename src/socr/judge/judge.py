@@ -273,29 +273,37 @@ class Judge(Protocol):
     def judge(self, image_path: Path, ocr_text: str) -> JudgeVerdict: ...
 
 
-#: A backslash that is not the start of a valid JSON escape ('"', '\\', '/',
-#: 'b', 'f', 'n', 'r', 't', 'u', or a \uXXXX sequence). Judge models quote
-#: LaTeX ("\\beta", "\\frac") inside JSON strings without escaping it, which
-#: json.loads() rejects as "Invalid \\escape". The fix escapes only
-#: these illegal backslashes (\\ -> \\\\) and retries once; structurally
-#: malformed JSON still fails strict, so a rejection can never auto-promote.
-_INVALID_JSON_ESCAPE_RE = re.compile(r"\\(?![\"\\/bfnrtu]|u[0-9a-fA-F]{4})")
+#: Match either a valid JSON escape sequence (group 1) or a bare backslash
+#: (group 1 is None). Judge models often quote LaTeX ("\\phi", "\pi",
+#: "\underline") inside JSON strings with inconsistent escaping. Matching valid
+#: escapes first prevents corrupting already-escaped ``\\phi`` into ``\\\phi``
+#: and catches ``\underline`` / ``\upsilon`` (where ``\u`` is not followed by 4
+#: hex digits). Structurally malformed JSON still fails strict.
+_JSON_ESCAPE_TOKEN_RE = re.compile(r'\\(["\\/bfnrt]|u[0-9a-fA-F]{4})|\\')
+
+
+def _sanitize_invalid_json_escapes(candidate: str) -> str:
+    """Double only bare backslashes that do not start a valid JSON escape."""
+    return _JSON_ESCAPE_TOKEN_RE.sub(
+        lambda m: m.group(0) if m.group(1) else r"\\",
+        candidate,
+    )
 
 
 def _json_loads_with_escape_retry(candidate: str) -> dict:
     """``json.loads(candidate)`` with one invalid-escape sanitisation retry.
 
-    Only an ``Invalid \\escape`` decode error licenses the retry; every other
-    decode error (and a still-broken retry) raises unchanged, so structurally
-    malformed JSON stays a strict failure.
+    Only an ``Invalid \\escape`` or ``Invalid \\uXXXX escape`` decode error
+    licenses the retry; every other decode error (and a still-broken retry)
+    raises unchanged, so structurally malformed JSON stays a strict failure.
     """
     try:
         return json.loads(candidate)
     except json.JSONDecodeError as exc:
-        if "Invalid \\escape" not in str(exc):
+        msg = str(exc)
+        if "Invalid \\escape" not in msg and "Invalid \\uXXXX escape" not in msg:
             raise
-        sanitized = _INVALID_JSON_ESCAPE_RE.sub(r"\\\\", candidate)
-        return json.loads(sanitized)
+        return json.loads(_sanitize_invalid_json_escapes(candidate))
 
 
 def _extract_json(text: str) -> dict:
