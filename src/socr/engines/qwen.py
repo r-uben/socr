@@ -289,3 +289,186 @@ class QwenEngine(BaseEngine):
         if config.reprocess:
             cmd.append("--reprocess")
         return cmd
+
+    def _process_multipanel_page(
+        self,
+        pdf_path: Path,
+        page_num: int,
+        clips: list[tuple[str, object]],
+        rotation: int,
+        config: PipelineConfig,
+        *,
+        dpi: int,
+        subprocess_timeout: float | None,
+    ):
+        """Render each table panel crop upright and OCR them via qwen-ocr."""
+        import subprocess
+        import tempfile
+        import time
+
+        import fitz
+        from PIL import Image
+
+        from socr.core.pdf import open_pdf
+        from socr.core.result import FailureMode, PageOutput, PageStatus
+        from socr.routing.cascade_policy import extract_cli_actionable_error, parse_token_usage
+
+        start_time = time.time()
+        effective_timeout = subprocess_timeout if subprocess_timeout is not None else config.timeout
+        with tempfile.TemporaryDirectory() as tmpdir:
+            images_dir = Path(tmpdir) / "images"
+            images_dir.mkdir()
+            cli_out = Path(tmpdir) / "out"
+            crop_map: dict[int, str] = {}
+            with open_pdf(pdf_path) as doc:
+                page = doc[page_num - 1]
+                mat = fitz.Matrix(dpi / 72, dpi / 72)
+                if rotation:
+                    mat = mat.prerotate(rotation)
+                for idx, (label, clip_rect) in enumerate(clips, start=1):
+                    stem = f"page_{page_num:04d}_{idx:02d}_{label}"
+                    crop_map[idx] = stem
+                    pix = page.get_pixmap(matrix=mat, clip=clip_rect)
+                    img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+                    img.save(images_dir / f"{stem}.png")
+
+            cmd = self._build_command(images_dir, cli_out, config)
+            logger.info(
+                "[%s] Processing multi-panel p%d (%d crops): %s",
+                self.name,
+                page_num,
+                len(clips),
+                " ".join(cmd),
+            )
+            try:
+                result = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=effective_timeout,
+                )
+            except subprocess.TimeoutExpired:
+                return PageOutput(
+                    page_num=page_num,
+                    status=PageStatus.ERROR,
+                    engine=self.name,
+                    failure_mode=FailureMode.TIMEOUT,
+                    audit_passed=False,
+                    error=f"Timeout after {effective_timeout}s",
+                    processing_time=time.time() - start_time,
+                )
+
+            inp_tok, out_tok = parse_token_usage(result.stderr or "", result.stdout or "")
+            if result.returncode != 0:
+                detail = extract_cli_actionable_error(
+                    result.stderr or "",
+                    result.stdout or "",
+                    returncode=result.returncode,
+                )
+                return PageOutput(
+                    page_num=page_num,
+                    status=PageStatus.ERROR,
+                    engine=self.name,
+                    failure_mode=FailureMode.CLI_ERROR,
+                    audit_passed=False,
+                    error=f"CLI exited {result.returncode}: {detail}",
+                    llm_input_tokens=inp_tok,
+                    llm_output_tokens=out_tok,
+                    processing_time=time.time() - start_time,
+                )
+
+            aggregate, err = self._read_aggregated_pages(cli_out, images_dir, crop_map)
+            if err or not aggregate:
+                return PageOutput(
+                    page_num=page_num,
+                    status=PageStatus.ERROR,
+                    engine=self.name,
+                    failure_mode=FailureMode.EMPTY_OUTPUT,
+                    audit_passed=False,
+                    error=err or f"Multi-panel qwen OCR returned no crops for p{page_num}",
+                    llm_input_tokens=inp_tok,
+                    llm_output_tokens=out_tok,
+                    processing_time=time.time() - start_time,
+                )
+            parts = [
+                aggregate[k].strip() for k in sorted(aggregate) if (aggregate[k] or "").strip()
+            ]
+            if len(parts) < len(clips):
+                return PageOutput(
+                    page_num=page_num,
+                    status=PageStatus.ERROR,
+                    engine=self.name,
+                    failure_mode=FailureMode.CLI_ERROR,
+                    audit_passed=False,
+                    error=(
+                        f"Multi-panel qwen OCR incomplete on p{page_num} "
+                        f"({len(parts)}/{len(clips)} crops)"
+                    ),
+                    llm_input_tokens=inp_tok,
+                    llm_output_tokens=out_tok,
+                    processing_time=time.time() - start_time,
+                )
+            merged = "\n\n".join(parts)
+            return PageOutput(
+                page_num=page_num,
+                text=self._clean_output(merged, engine=self.name),
+                status=PageStatus.SUCCESS,
+                engine=self.name,
+                audit_passed=True,
+                llm_input_tokens=inp_tok,
+                llm_output_tokens=out_tok,
+                processing_time=time.time() - start_time,
+            )
+
+    def process_pages(
+        self,
+        pdf_path: Path,
+        page_nums: list[int],
+        config: PipelineConfig,
+        dpi: int = 200,
+        subprocess_timeout: float | None = None,
+    ):
+        """OCR pages via qwen-ocr, splitting multi-panel tables into per-panel crops."""
+        from socr.core.born_digital import upright_rotation_for
+        from socr.core.pdf import open_pdf
+        from socr.routing.panel_crops import plan_multipanel_crops
+
+        panel_plans: dict[int, tuple[list[tuple[str, object]], int]] = {}
+        try:
+            with open_pdf(pdf_path) as doc:
+                for pn in page_nums:
+                    if 1 <= pn <= len(doc):
+                        page = doc[pn - 1]
+                        clips = plan_multipanel_crops(page)
+                        if clips and len(clips) >= 2:
+                            panel_plans[pn] = (clips, upright_rotation_for(page))
+        except Exception:
+            panel_plans = {}
+
+        if not panel_plans:
+            return super().process_pages(
+                pdf_path, page_nums, config, dpi=dpi, subprocess_timeout=subprocess_timeout
+            )
+
+        normal_pages = [pn for pn in page_nums if pn not in panel_plans]
+        results_by_page: dict[int, object] = {}
+        if normal_pages:
+            for out in super().process_pages(
+                pdf_path, normal_pages, config, dpi=dpi, subprocess_timeout=subprocess_timeout
+            ):
+                results_by_page[out.page_num] = out
+
+        for pn in page_nums:
+            if pn in panel_plans:
+                clips, rot = panel_plans[pn]
+                results_by_page[pn] = self._process_multipanel_page(
+                    pdf_path,
+                    pn,
+                    clips,
+                    rot,
+                    config,
+                    dpi=max(dpi, 250),
+                    subprocess_timeout=subprocess_timeout,
+                )
+
+        return [results_by_page[pn] for pn in page_nums]

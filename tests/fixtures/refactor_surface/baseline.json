@@ -748,7 +748,7 @@
       "UnifiedPipeline._page_ladder_budget_sec": "function:9553c9e0ea86609bb3d92d54ce84a2f701deafb301d9681c2a3db4ab0eafc58e",
       "UnifiedPipeline._page_total_cost": "staticmethod:4fe968cf9d75ed54e4ac65dca422f99a88cb0890fc20176f5f3252acdc8d3fde",
       "UnifiedPipeline._phase_agentic": "function:5f52693faabe1f47a084162eb15c73e67745784866cb26dbc1e4a286c7c766d3",
-      "UnifiedPipeline._phase_analyze": "function:249c0f6eb00f3750502b0a727e74ee975e8ac9f0c6600a2597690f402edf8006",
+      "UnifiedPipeline._phase_analyze": "function:52e774f971e1af685054314b2d8e640f4679076cd4a160af493a588307519c1c",
       "UnifiedPipeline._phase_assemble": "function:45235709a08e934e2d3265f2a5ca8cb418020c02495f318968706323a78a1ecd",
       "UnifiedPipeline._place_recovery": "function:a20caa8f110e300fcae88e40fb77adc5d5edb3360eb69be8241ebdc77fb589b9",
       "UnifiedPipeline._plan_native_table_first": "function:3fac1c22607834e4e8b95fcc96618852a70d6567df0d433fc60e5ad3bb42f186",
