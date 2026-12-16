@@ -1483,13 +1483,18 @@ class PageArtifactsMixin:
                 and (pa.detected_table_count > 0 or not pa.is_born_digital)
             ]
             if pages_needing_words:
+                from socr.core.margin_stamps import strip_margin_stamp_words
+
                 doc = open_pdf(state.handle.path)
                 try:
                     for page_num in pages_needing_words:
                         ps = state.pages.get(page_num)
                         if ps is None or not (0 <= page_num - 1 < len(doc)):
                             continue
-                        ps.native_words = doc[page_num - 1].get_text("words")
+                        page_obj = doc[page_num - 1]
+                        ps.native_words = strip_margin_stamp_words(
+                            page_obj, page_obj.get_text("words")
+                        )
                 finally:
                     doc.close()
                 # #652 P2a: evaluate the bbox sanity verdict HERE, the one
