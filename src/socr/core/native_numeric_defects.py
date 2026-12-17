@@ -13,6 +13,10 @@ class NativeNumericDefect:
     disposition: str
     locator: str
     detail: str
+    bbox: tuple[float, float, float, float] | None = None
+    font: str = ""
+    sign_char: str = ""
+    font_size: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -30,14 +34,37 @@ class NativeNumericDefectReport:
     def codes(self) -> tuple[str, ...]:
         return tuple(dict.fromkeys(d.code for d in self.defects))
 
-    def to_dicts(self) -> list[dict[str, str]]:
-        return [asdict(defect) for defect in self.defects]
+    def to_dicts(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for defect in self.defects:
+            d: dict[str, Any] = {
+                "code": defect.code,
+                "disposition": defect.disposition,
+                "locator": defect.locator,
+                "detail": defect.detail,
+            }
+            if defect.bbox is not None:
+                d["bbox"] = list(defect.bbox)
+            if defect.font:
+                d["font"] = defect.font
+            if defect.sign_char:
+                d["sign_char"] = defect.sign_char
+            if defect.font_size:
+                d["font_size"] = defect.font_size
+            out.append(d)
+        return out
 
     @classmethod
     def from_dicts(
-        cls, values: list[dict[str, str]], scan_failed: bool = False
+        cls, values: list[dict[str, Any]], scan_failed: bool = False
     ) -> NativeNumericDefectReport:
-        return cls(tuple(NativeNumericDefect(**value) for value in values), scan_failed)
+        defects: list[NativeNumericDefect] = []
+        for value in values:
+            item = dict(value)
+            if isinstance(item.get("bbox"), list):
+                item["bbox"] = tuple(float(v) for v in item["bbox"])
+            defects.append(NativeNumericDefect(**item))
+        return cls(tuple(defects), scan_failed)
 
 
 def has_unresolved_native_numeric_defect(page: Any) -> bool:
@@ -57,6 +84,101 @@ def has_unresolved_native_numeric_defect(page: Any) -> bool:
         if disposition in {"unresolved", "scan_failed"}:
             return True
     return False
+
+
+def _rects_intersect(
+    a: tuple[float, float, float, float], b: tuple[float, float, float, float]
+) -> bool:
+    return a[0] <= b[2] and a[2] >= b[0] and a[1] <= b[3] and a[3] >= b[1]
+
+
+def _table_box_uses_font_char(
+    page: Any, box_bbox: tuple[float, float, float, float], font: str, sign_char: str
+) -> bool:
+    """Fail-closed check: does any span inside *box_bbox* use *(font, sign_char)*?"""
+    import fitz
+
+    try:
+        blocks = page.get_text("dict", clip=fitz.Rect(box_bbox)).get("blocks", ())
+    except Exception:
+        return True  # fail closed if table span inspection fails
+    for block in blocks:
+        for line in block.get("lines", ()):
+            for span in line.get("spans", ()):
+                if str(span.get("font") or "") == font and sign_char in str(span.get("text") or ""):
+                    return True
+    return False
+
+
+def table_layer_is_admissible_evidence(ps: Any, page: Any) -> bool:
+    """Table-scoped native-evidence admission for ``SourceEvidenceTableJudge``.
+
+    Preserves the page-wide vetoes (``prior_ocr_layer_suspect`` and
+    ``native_numeric_defect_scan_failed``). When the ONLY disqualification on a
+    born-digital page is one or more locatable unresolved numeric defects whose
+    full glyph bbox (detached sign + trailing number) lies strictly outside
+    every independently located table bbox (expanded by one font-size margin)
+    and whose ``(font, sign_char)`` does not occur inside any table bbox, the
+    table's own native text layer remains admissible evidence for table checks
+    while the page-wide equation warning stays intact.
+
+    Any missing/unlocatable defect bbox, missing/ambiguous table location, or
+    inspection error fails closed (returns ``False``).
+    """
+    if ps is None:
+        return False
+    if getattr(ps, "prior_ocr_layer_suspect", False):
+        return False
+    if getattr(ps, "native_numeric_defect_scan_failed", False):
+        return False
+    defects = getattr(ps, "native_numeric_defects", ()) or ()
+    unresolved = [
+        d
+        for d in defects
+        if (d.get("disposition") if isinstance(d, dict) else getattr(d, "disposition", None))
+        in {"unresolved", "scan_failed"}
+    ]
+    if not unresolved:
+        return True
+    if page is None:
+        return False
+
+    try:
+        from socr.tables.locate import locate_tables
+
+        boxes = locate_tables(page)
+    except Exception:
+        return False
+    if not boxes:
+        return False
+
+    for d in unresolved:
+        raw_bbox = d.get("bbox") if isinstance(d, dict) else getattr(d, "bbox", None)
+        if not raw_bbox or len(raw_bbox) != 4:
+            return False  # unlocatable defect fails closed
+        d_bbox = (
+            float(raw_bbox[0]),
+            float(raw_bbox[1]),
+            float(raw_bbox[2]),
+            float(raw_bbox[3]),
+        )
+        font_size = float(
+            (d.get("font_size") if isinstance(d, dict) else getattr(d, "font_size", 0.0)) or 0.0
+        )
+        x_margin = max(font_size, 1.0)
+        y_margin = x_margin * _BASELINE_TOLERANCE
+        font = str((d.get("font") if isinstance(d, dict) else getattr(d, "font", "")) or "")
+        sign_char = str(
+            (d.get("sign_char") if isinstance(d, dict) else getattr(d, "sign_char", "")) or ""
+        )
+        for box in boxes:
+            bx0, by0, bx1, by1 = box.bbox
+            expanded = (bx0 - x_margin, by0 - y_margin, bx1 + x_margin, by1 + y_margin)
+            if _rects_intersect(d_bbox, expanded):
+                return False
+            if font and sign_char and _table_box_uses_font_char(page, box.bbox, font, sign_char):
+                return False
+    return True
 
 
 _SIGNS = frozenset("-‐–−")
@@ -79,6 +201,8 @@ class _Glyph:
     sign_line: bool
     line: tuple[int, int]
     order: int
+    rect: tuple[float, float, float, float]
+    font: str
 
 
 def detect_detached_sign_defects(page: Any) -> tuple[NativeNumericDefect, ...]:
@@ -112,6 +236,7 @@ def detect_detached_sign_defects(page: Any) -> tuple[NativeNumericDefect, ...]:
                         (quad.ur.x - quad.ul.x) * dx + (quad.ur.y - quad.ul.y) * dy,
                     )
                     start = ox * dx + oy * dy
+                    qrect = quad.rect
                     glyphs.append(
                         _Glyph(
                             text,
@@ -124,6 +249,8 @@ def detect_detached_sign_defects(page: Any) -> tuple[NativeNumericDefect, ...]:
                             sign_line,
                             (bi, li),
                             len(glyphs),
+                            (float(qrect.x0), float(qrect.y0), float(qrect.x1), float(qrect.y1)),
+                            str(span.get("font") or ""),
                         )
                     )
 
@@ -153,6 +280,7 @@ def detect_detached_sign_defects(page: Any) -> tuple[NativeNumericDefect, ...]:
         # Follow physical glyphs so a decimal split across font spans still starts a number.
         suffix = neighbour.text
         current = neighbour
+        trail = [sign, neighbour]
         while True:
             following = [
                 g
@@ -179,6 +307,7 @@ def detect_detached_sign_defects(page: Any) -> tuple[NativeNumericDefect, ...]:
                 break
             suffix += next_glyph.text
             current = next_glyph
+            trail.append(next_glyph)
         if not (suffix[:1].isdigit() or (suffix[:1] == "." and suffix[1:2].isdigit())):
             continue
         left = [
@@ -191,9 +320,22 @@ def detect_detached_sign_defects(page: Any) -> tuple[NativeNumericDefect, ...]:
             code = "detached_sign_range"
         else:
             code = "detached_sign_ambiguous"
+        union_bbox = (
+            min(g.rect[0] for g in trail),
+            min(g.rect[1] for g in trail),
+            max(g.rect[2] for g in trail),
+            max(g.rect[3] for g in trail),
+        )
         defects.append(
             NativeNumericDefect(
-                code, "unresolved", sign.locator, f"Detached {sign.text!r} before {suffix!r}"
+                code,
+                "unresolved",
+                sign.locator,
+                f"Detached {sign.text!r} before {suffix!r}",
+                bbox=union_bbox,
+                font=sign.font,
+                sign_char=sign.text,
+                font_size=max(g.size for g in trail),
             )
         )
     return tuple(defects)

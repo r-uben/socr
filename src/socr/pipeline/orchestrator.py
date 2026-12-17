@@ -6165,8 +6165,20 @@ class UnifiedPipeline(
         def layer_is_evidence(page_num: int) -> bool:
             # #1205 round 1: the UNION, so a FAILED detection scan is included. Not
             # the same question as ``native_trusted`` above, which is also False for
-            # an ordinary non-born-digital page.
-            return layer_is_admissible_evidence(state.pages.get(page_num))
+            # an ordinary non-born-digital page. Uses table-scoped defect admission
+            # so a locatable detached-sign defect outside the table bbox (e.g. a
+            # subtitle equation) does not disqualify an otherwise clean table layer.
+            from socr.core.native_numeric_defects import table_layer_is_admissible_evidence
+            from socr.core.pdf import open_pdf
+
+            ps = state.pages.get(page_num)
+            if layer_is_admissible_evidence(ps):
+                return True
+            try:
+                with open_pdf(pdf_path) as scoped_doc:
+                    return table_layer_is_admissible_evidence(ps, scoped_doc[page_num - 1])
+            except Exception:
+                return False
 
         return SourceEvidenceTableJudge(
             inner=native_judge,
