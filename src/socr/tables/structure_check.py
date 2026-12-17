@@ -122,21 +122,41 @@ class GridStructureReport:
         return bool(self.findings)
 
 
-def _is_canonical_column_band(value_cells: Sequence[str]) -> bool:
-    """Whether the non-blank value cells read exactly ``(1), (2), ..., (k)``.
+_CATEGORICAL_DATA_TOKENS = frozenset({"yes", "no", "y", "n", "true", "false", "n.a.", "na", "-"})
 
-    A group-heading row (label, no values) immediately above a ``(1)...(n)``
-    column-number band is a legitimate table layout, not a split row — the
-    heading has no values because it is a heading, and the numbered row has
-    no label because it is naming columns, not observations. Excluded here so
-    ``FINDING_DETACHED_LABEL`` does not fire on it. This is the ONLY exclusion
-    the predicate admits; it is local to the pair (no threshold, no reference
-    to any other row).
+
+def _is_canonical_column_band(value_cells: Sequence[str]) -> bool:
+    """Whether the non-blank value cells form a canonical column-number band.
+
+    Admits two strictly local column-index patterns (no thresholds, no
+    cross-row state):
+      1. Canonical ``(1), (2), ..., (k)`` column-number band.
+      2. Integer column-index legend ``1..K`` (or repeated ``1..K`` runs,
+         e.g. ``1 2 3 4 5 | 1 2 3 4 5``) via :func:`is_column_index_row`.
     """
-    nonblank = [cell.strip() for cell in value_cells if cell.strip()]
+    from socr.tables.row_corroboration import is_column_index_row, strip_presentation
+
+    nonblank = [strip_presentation(cell).strip() for cell in value_cells if cell.strip()]
     if not nonblank:
         return False
-    return nonblank == [f"({i})" for i in range(1, len(nonblank) + 1)]
+    if nonblank == [f"({i})" for i in range(1, len(nonblank) + 1)]:
+        return True
+    return is_column_index_row(tuple(nonblank))
+
+
+def _is_interior_text_subheader(value_cells: Sequence[str]) -> bool:
+    """Whether non-blank cells are capitalized pure-text multi-level sub-headers."""
+    from socr.tables.row_corroboration import strip_presentation
+
+    nonblank = [strip_presentation(cell).strip() for cell in value_cells if cell.strip()]
+    if not nonblank:
+        return False
+    return all(
+        tok[0].isupper()
+        and not any(ch.isdigit() for ch in tok)
+        and tok.lower() not in _CATEGORICAL_DATA_TOKENS
+        for tok in nonblank
+    )
 
 
 def check_grid(grid: Sequence[Sequence[str]]) -> GridStructureReport:
@@ -182,7 +202,9 @@ def check_grid(grid: Sequence[Sequence[str]]) -> GridStructureReport:
         if not any(cell.strip() for cell in follower[1:]):
             continue  # follower has no values either -> nothing to attach
         if _is_canonical_column_band(follower[1:]):
-            continue  # group heading above a (1)...(n) band: legitimate
+            continue  # group heading above a (1)...(n) or 1..K band: legitimate
+        if i + 2 < len(grid) and _is_interior_text_subheader(follower[1:]):
+            continue  # interior multi-level text sub-header above body rows
         detached_label_rows.append(i)
 
     empty_cells = sum(1 for row in grid for cell in row if not cell.strip())
