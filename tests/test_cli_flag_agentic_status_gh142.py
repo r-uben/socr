@@ -215,6 +215,7 @@ _UNEXERCISED = {
     "deepseek_backend",
     "deepseek_task",
     "mistral_model",
+    "cohere_model",
     "nougat_model",
     # Both real consumers (_build_page_judge, _resolve_crop_vlm_model) are
     # stubbed; the remaining reader is _resolve_judge_model under the fingerprint.

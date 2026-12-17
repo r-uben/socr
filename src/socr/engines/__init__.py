@@ -6,6 +6,7 @@ by the CLIs themselves.
 """
 
 from socr.engines.base import BaseEngine, BaseHTTPEngine
+from socr.engines.cohere import CohereEngine
 from socr.engines.deepseek import DeepSeekEngine
 from socr.engines.gemini import GeminiEngine
 from socr.engines.glm import GLMEngine
@@ -16,6 +17,7 @@ from socr.engines.nougat import NougatEngine
 __all__ = [
     "BaseEngine",
     "BaseHTTPEngine",
+    "CohereEngine",
     "DeepSeekEngine",
     "GeminiEngine",
     "GLMEngine",

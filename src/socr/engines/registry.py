@@ -4,6 +4,7 @@ import logging
 
 from socr.core.config import AUTO_ENGINE_ORDER, EngineType
 from socr.engines.base import BaseEngine
+from socr.engines.cohere import CohereEngine
 from socr.engines.deepseek import DeepSeekEngine
 from socr.engines.gemma_cloud import GemmaCloudEngine
 from socr.engines.gemini import GeminiEngine
@@ -19,6 +20,7 @@ _ENGINES: dict[EngineType, type[BaseEngine]] = {
     EngineType.GLM: GLMEngine,
     EngineType.NOUGAT: NougatEngine,
     EngineType.DEEPSEEK: DeepSeekEngine,
+    EngineType.COHERE: CohereEngine,
     EngineType.MISTRAL: MistralEngine,
     EngineType.GEMINI: GeminiEngine,
     EngineType.MARKER: MarkerEngine,

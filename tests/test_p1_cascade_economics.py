@@ -127,7 +127,7 @@ class TestBudgetPreCheck:
             FULL_LADDER,
             _run(),
             _AcceptOnly(set()),
-            remaining_budget=0.001,  # == mistral's price, first paid rung on the ladder
+            remaining_budget=PROFILE_MISTRAL.cost_per_page_usd,  # == mistral's price, first paid rung on the ladder
         )
         ran = {a.engine for a in d.attempts if a.reason != "budget exceeded"}
         assert EngineType.MISTRAL in ran

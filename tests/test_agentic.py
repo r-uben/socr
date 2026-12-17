@@ -81,14 +81,14 @@ def test_escalates_to_next_when_cheap_rejected():
     assert d.winning_engine == "mistral"
     assert [a.engine for a in d.attempts] == [EngineType.GLM, EngineType.MISTRAL]
     assert d.escalations == 1
-    assert d.total_cost_usd == pytest.approx(0.001)  # free GLM + mistral
+    assert d.total_cost_usd == pytest.approx(0.004)  # free GLM + mistral
 
 
 def test_climbs_full_ladder_then_accepts_priciest():
     d = route_page(3, LADDER, _run(), _StubJudge({EngineType.GEMINI}))
     assert d.accepted and d.winning_engine == "gemini"
     assert d.escalations == 2
-    assert d.total_cost_usd == pytest.approx(0.001 + GEMINI_COST_PER_PAGE_USD)
+    assert d.total_cost_usd == pytest.approx(0.004 + GEMINI_COST_PER_PAGE_USD)
 
 
 def test_all_rejected_keeps_best_audit_passed():
