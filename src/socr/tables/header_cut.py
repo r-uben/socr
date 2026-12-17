@@ -223,30 +223,35 @@ def _above_cut_multisets(rows_by_y: dict[int, list], top: float, cut: float) -> 
 
 
 def _emitted_header_tokens(grid: list[list[str]], header_multisets: list) -> set[str]:
-    """The emitted header's tokens: ``grid[0]``, plus one further tier if present.
+    """The emitted header's tokens: ``grid[0]``, plus up to two further tiers.
 
-    Markdown carries exactly one header row, but a native two-tier band
-    (``Model A | Model B`` over ``(1) | (2)``) is faithfully emitted with its
-    second tier in ``grid[1]``. Ignoring that would make the verdict depend on
-    the model's flattening style rather than on content.
+    Markdown carries exactly one header row, but native two- or three-tier bands
+    (e.g. ``Crisis Frequency`` over ``Debt Quintile`` over ``1 2 3 4 5``) are
+    faithfully emitted with their lower tiers in ``grid[1]`` and ``grid[2]``.
+    Ignoring those tiers would make the verdict depend on the model's flattening
+    style rather than on content.
 
-    A second tier is identified geometrically, not by vocabulary: ``grid[1]``
+    Each additional tier is identified geometrically, not by vocabulary: a row
     counts as header when it carries too few numerals to be a data row, OR when
     the native row bearing that same numeric multiset lies inside the header
-    band. Column-index rows (``(1) (2) (3)``) are numerically indistinguishable
-    from data by count alone, so the band membership is what separates them.
+    band. Column-index rows (``(1) (2) (3)`` or ``1..5 1..5``) are numerically
+    indistinguishable from data by count alone, so the band membership is what
+    separates them.
 
-    Bounded to ONE extra row, and only when ``grid[0]`` is itself non-blank.
-    A blank ``grid[0]`` is the destroyed-header case: its tokens landing in body
-    rows is precisely the defect (they bind as data, and the columns stay
-    unnamed), so those rows must not be absorbed.
+    Bounded to at most TWO extra contiguous rows (3-tier header max), and only
+    when ``grid[0]`` is itself non-blank. A blank ``grid[0]`` is the
+    destroyed-header case: its tokens landing in body rows is precisely the
+    defect (they bind as data, and the columns stay unnamed), so those rows must
+    not be absorbed.
     """
     rows = [grid[0]]
-    if any(cell.strip() for cell in grid[0]) and len(grid) > 1:
-        nxt = grid[1]
-        ms = _numeric_multiset_from_tokens(nxt)
-        if len(ms) < _MIN_DATA_NUMERIC_CELLS or any(ms == m for m in header_multisets):
-            rows.append(nxt)
+    if any(cell.strip() for cell in grid[0]):
+        for nxt in grid[1:3]:
+            ms = _numeric_multiset_from_tokens(nxt)
+            if len(ms) < _MIN_DATA_NUMERIC_CELLS or any(ms == m for m in header_multisets):
+                rows.append(nxt)
+            else:
+                break
     return {_fold(t) for row in rows for cell in row for t in cell.split() if t.strip()}
 
 
