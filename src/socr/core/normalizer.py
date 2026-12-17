@@ -137,6 +137,8 @@ class OutputNormalizer:
             text = self._clean_nougat(text)
         elif engine_lower == "marker":
             text = self._clean_marker(text)
+        elif engine_lower == "qwen":
+            text = self._clean_qwen(text)
 
         # Generic normalization
         text = self._normalize_generic(text, engine=engine_lower)
@@ -184,6 +186,97 @@ class OutputNormalizer:
         text = self._RE_MISSING_PAGE.sub("", text)
         text = self._RE_MISSING_PAGE_EMPTY.sub("", text)
         return text
+
+    @staticmethod
+    def _extract_braced_arg(s: str, start: int) -> tuple[str, int] | None:
+        """Read one ``{...}`` balanced argument starting at ``start``."""
+        n = len(s)
+        while start < n and s[start].isspace():
+            start += 1
+        if start >= n or s[start] != "{":
+            return None
+        depth = 0
+        for i in range(start, n):
+            ch = s[i]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return s[start + 1 : i], i + 1
+        return None
+
+    @classmethod
+    def _clean_multicolumn_payload(cls, payload: str) -> str:
+        """Unwrap simple LaTeX text-style wrappers inside a \\multicolumn cell."""
+        s = payload.strip()
+        for cmd, wrap in (
+            (r"\textit", "*"),
+            (r"\emph", "*"),
+            (r"\textbf", "**"),
+            (r"\text", ""),
+            (r"\mathrm", ""),
+        ):
+            while True:
+                idx = s.find(cmd + "{")
+                if idx < 0:
+                    break
+                extracted = cls._extract_braced_arg(s, idx + len(cmd))
+                if extracted is None:
+                    break
+                inner, end = extracted
+                s = s[:idx] + f"{wrap}{inner.strip()}{wrap}" + s[end:]
+        return s.strip()
+
+    @classmethod
+    def _expand_pipe_row_multicolumn(cls, line: str) -> str:
+        """Expand LaTeX ``\\multicolumn{N}{align}{text}`` in a Markdown pipe row."""
+        if not line.lstrip().startswith("|") or r"\multicolumn" not in line:
+            return line
+        # Convert leaked LaTeX row terminator `\\` at end of pipe row to `|`.
+        out_line = re.sub(r"\s*\\\\\s*$", " |", line)
+        result: list[str] = []
+        pos = 0
+        marker = r"\multicolumn"
+        while True:
+            idx = out_line.find(marker, pos)
+            if idx < 0:
+                result.append(out_line[pos:])
+                break
+            arg1 = cls._extract_braced_arg(out_line, idx + len(marker))
+            if arg1 is None:
+                result.append(out_line[pos : idx + len(marker)])
+                pos = idx + len(marker)
+                continue
+            span_str, after1 = arg1
+            arg2 = cls._extract_braced_arg(out_line, after1)
+            if arg2 is None:
+                result.append(out_line[pos:after1])
+                pos = after1
+                continue
+            _align, after2 = arg2
+            arg3 = cls._extract_braced_arg(out_line, after2)
+            if arg3 is None or not span_str.strip().isdigit():
+                result.append(out_line[pos:after2])
+                pos = after2
+                continue
+            span = int(span_str.strip())
+            payload, after3 = arg3
+            if span < 1 or span > 20:
+                result.append(out_line[pos:after3])
+                pos = after3
+                continue
+            cleaned = cls._clean_multicolumn_payload(payload)
+            result.append(out_line[pos:idx])
+            result.append(cleaned + " |" * (span - 1))
+            pos = after3
+        return "".join(result)
+
+    def _clean_qwen(self, text: str) -> str:
+        """Expand leaked LaTeX \\multicolumn spans inside Qwen pipe-table rows."""
+        if r"\multicolumn" not in text:
+            return text
+        return "\n".join(self._expand_pipe_row_multicolumn(ln) for ln in text.splitlines())
 
     # --- phantom image stripping ---
 

@@ -160,3 +160,62 @@ def plan_multipanel_crops(page: fitz.Page) -> list[tuple[str, fitz.Rect]] | None
         y1 = min(bounds.y1, ordered[i + 1][1].y0 - 2.0) if i + 1 < len(ordered) else bounds.y1
         u_clips.append((f"panel_{letter}", fitz.Rect(bounds.x0, y0, bounds.x1, y1)))
     return [(lbl, (r * from_u) & page.rect) for lbl, r in u_clips]
+
+
+#: Minimum upright height (pt) required before bisecting a failing panel crop.
+_MIN_BISECT_HEIGHT_PT: float = 140.0
+
+
+def bisect_crop_upright(
+    page: fitz.Page, clip_rect: fitz.Rect, rotation: int
+) -> tuple[fitz.Rect, fitz.Rect] | None:
+    """Split one tall panel crop horizontally in upright reading coordinates.
+
+    Picks the widest horizontal whitespace gap between text lines within the
+    middle ``[30%, 70%]`` band of the crop (falling back to the exact vertical
+    midpoint) so a dense panel that hits local VLM token-repeat limits can be
+    retried as two smaller sub-crops without slicing through a text row.
+    """
+    to_u, from_u, _ = _upright_transform(page, rotation)
+    u_clip = fitz.Rect(clip_rect) * to_u
+    h = u_clip.height
+    if h < _MIN_BISECT_HEIGHT_PT:
+        return None
+
+    intervals: list[tuple[float, float]] = []
+    try:
+        for w in page.get_text("words"):
+            u_bb = fitz.Rect(w[0], w[1], w[2], w[3]) * to_u
+            cx = (u_bb.x0 + u_bb.x1) / 2.0
+            cy = (u_bb.y0 + u_bb.y1) / 2.0
+            if u_clip.x0 <= cx <= u_clip.x1 and u_clip.y0 <= cy <= u_clip.y1:
+                intervals.append((u_bb.y0, u_bb.y1))
+    except Exception:
+        intervals = []
+
+    split_y = (u_clip.y0 + u_clip.y1) / 2.0
+    if intervals:
+        intervals.sort()
+        merged: list[list[float]] = [[intervals[0][0], intervals[0][1]]]
+        for y0, y1 in intervals[1:]:
+            if y0 <= merged[-1][1] + 1.0:
+                merged[-1][1] = max(merged[-1][1], y1)
+            else:
+                merged.append([y0, y1])
+        lo = u_clip.y0 + 0.30 * h
+        hi = u_clip.y0 + 0.70 * h
+        best_gap = -1.0
+        for prev, nxt in zip(merged, merged[1:]):
+            mid = (prev[1] + nxt[0]) / 2.0
+            gap = nxt[0] - prev[1]
+            if lo <= mid <= hi and gap > best_gap:
+                best_gap = gap
+                split_y = mid
+
+    top_u = fitz.Rect(u_clip.x0, u_clip.y0, u_clip.x1, split_y)
+    bot_u = fitz.Rect(u_clip.x0, split_y, u_clip.x1, u_clip.y1)
+    top_pdf = (top_u * from_u) & page.rect
+    bot_pdf = (bot_u * from_u) & page.rect
+    if top_pdf.is_empty or bot_pdf.is_empty:
+        return None
+    return top_pdf, bot_pdf

@@ -359,38 +359,121 @@ class QwenEngine(BaseEngine):
                 )
 
             inp_tok, out_tok = parse_token_usage(result.stderr or "", result.stdout or "")
-            if result.returncode != 0:
-                detail = extract_cli_actionable_error(
-                    result.stderr or "",
-                    result.stdout or "",
-                    returncode=result.returncode,
-                )
-                return PageOutput(
-                    page_num=page_num,
-                    status=PageStatus.ERROR,
-                    engine=self.name,
-                    failure_mode=FailureMode.CLI_ERROR,
-                    audit_passed=False,
-                    error=f"CLI exited {result.returncode}: {detail}",
-                    llm_input_tokens=inp_tok,
-                    llm_output_tokens=out_tok,
-                    processing_time=time.time() - start_time,
-                )
-
             import re
 
-            aggregate, agg_err = self._read_aggregated_pages(cli_out, images_dir, crop_map)
-            parts: list[str] = []
-            for idx in sorted(crop_map):
-                stem = crop_map[idx]
-                text = self._read_page_output(stem, cli_out, scan_root=images_dir)
-                if not text and aggregate is not None:
-                    text = aggregate.get(idx)
-                if text and text.strip():
-                    cleaned_part = re.sub(r"^\s*##\s+Page\s+\d+\s*\n+", "", text).strip()
-                    if cleaned_part:
-                        parts.append(cleaned_part)
-            if not parts:
+            def _read_crop_parts(
+                out_root: Path, src_root: Path, cmap: dict[int, str]
+            ) -> tuple[dict[int, str], str | None]:
+                agg, err = self._read_aggregated_pages(out_root, src_root, cmap)
+                found: dict[int, str] = {}
+                for cidx in sorted(cmap):
+                    stem = cmap[cidx]
+                    txt = self._read_page_output(stem, out_root, scan_root=src_root)
+                    if not txt and agg is not None:
+                        txt = agg.get(cidx)
+                    if txt and txt.strip():
+                        cleaned_part = re.sub(r"^\s*##\s+Page\s+\d+\s*\n+", "", txt).strip()
+                        if cleaned_part:
+                            found[cidx] = cleaned_part
+                return found, err
+
+            parts_by_idx, agg_err = _read_crop_parts(cli_out, images_dir, crop_map)
+            missing_indices = [idx for idx in sorted(crop_map) if idx not in parts_by_idx]
+            combined_log = f"{result.stderr or ''}\n{result.stdout or ''}".lower()
+
+            if missing_indices and (
+                "token repeat limit reached" in combined_log or bool(parts_by_idx)
+            ):
+                from socr.routing.panel_crops import bisect_crop_upright
+
+                retry_images = Path(tmpdir) / "retry_images"
+                retry_out = Path(tmpdir) / "retry_out"
+                retry_images.mkdir()
+                retry_map: dict[int, str] = {}
+                retry_pairs: list[tuple[int, int, int]] = []
+                next_ridx = 1
+                with open_pdf(pdf_path) as doc:
+                    page = doc[page_num - 1]
+                    for orig_idx in missing_indices:
+                        label, clip_rect = clips[orig_idx - 1]
+                        halves = bisect_crop_upright(page, clip_rect, rotation)
+                        if halves is None:
+                            continue
+                        a_idx, b_idx = next_ridx, next_ridx + 1
+                        next_ridx += 2
+                        for sub_idx, suffix, sub_rect in (
+                            (a_idx, "a", halves[0]),
+                            (b_idx, "b", halves[1]),
+                        ):
+                            stem = f"page_{page_num:04d}_{orig_idx:02d}_{label}_{suffix}"
+                            retry_map[sub_idx] = stem
+                            pix = page.get_pixmap(matrix=mat, clip=sub_rect)
+                            img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+                            img.save(retry_images / f"{stem}.png")
+                        retry_pairs.append((orig_idx, a_idx, b_idx))
+
+                if retry_pairs:
+                    remaining = (
+                        max(10.0, effective_timeout - (time.time() - start_time))
+                        if effective_timeout is not None
+                        else None
+                    )
+                    retry_cmd = self._build_command(retry_images, retry_out, config)
+                    logger.info(
+                        "[%s] Retrying %d failed multi-panel crop(s) bisected on p%d",
+                        self.name,
+                        len(retry_pairs),
+                        page_num,
+                    )
+                    try:
+                        retry_res = subprocess.run(
+                            retry_cmd,
+                            capture_output=True,
+                            text=True,
+                            timeout=remaining,
+                        )
+                        r_in, r_out = parse_token_usage(
+                            retry_res.stderr or "", retry_res.stdout or ""
+                        )
+                        if r_in is not None:
+                            inp_tok = (inp_tok or 0) + r_in
+                        if r_out is not None:
+                            out_tok = (out_tok or 0) + r_out
+                        retry_parts, _ = _read_crop_parts(retry_out, retry_images, retry_map)
+                        for orig_idx, a_idx, b_idx in retry_pairs:
+                            if a_idx in retry_parts and b_idx in retry_parts:
+                                parts_by_idx[orig_idx] = (
+                                    f"{retry_parts[a_idx]}\n\n{retry_parts[b_idx]}"
+                                )
+                    except subprocess.TimeoutExpired:
+                        return PageOutput(
+                            page_num=page_num,
+                            status=PageStatus.ERROR,
+                            engine=self.name,
+                            failure_mode=FailureMode.TIMEOUT,
+                            audit_passed=False,
+                            error=f"Timeout after {effective_timeout}s",
+                            processing_time=time.time() - start_time,
+                        )
+
+            if not parts_by_idx:
+                if result.returncode != 0:
+                    detail = extract_cli_actionable_error(
+                        result.stderr or "",
+                        result.stdout or "",
+                        returncode=result.returncode,
+                    )
+                    return PageOutput(
+                        page_num=page_num,
+                        status=PageStatus.ERROR,
+                        engine=self.name,
+                        failure_mode=FailureMode.CLI_ERROR,
+                        audit_passed=False,
+                        error=f"CLI exited {result.returncode}: {detail}",
+                        llm_input_tokens=inp_tok,
+                        llm_output_tokens=out_tok,
+                        processing_time=time.time() - start_time,
+                    )
                 return PageOutput(
                     page_num=page_num,
                     status=PageStatus.ERROR,
@@ -402,7 +485,7 @@ class QwenEngine(BaseEngine):
                     llm_output_tokens=out_tok,
                     processing_time=time.time() - start_time,
                 )
-            if len(parts) < len(clips):
+            if len(parts_by_idx) < len(clips):
                 return PageOutput(
                     page_num=page_num,
                     status=PageStatus.ERROR,
@@ -411,13 +494,13 @@ class QwenEngine(BaseEngine):
                     audit_passed=False,
                     error=(
                         f"Multi-panel qwen OCR incomplete on p{page_num} "
-                        f"({len(parts)}/{len(clips)} crops)"
+                        f"({len(parts_by_idx)}/{len(clips)} crops)"
                     ),
                     llm_input_tokens=inp_tok,
                     llm_output_tokens=out_tok,
                     processing_time=time.time() - start_time,
                 )
-            merged = "\n\n".join(parts)
+            merged = "\n\n".join(parts_by_idx[idx] for idx in sorted(crop_map))
             return PageOutput(
                 page_num=page_num,
                 text=self._clean_output(merged, engine=self.name),
