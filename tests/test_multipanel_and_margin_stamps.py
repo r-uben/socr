@@ -161,3 +161,28 @@ def test_qwen_process_pages_splits_multipanel_and_merges_crops(
     assert "OCR for page_0001_01_header" in out[0].text
     assert "OCR for page_0001_02_panel_A" in out[0].text
     assert "OCR for page_0001_03_panel_B" in out[0].text
+
+
+def test_qwen_process_pages_reads_canonical_per_stem_crop_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Canonical qwen-ocr 0.1.0 layout writes <stem>_png/<stem>.md per crop."""
+    pdf = _make_portrait_multipanel_with_stamp_pdf(tmp_path / "qwen_canon.pdf")
+
+    def fake_run(cmd, *, capture_output=True, text=True, timeout=None):
+        in_dir = Path(cmd[2])
+        out_dir = Path(cmd[4])
+        for p in sorted(in_dir.glob("*.png")):
+            d = out_dir / f"{p.stem}_png"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / f"{p.stem}.md").write_text(f"Canonical {p.stem}", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+    out = QwenEngine().process_pages(pdf, [1], PipelineConfig(), dpi=200, subprocess_timeout=60.0)
+
+    assert len(out) == 1
+    assert out[0].status == PageStatus.SUCCESS
+    assert "Canonical page_0001_01_header" in out[0].text
+    assert "Canonical page_0001_02_panel_A" in out[0].text
+    assert "Canonical page_0001_03_panel_B" in out[0].text
