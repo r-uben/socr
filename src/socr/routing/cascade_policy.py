@@ -22,6 +22,7 @@ DEFAULT_AGENTIC_ENGINE_ORDER: tuple[EngineType, ...] = (
     EngineType.GEMINI,
     EngineType.GLM,
     EngineType.DEEPSEEK,
+    EngineType.COHERE,
     EngineType.MISTRAL,
     EngineType.NOUGAT,
 )

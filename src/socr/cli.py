@@ -901,7 +901,8 @@ def engines() -> None:
         (EngineType.DEEPSEEK, "local via Ollama"),
         (EngineType.MARKER, "local, layout-aware (Surya + Texify)"),
         (EngineType.GEMINI, "cloud, ~$0.021/page measured (CLI)"),
-        (EngineType.MISTRAL, "cloud, ~$0.001/page"),
+        (EngineType.COHERE, "cloud, ~$0.001/page (Parse 5.1)"),
+        (EngineType.MISTRAL, "cloud, ~$0.004/page"),
     ]
 
     for engine_type, desc in engine_info:

@@ -139,6 +139,8 @@ class OutputNormalizer:
             text = self._clean_marker(text)
         elif engine_lower == "qwen":
             text = self._clean_qwen(text)
+        elif engine_lower == "cohere":
+            text = clean_residual_html(text)
 
         # Generic normalization
         text = self._normalize_generic(text, engine=engine_lower)

@@ -168,10 +168,20 @@ PROFILE_NOUGAT = ProviderProfile(
     auto_eligible=False,
 )
 
+PROFILE_COHERE = ProviderProfile(
+    engine=EngineType.COHERE,
+    tier=TIER_CLOUD,
+    cost_per_page_usd=0.001,
+    id="cohere",
+    backend="cohere-api",
+    model="parse-v5.1",
+    auto_eligible=True,
+)
+
 PROFILE_MISTRAL = ProviderProfile(
     engine=EngineType.MISTRAL,
     tier=TIER_CLOUD,
-    cost_per_page_usd=0.001,
+    cost_per_page_usd=0.004,
     id="mistral",
     backend="mistral-api",
     model="mistral-ocr-latest",
@@ -223,6 +233,7 @@ DEFAULT_PROVIDERS: dict[EngineType, ProviderProfile] = {
     EngineType.MARKER: PROFILE_MARKER,
     EngineType.GEMMA: PROFILE_GEMMA_CLOUD,
     EngineType.GEMINI: PROFILE_GEMINI,
+    EngineType.COHERE: PROFILE_COHERE,
     EngineType.MISTRAL: PROFILE_MISTRAL,
     EngineType.DEEPSEEK_VLLM: PROFILE_DEEPSEEK_VLLM,
     EngineType.VLLM: PROFILE_VLLM,
@@ -239,6 +250,7 @@ _ALL_PROFILES: tuple[ProviderProfile, ...] = (
     PROFILE_GEMMA_CLOUD,
     PROFILE_GLM,
     PROFILE_NOUGAT,
+    PROFILE_COHERE,
     PROFILE_MISTRAL,
     PROFILE_DEEPSEEK,
     PROFILE_DEEPSEEK_VLLM,

@@ -30,6 +30,7 @@ class EngineType(str, Enum):
     NOUGAT = "nougat"
     DEEPSEEK = "deepseek"
     MISTRAL = "mistral"
+    COHERE = "cohere"  # Cohere Parse REST API (parse-v5.1, cloud)
     GEMINI = "gemini"
     MARKER = "marker"
     GEMMA = "gemma"  # Gemma vision via Ollama Cloud (distinct ladder rung from Qwen)
@@ -51,9 +52,10 @@ ENGINE_PRIORITY: dict[EngineType, int] = {
     EngineType.NOUGAT: 4,
     EngineType.DEEPSEEK: 5,
     EngineType.GEMINI: 6,
-    EngineType.MISTRAL: 7,
-    EngineType.DEEPSEEK_VLLM: 8,
-    EngineType.VLLM: 9,
+    EngineType.COHERE: 7,
+    EngineType.MISTRAL: 8,
+    EngineType.DEEPSEEK_VLLM: 9,
+    EngineType.VLLM: 10,
 }
 
 # Auto-selection order: try CLI engines until one is available.
@@ -570,6 +572,7 @@ class PipelineConfig:
     gemini_model: str = DEFAULT_GEMINI_MODEL
     gemini_task: str = "convert"  # "convert", "extract", "table", "describe_figure"
     mistral_model: str = "mistral-ocr-latest"
+    cohere_model: str = "parse-v5.1"
 
     # --- #635 Stage 1: chart-count acceptance hook ---
     # A callable ``(survey_key, horizon, {series name: {bin label: count}})``
