@@ -377,22 +377,31 @@ class QwenEngine(BaseEngine):
                     processing_time=time.time() - start_time,
                 )
 
-            aggregate, err = self._read_aggregated_pages(cli_out, images_dir, crop_map)
-            if err or not aggregate:
+            import re
+
+            aggregate, agg_err = self._read_aggregated_pages(cli_out, images_dir, crop_map)
+            parts: list[str] = []
+            for idx in sorted(crop_map):
+                stem = crop_map[idx]
+                text = self._read_page_output(stem, cli_out, scan_root=images_dir)
+                if not text and aggregate is not None:
+                    text = aggregate.get(idx)
+                if text and text.strip():
+                    cleaned_part = re.sub(r"^\s*##\s+Page\s+\d+\s*\n+", "", text).strip()
+                    if cleaned_part:
+                        parts.append(cleaned_part)
+            if not parts:
                 return PageOutput(
                     page_num=page_num,
                     status=PageStatus.ERROR,
                     engine=self.name,
                     failure_mode=FailureMode.EMPTY_OUTPUT,
                     audit_passed=False,
-                    error=err or f"Multi-panel qwen OCR returned no crops for p{page_num}",
+                    error=agg_err or f"Multi-panel qwen OCR returned no crops for p{page_num}",
                     llm_input_tokens=inp_tok,
                     llm_output_tokens=out_tok,
                     processing_time=time.time() - start_time,
                 )
-            parts = [
-                aggregate[k].strip() for k in sorted(aggregate) if (aggregate[k] or "").strip()
-            ]
             if len(parts) < len(clips):
                 return PageOutput(
                     page_num=page_num,
