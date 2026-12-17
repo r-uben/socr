@@ -544,7 +544,7 @@
       "NativeTableVerifierJudge._document_furniture": "function:8d4b120259184d5b3b915a104cf768aa09e382e5978ca1ad21315b264798e001",
       "NativeTableVerifierJudge._emit_event": "function:126c4f96e2d64bf2550e9380dac40bc7478d884ff42addd2f78a2a023506ebca",
       "NativeTableVerifierJudge._maybe_repair_collapsed_headers": "function:a3ed37cc19eb04624707643c7568de8b04ca8c0adc80ccfe634d9c98af10fd9e",
-      "NativeTableVerifierJudge.assess": "function:3660ba6d9e227c6506581cc1bf22240c96bce1023609dc0dba1707e4ca44c490",
+      "NativeTableVerifierJudge.assess": "function:8e133634b9891315660b675e334653dbfe0a4976a7e659ab6fd1eacc2bc51270",
       "PageDecision.escalations": "function:db277775ea31d593455f185c8da83f5564d8a23a3ef0c6b4d26220b519907642",
       "PageDecision.total_cost_usd": "function:da80679d11b8f2583e1de1dffbf94febfb7adf9f9b4360ec13830db0296b0117",
       "PageDecision.winning_engine": "function:f4773c37f2e120cda35c5a926e4d91b85056cb1fac83d667fe0571663af1e004",

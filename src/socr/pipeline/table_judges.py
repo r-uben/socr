@@ -657,7 +657,12 @@ class NativeTableVerifierJudge(_UnverifiedTableRejection):
 
         try:
             fitz_page = self._get_fitz_page(page_num)
-            words = fitz_page.get_text("words") if fitz_page is not None else None
+            if fitz_page is not None:
+                from socr.core.margin_stamps import strip_margin_stamp_words
+
+                words = strip_margin_stamp_words(fitz_page, fitz_page.get_text("words"))
+            else:
+                words = None
             # GH-212: the header term needs the page's drawn rules. Precompute
             # them here so structure_check stays pure and never sees a page.
             from socr.tables.locate import _horizontal_rules

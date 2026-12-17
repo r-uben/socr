@@ -770,7 +770,18 @@ def is_column_index_row(tokens: tuple[str, ...]) -> bool:
         values = [int(strip_presentation(tok).replace(",", "")) for tok in tokens]
     except ValueError:
         return False
-    return values == list(range(1, len(values) + 1))
+    if values == list(range(1, len(values) + 1)):
+        return True
+    # Also recognize m >= 2 identical consecutive 1..K runs (K >= 2), e.g.
+    # side-by-side quantile column legends "1 2 3 4 5 | 1 2 3 4 5"
+    # (Crisis Probability + Diff. from Median in multi-panel journal tables).
+    try:
+        period = values.index(1, 1)
+    except ValueError:
+        return False
+    if period < 2 or len(values) % period != 0:
+        return False
+    return values == list(range(1, period + 1)) * (len(values) // period)
 
 
 def is_table_shaped_band(tokens: tuple[str, ...], row_shape_min: int) -> bool:
