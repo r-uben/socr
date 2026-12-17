@@ -126,18 +126,13 @@ _CATEGORICAL_DATA_TOKENS = frozenset({"yes", "no", "y", "n", "true", "false", "n
 
 
 def _is_canonical_column_band(value_cells: Sequence[str]) -> bool:
-    """Whether the non-blank value cells form a legitimate sub-header band.
+    """Whether the non-blank value cells form a canonical column-number band.
 
-    Admits three strictly local sub-header patterns (no thresholds, no
+    Admits two strictly local column-index patterns (no thresholds, no
     cross-row state):
       1. Canonical ``(1), (2), ..., (k)`` column-number band.
       2. Integer column-index legend ``1..K`` (or repeated ``1..K`` runs,
          e.g. ``1 2 3 4 5 | 1 2 3 4 5``) via :func:`is_column_index_row`.
-      3. Pure-text multi-level sub-header row (e.g. ``Economic Decline
-         Frequency`` / ``Debt Quintile`` / ``Diff. from Median``): every
-         non-blank cell contains no digits and is not a categorical data token
-         (``Yes``/``No``/``n.a.``), so severed numeric rows (``R2`` + ``0.45``)
-         and severed fixed-effects rows (``FE`` + ``Yes | No``) still fire.
     """
     from socr.tables.row_corroboration import is_column_index_row, strip_presentation
 
@@ -146,15 +141,22 @@ def _is_canonical_column_band(value_cells: Sequence[str]) -> bool:
         return False
     if nonblank == [f"({i})" for i in range(1, len(nonblank) + 1)]:
         return True
-    if is_column_index_row(tuple(nonblank)):
-        return True
-    # Pure-text sub-header: no digits anywhere and no categorical data tokens.
-    if all(
-        not any(ch.isdigit() for ch in tok) and tok.lower() not in _CATEGORICAL_DATA_TOKENS
+    return is_column_index_row(tuple(nonblank))
+
+
+def _is_interior_text_subheader(value_cells: Sequence[str]) -> bool:
+    """Whether non-blank cells are capitalized pure-text multi-level sub-headers."""
+    from socr.tables.row_corroboration import strip_presentation
+
+    nonblank = [strip_presentation(cell).strip() for cell in value_cells if cell.strip()]
+    if not nonblank:
+        return False
+    return all(
+        tok[0].isupper()
+        and not any(ch.isdigit() for ch in tok)
+        and tok.lower() not in _CATEGORICAL_DATA_TOKENS
         for tok in nonblank
-    ):
-        return True
-    return False
+    )
 
 
 def check_grid(grid: Sequence[Sequence[str]]) -> GridStructureReport:
@@ -200,7 +202,9 @@ def check_grid(grid: Sequence[Sequence[str]]) -> GridStructureReport:
         if not any(cell.strip() for cell in follower[1:]):
             continue  # follower has no values either -> nothing to attach
         if _is_canonical_column_band(follower[1:]):
-            continue  # group heading above a (1)...(n) band: legitimate
+            continue  # group heading above a (1)...(n) or 1..K band: legitimate
+        if i + 2 < len(grid) and _is_interior_text_subheader(follower[1:]):
+            continue  # interior multi-level text sub-header above body rows
         detached_label_rows.append(i)
 
     empty_cells = sum(1 for row in grid for cell in row if not cell.strip())
