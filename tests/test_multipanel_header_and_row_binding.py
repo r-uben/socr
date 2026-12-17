@@ -11,14 +11,17 @@ def _word(x0: float, y0: float, text: str, width: float = 20.0) -> tuple:
     return (x0, y0, x0 + width, y0 + 8.0, text, 0, 0, 0)
 
 
-def test_header_cut_admits_three_tier_header_above_midrule():
-    # Three-tier header between top rule (y=40) and midrule (y=82):
-    #   Tier 1 (y=48): Crisis Frequency | Diff from Median
-    #   Tier 2 (y=60): Debt Quintile | Debt Quintile
-    #   Tier 3 (y=72): 1 2 3 4 5 | 1 2 3 4 5
+def test_header_cut_admits_four_tier_header_above_midrule():
+    # Four-tier header between top rule (y=30) and midrule (y=82):
+    #   Tier 1 (y=36): One-Year Horizon
+    #   Tier 2 (y=48): Crisis Frequency | Diff from Median
+    #   Tier 3 (y=60): Debt Quintile | Debt Quintile
+    #   Tier 4 (y=72): 1 2 3 4 5 | 1 2 3 4 5
     # Data rows below y=82: y=92 and y=104
     xs = [80, 110, 140, 170, 200, 240, 270, 300, 330, 360]
     words = [
+        _word(180, 36, "One-Year"),
+        _word(230, 36, "Horizon"),
         _word(20, 48, "Price"),
         _word(45, 48, "Tercile"),
         _word(120, 48, "Crisis"),
@@ -45,12 +48,13 @@ def test_header_cut_admits_three_tier_header_above_midrule():
             )
         ],
     ]
-    rules = [(40.0, 15.0, 380.0), (82.0, 15.0, 380.0)]
+    rules = [(30.0, 15.0, 380.0), (82.0, 15.0, 380.0)]
 
     grid = [
         ["Price Tercile", "*Crisis Frequency*", "", "", "", "", "*Diff. Median*", "", "", "", ""],
         ["", "Debt Quintile", "", "", "", "", "Debt Quintile", "", "", "", ""],
         ["", "1", "2", "3", "4", "5", "1", "2", "3", "4", "5"],
+        ["**One-Year Horizon**", "", "", "", "", "", "", "", "", "", ""],
         ["1", "1.4", "2.4", "0.0", "3.5", "6.4", "-3.1", "-2.1", "-4.5", "-1.0", "1.9"],
         ["2", "2.4", "3.2", "4.5", "3.6", "11.9", "-2.2", "-1.4", "0.0", "-1.0", "7.4"],
     ]
