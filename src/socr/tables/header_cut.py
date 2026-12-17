@@ -78,8 +78,10 @@ def _fold(tok: str) -> str:
     return _TRAILING_UNIT_RE.sub("", folded).casefold()
 
 
-def _anchor_candidates(rows_by_y: dict[int, list], grid: list[list[str]]) -> list[float]:
-    """Native y-rows that UNIQUELY match an emitted row's numeric multiset.
+def _anchor_candidates_with_rows(
+    rows_by_y: dict[int, list], grid: list[list[str]]
+) -> list[tuple[int, float]]:
+    """``(grid_row_idx, native_y)`` pairs that UNIQUELY match an emitted row's numeric multiset.
 
     ``header_repair._best_anchor_y`` returns the FIRST match in ascending y and
     has no uniqueness test. That is unsafe here: two panels on one page routinely
@@ -93,15 +95,22 @@ def _anchor_candidates(rows_by_y: dict[int, list], grid: list[list[str]]) -> lis
     one rule above it and so yields no header band; the caller walks on to the
     next candidate rather than abstaining on the whole table.
     """
-    out: list[float] = []
-    for row in grid[1:]:
+    out: list[tuple[int, float]] = []
+    seen_ys: set[float] = set()
+    for grid_idx, row in enumerate(grid[1:], start=1):
         out_ms = _numeric_multiset_from_tokens(row)
         if len(out_ms) < _MIN_DATA_NUMERIC_CELLS:
             continue
         matches = [y for y in sorted(rows_by_y) if _row_numeric_multiset(rows_by_y[y]) == out_ms]
-        if len(matches) == 1 and float(matches[0]) not in out:
-            out.append(float(matches[0]))
+        if len(matches) == 1 and float(matches[0]) not in seen_ys:
+            seen_ys.add(float(matches[0]))
+            out.append((grid_idx, float(matches[0])))
     return out
+
+
+def _anchor_candidates(rows_by_y: dict[int, list], grid: list[list[str]]) -> list[float]:
+    """Native y-rows that UNIQUELY match an emitted row's numeric multiset."""
+    return [y for _, y in _anchor_candidates_with_rows(rows_by_y, grid)]
 
 
 def _lane_centers(rows_by_y: dict[int, list], data_ys: list[int]) -> list[float]:
@@ -222,31 +231,45 @@ def _above_cut_multisets(rows_by_y: dict[int, list], top: float, cut: float) -> 
     ]
 
 
-def _emitted_header_tokens(grid: list[list[str]], header_multisets: list) -> set[str]:
-    """The emitted header's tokens: ``grid[0]``, plus one further tier if present.
+def _emitted_header_tokens(
+    grid: list[list[str]],
+    header_multisets: list,
+    anchor_grid_idx: int | None = None,
+) -> set[str]:
+    """The emitted header's tokens: ``grid[0]``, plus leading contiguous header tiers.
 
-    Markdown carries exactly one header row, but a native two-tier band
-    (``Model A | Model B`` over ``(1) | (2)``) is faithfully emitted with its
-    second tier in ``grid[1]``. Ignoring that would make the verdict depend on
-    the model's flattening style rather than on content.
+    Markdown carries exactly one header row, but native multi-tier bands (e.g.
+    ``One-Year Horizon`` / ``Crisis Frequency`` / ``Debt Quintile`` / ``1..5``)
+    are faithfully emitted with their lower tiers in ``grid[1:]`` before the
+    first data row, and stacked sub-panels inside one table repeat their own
+    header band immediately above ``anchor_grid_idx``.
 
-    A second tier is identified geometrically, not by vocabulary: ``grid[1]``
+    Each additional tier is identified geometrically, not by vocabulary: a row
     counts as header when it carries too few numerals to be a data row, OR when
     the native row bearing that same numeric multiset lies inside the header
-    band. Column-index rows (``(1) (2) (3)``) are numerically indistinguishable
-    from data by count alone, so the band membership is what separates them.
-
-    Bounded to ONE extra row, and only when ``grid[0]`` is itself non-blank.
-    A blank ``grid[0]`` is the destroyed-header case: its tokens landing in body
-    rows is precisely the defect (they bind as data, and the columns stay
-    unnamed), so those rows must not be absorbed.
+    band. Walking stops at the first non-qualifying row (a data row) and is
+    bounded to at most four extra rows, and only when ``grid[0]`` is itself
+    non-blank. A blank ``grid[0]`` is the destroyed-header case: its tokens
+    landing in body rows is precisely the defect, so those rows must not be
+    absorbed.
     """
     rows = [grid[0]]
-    if any(cell.strip() for cell in grid[0]) and len(grid) > 1:
-        nxt = grid[1]
-        ms = _numeric_multiset_from_tokens(nxt)
-        if len(ms) < _MIN_DATA_NUMERIC_CELLS or any(ms == m for m in header_multisets):
-            rows.append(nxt)
+    if any(cell.strip() for cell in grid[0]):
+        for nxt in grid[1:5]:
+            ms = _numeric_multiset_from_tokens(nxt)
+            if len(ms) < _MIN_DATA_NUMERIC_CELLS or any(ms == m for m in header_multisets):
+                rows.append(nxt)
+            else:
+                break
+        if anchor_grid_idx is not None and anchor_grid_idx > 1:
+            lo = max(1, anchor_grid_idx - 4)
+            for idx in range(anchor_grid_idx - 1, lo - 1, -1):
+                cand = grid[idx]
+                ms = _numeric_multiset_from_tokens(cand)
+                if len(ms) < _MIN_DATA_NUMERIC_CELLS or any(ms == m for m in header_multisets):
+                    rows.append(cand)
+                else:
+                    break
     return {_fold(t) for row in rows for cell in row for t in cell.split() if t.strip()}
 
 
@@ -314,7 +337,7 @@ def header_cut_verdict(
         return HeaderVerdict.UNVERIFIABLE
 
     resolved = None
-    for anchor_y in _anchor_candidates(rows_by_y, grid):
+    for anchor_grid_idx, anchor_y in _anchor_candidates_with_rows(rows_by_y, grid):
         anchor_int = round(anchor_y)
         local_ys = _local_table_ys(rows_by_y, anchor_int)
         lanes = _lane_centers(rows_by_y, [y for y in local_ys if y >= anchor_int])
@@ -322,15 +345,19 @@ def header_cut_verdict(
             continue
         band = _header_band(rules, rows_by_y, anchor_y, local_ys)
         if band is not None and not _band_is_menu(rows_by_y, band, grid, is_menu_band):
-            resolved = (lanes, band)
+            resolved = (lanes, band, anchor_grid_idx)
             break
     if resolved is None:
         return HeaderVerdict.UNVERIFIABLE
-    lanes, band = resolved
+    lanes, band, anchor_grid_idx = resolved
 
     owed = _owed_tokens(rows_by_y, lanes, band[0], band[1])
     if not owed:
         return HeaderVerdict.OK
 
-    emitted = _emitted_header_tokens(grid, _above_cut_multisets(rows_by_y, band[0], band[1]))
+    emitted = _emitted_header_tokens(
+        grid,
+        _above_cut_multisets(rows_by_y, band[0], band[1]),
+        anchor_grid_idx=anchor_grid_idx,
+    )
     return HeaderVerdict.OK if owed <= emitted else HeaderVerdict.HARD

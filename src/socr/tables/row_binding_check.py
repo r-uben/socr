@@ -678,6 +678,15 @@ def _judge(row: _Row, cand: _Cand, first_value_word: int, lines: list[_Line], pr
                         native_label,
                     )
                 return RowVerdict.BOUND, "label shipped on the all-empty row above", native_label
+            if row.numbers:
+                from socr.tables.row_corroboration import is_column_index_row
+
+                if is_column_index_row(tuple(row.numbers)):
+                    return (
+                        RowVerdict.UNVERIFIABLE,
+                        "column-index header row without stub label",
+                        native_label,
+                    )
             return (
                 RowVerdict.LABEL_LOST,
                 "shipped label empty; native line prints a label",
@@ -769,6 +778,15 @@ def _judge(row: _Row, cand: _Cand, first_value_word: int, lines: list[_Line], pr
     for adj in _adjacent_valued(lines, line, not row.numbers):
         adj_label = _own_label(adj)
         if _tokens_in_pool(row.label_tokens, _pool(lines, adj, adj_label)):
+            if not row.numbers and not line.nums and adj.nums:
+                from socr.tables.row_corroboration import is_column_index_row
+
+                if is_column_index_row(tuple(adj.nums)):
+                    return (
+                        RowVerdict.UNVERIFIABLE,
+                        "multi-tier header row above column-index header line",
+                        native_label,
+                    )
             return (
                 RowVerdict.DISPLACED,
                 f"label belongs to adjacent native line {adj.index}",
