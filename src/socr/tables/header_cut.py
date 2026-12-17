@@ -78,7 +78,7 @@ def _fold(tok: str) -> str:
     return _TRAILING_UNIT_RE.sub("", folded).casefold()
 
 
-def _anchor_candidates(
+def _anchor_candidates_with_rows(
     rows_by_y: dict[int, list], grid: list[list[str]]
 ) -> list[tuple[int, float]]:
     """``(grid_row_idx, native_y)`` pairs that UNIQUELY match an emitted row's numeric multiset.
@@ -106,6 +106,11 @@ def _anchor_candidates(
             seen_ys.add(float(matches[0]))
             out.append((grid_idx, float(matches[0])))
     return out
+
+
+def _anchor_candidates(rows_by_y: dict[int, list], grid: list[list[str]]) -> list[float]:
+    """Native y-rows that UNIQUELY match an emitted row's numeric multiset."""
+    return [y for _, y in _anchor_candidates_with_rows(rows_by_y, grid)]
 
 
 def _lane_centers(rows_by_y: dict[int, list], data_ys: list[int]) -> list[float]:
@@ -332,7 +337,7 @@ def header_cut_verdict(
         return HeaderVerdict.UNVERIFIABLE
 
     resolved = None
-    for anchor_grid_idx, anchor_y in _anchor_candidates(rows_by_y, grid):
+    for anchor_grid_idx, anchor_y in _anchor_candidates_with_rows(rows_by_y, grid):
         anchor_int = round(anchor_y)
         local_ys = _local_table_ys(rows_by_y, anchor_int)
         lanes = _lane_centers(rows_by_y, [y for y in local_ys if y >= anchor_int])
