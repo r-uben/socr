@@ -65,6 +65,45 @@ def test_header_cut_admits_four_tier_header_above_midrule():
     assert header_cut_verdict(destroyed, words, rules) is HeaderVerdict.HARD
 
 
+def test_header_cut_admits_local_subheader_above_stacked_subpanel_anchor():
+    # Sub-panel 1 has NO top rule (only midrule at y=62), so header_cut anchors
+    # onto Sub-panel 2 (between rules y=110 and y=152) whose own header says
+    # "Two-Year Horizon". That local sub-header sits at grid[4] right above the
+    # anchor row grid[6], not in grid[0].
+    xs = [80, 120, 160, 200]
+    words = [
+        _word(120, 40, "One-Year"),
+        _word(160, 40, "Horizon"),
+        *[_word(x, 52, str(i + 1), 8.0) for i, x in enumerate(xs)],
+        _word(20, 72, "1", 8.0),
+        *[_word(x, 72, v, 16.0) for x, v in zip(xs, ["1.4", "2.4", "0.0", "3.5"])],
+        # Sub-panel 2 header band between y=110 and y=152
+        _word(120, 120, "Two-Year"),
+        _word(160, 120, "Horizon"),
+        *[_word(x, 138, str(i + 1), 8.0) for i, x in enumerate(xs)],
+        # Sub-panel 2 data rows below y=152
+        _word(20, 164, "1", 8.0),
+        *[_word(x, 164, v, 16.0) for x, v in zip(xs, ["4.2", "4.9", "4.1", "7.1"])],
+        _word(20, 178, "2", 8.0),
+        *[_word(x, 178, v, 16.0) for x, v in zip(xs, ["3.5", "5.3", "8.0", "9.5"])],
+    ]
+    rules = [(62.0, 15.0, 240.0), (110.0, 15.0, 240.0), (152.0, 15.0, 240.0)]
+    grid = [
+        ["Price Tercile", "One-Year Horizon", "", "", ""],
+        ["", "1", "2", "3", "4"],
+        ["1", "1.4", "2.4", "0.0", "3.5"],
+        ["**Two-Year Horizon**", "", "", "", ""],
+        ["", "1", "2", "3", "4"],
+        ["1", "4.2", "4.9", "4.1", "7.1"],
+        ["2", "3.5", "5.3", "8.0", "9.5"],
+    ]
+    assert header_cut_verdict(grid, words, rules) is HeaderVerdict.OK
+
+    # Negative control: if Two-Year Horizon is genuinely missing, must return HARD.
+    missing = [row for row in grid if "Two-Year" not in row[0]]
+    assert header_cut_verdict(missing, words, rules) is HeaderVerdict.HARD
+
+
 def test_row_binding_does_not_convict_multitier_header_above_column_index_line():
     xs = [100, 130, 160, 190, 220, 260, 290, 320, 350, 380]
     words = [
