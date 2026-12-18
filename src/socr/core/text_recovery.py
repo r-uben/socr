@@ -83,6 +83,74 @@ _REFUSAL_RE = re.compile(
 )
 _FENCE_RE = re.compile(r"^\s*```[^\n]*\n(.*?)\n?\s*```\s*$", re.DOTALL)
 
+# Runaway hallucination guards (David v2 audit: BCMS p. 10 emitted 902
+# consecutive integers 99..1000 inside "Text in figure"; Aoki p. 22 repeated
+# an equation clause 411 times on one line; Greenwood p. 17 emitted 78
+# consecutive invented years 2022..2099).
+_INLINE_LOOP_RE = re.compile(r"([^\n]{12,120}?)\1{9,}")
+_SEP_ONLY_RE = re.compile(r"^[\s\-_=|.*:+#~]+$")
+_INT_TOKEN_RE = re.compile(r"^\d{1,5}$")
+_CONSECUTIVE_INT_RUN_LIMIT = 25
+
+
+def has_runaway_repetition(text: str | None) -> str | None:
+    """Return a short reason if *text* contains a runaway VLM hallucination loop.
+
+    Checks two failure modes that sentence-splitting misses:
+    1. An inline non-separator substring (12-120 chars) repeated 10+ times
+       consecutively on a single line (e.g. a looping equation clause).
+    2. A non-table run of 25+ consecutive integers stepping by +1 or -1
+       (e.g. ``99, 100, ..., 1000`` or ``2022, 2023, ..., 2099``).
+    """
+    if not text:
+        return None
+    for line in text.splitlines():
+        if len(line) < 120:
+            continue
+        m = _INLINE_LOOP_RE.search(line)
+        if m and not _SEP_ONLY_RE.match(m.group(1)):
+            unit = m.group(1)
+            # Require >=2 distinct whitespace-delimited tokens so synthetic single-word
+            # filler ("word word word ...") is left to _check_repeated_patterns while
+            # real multi-token phrase/equation loops are caught.
+            if len(set(unit.split())) >= 2:
+                return f"inline_loop:{unit[:40]!r}"
+
+    run_len = 0
+    prev_val: int | None = None
+    prev_step: int | None = None
+    for line in text.splitlines():
+        stripped = line.strip().lstrip(">").strip()
+        if stripped.startswith("|"):
+            run_len = 0
+            prev_val = None
+            prev_step = None
+            continue
+        for raw_tok in stripped.split():
+            tok = raw_tok.rstrip(",;")
+            if _INT_TOKEN_RE.match(tok):
+                val = int(tok)
+                if prev_val is not None and abs(val - prev_val) == 1:
+                    step = val - prev_val
+                    if prev_step is None or step == prev_step:
+                        run_len += 1
+                        prev_step = step
+                        if run_len >= _CONSECUTIVE_INT_RUN_LIMIT:
+                            start_val = val - step * (run_len - 1)
+                            return f"consecutive_int_run:{start_val}..{val}"
+                    else:
+                        run_len = 2
+                        prev_step = step
+                else:
+                    run_len = 1
+                    prev_step = None
+                prev_val = val
+            else:
+                run_len = 0
+                prev_val = None
+                prev_step = None
+    return None
+
 
 def clean_reading(raw: str | None) -> str | None:
     """Strip fences and reject non-transcriptions. ``None`` means "no reading"."""
@@ -100,6 +168,8 @@ def clean_reading(raw: str | None) -> str | None:
     # transcription, and throwing them away loses page content.
     text = _LEAD_IN_RE.sub("", text, count=1).strip()
     if not text:
+        return None
+    if has_runaway_repetition(text):
         return None
     # ``text`` is already stripped, so only per-line trailing space is left.
     return "\n".join(ln.rstrip() for ln in text.splitlines()) or None
