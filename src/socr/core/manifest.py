@@ -3094,11 +3094,29 @@ def _select_and_finalize_page(
                 _shipped_text = _selected_text
                 _record_rejected_saved_body(state, page_num, saved_text)
         else:
-            output = replace(output, text=saved_text)
-            output = _recovery_facts_of_saved_body(output, saved_text, page_num)
-            output = _reconcile_saved_body_corroboration(
-                state, page_num, output, _selected_text, saved_text
-            )
+            _own_ref = getattr(_floor_page, "d3_floor_png_ref", "") or ""
+            if _floor_page is not None and any(
+                _same_body_modulo_marks(saved_text, b, page_num, _own_ref)
+                for b in _certified_floor_bodies(_floor_page, page_num)
+            ):
+                # P0-7: on a TABLE_WITHHELD page, select_page_winner returns a
+                # non-floor output and _apply_ladder_disposition_guard applies
+                # the floor later. Restore the floor credential here when
+                # saved_text matches a writer-certified floor body so the guard
+                # below keeps the recertified chart/figure crop intact.
+                output = replace(
+                    output,
+                    text=saved_text,
+                    table_floor_body=True,
+                    table_floor_digest=table_floor_digest_of(saved_text),
+                )
+                output = _recovery_facts_of_saved_body(output, saved_text, page_num)
+            else:
+                output = replace(output, text=saved_text)
+                output = _recovery_facts_of_saved_body(output, saved_text, page_num)
+                output = _reconcile_saved_body_corroboration(
+                    state, page_num, output, _selected_text, saved_text
+                )
         # #1269: the abstention must describe the bytes that ship. A saved body keeps
         # an existing record only when it is still the bare floor body (see
         # ``_is_bare_floor_body``) and the chart floor did not replace the page in the

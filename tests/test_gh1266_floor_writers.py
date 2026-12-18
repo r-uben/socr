@@ -680,3 +680,45 @@ def test_a_changed_floor_drops_the_writers_stale_body(tmp_path: Path) -> None:
     ps.certified_floor_text = "A different floor body about other things entirely."
     shipped = _select_and_finalize_page(state, 1, saved_text=written).output
     assert CHART_REF not in shipped.text
+
+
+def test_table_withheld_preserves_recertified_chart_crop_on_saved_body_pass(
+    tmp_path: Path,
+) -> None:
+    """P0-7 regression guard: on a TABLE_WITHHELD page (where select_page_winner
+    returns a non-floor model output and _apply_ladder_disposition_guard writes
+    the floor), a chart crop appended and recertified by lane_charts must survive
+    the saved-body finalize pass — while an uncertified body is still overwritten."""
+    from socr.core.manifest import _select_and_finalize_page, recertify_floor_body
+    from socr.core.result import FailureMode, PageOutput, PageStatus
+    from test_gh1266_floor_geometry import GRID_BOX, _build, _draw_p10
+
+    state, ps = _build(tmp_path, _draw_p10, [GRID_BOX], name="withheld_chart.pdf")
+    model_out = PageOutput(
+        page_num=1,
+        text="Intro prose.\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n",
+        status=PageStatus.SUCCESS,
+        engine="qwen",
+        audit_passed=True,
+    )
+    ps.attempts.append(model_out)
+    ps.best_output = model_out
+    ps.table_ladder_disposition = FailureMode.TABLE_WITHHELD
+
+    fresh = _select_and_finalize_page(state, 1).output
+    assert fresh.table_floor_body is True
+    assert fresh.failure_mode is FailureMode.TABLE_WITHHELD
+
+    written = fresh.text + "\n\n" + CHART_REF + "\n"
+
+    # Before recertification, uncertified saved_text is overwritten with bare floor.
+    refused = _select_and_finalize_page(state, 1, saved_text=written).output
+    assert CHART_REF not in refused.text
+
+    # After recertify_floor_body (as lane_charts does), saved_text survives intact.
+    assert recertify_floor_body(ps, fresh.text, written, 1) is True
+    kept = _select_and_finalize_page(state, 1, saved_text=written).output
+    assert kept.text == written
+    assert CHART_REF in kept.text
+    assert kept.table_floor_body is True
+    assert kept.table_floor_digest == table_floor_digest_of(written)
