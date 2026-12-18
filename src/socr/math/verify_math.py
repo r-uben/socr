@@ -101,6 +101,99 @@ _NATIVE_TILDE_CHARS = ("\u02dc", "\u0303")  # ˜ (small tilde), combining tilde
 _MD_BAR_RE = re.compile(r"\\(?:bar|overline)(?![A-Za-z])|[\u00af\u0304]")
 _MD_TILDE_RE = re.compile(r"\\(?:tilde|widetilde)(?![A-Za-z])|[\u02dc\u0303]")
 
+# Right-margin standalone equation labels such as (1), (2.19), (A.99), (2a).
+_MARGIN_EQ_LABEL_RE = re.compile(r"^\(([A-Z]?\d+(?:\.\d+)?[a-z]?|[A-Z]\.\d+[a-z]?)\)$")
+_MULTI_EQ_ENV_RE = re.compile(r"\\begin\{(?:align|eqnarray|gather)\*?\}", re.IGNORECASE)
+
+
+def extract_margin_equation_tags(page) -> list[str]:
+    """Extract flush-right display-equation labels ``(n)`` from a PyMuPDF *page*.
+
+    Filters out prose cross-references (e.g. ``by (2.10)``) by requiring each
+    label to sit near the page's right text margin (95th-percentile word ``x1``),
+    be the rightmost word on its line, and have a clear horizontal gap (>= 18 pt)
+    from any preceding word on the same line.
+    """
+    try:
+        words = page.get_text("words")
+    except Exception:
+        return []
+    if not words:
+        return []
+    x1s = sorted(w[2] for w in words)
+    text_right = x1s[int(0.95 * (len(x1s) - 1))]
+    margin_tol = 12.0
+    tags: list[tuple[float, str]] = []
+    for w in words:
+        m = _MARGIN_EQ_LABEL_RE.match(w[4])
+        if not m:
+            continue
+        x0, y0, x1, y1 = w[:4]
+        if x1 < text_right - margin_tol:
+            continue
+        yc = 0.5 * (y0 + y1)
+        same_line = [o for o in words if o is not w and abs(0.5 * (o[1] + o[3]) - yc) <= 5.0]
+        if any(o[0] > x0 for o in same_line):
+            continue
+        left_neighbors = [o for o in same_line if o[2] <= x0 + 2.0]
+        if left_neighbors:
+            gap = x0 - max(o[2] for o in left_neighbors)
+            if gap < 18.0:
+                continue
+        tags.append((y0, m.group(1)))
+    tags.sort(key=lambda t: t[0])
+    return [t[1] for t in tags]
+
+
+def restore_missing_equation_tags(markdown: str, margin_tags: Sequence[str]) -> str:
+    """Deterministically re-attach dropped ``\\tag{n}`` labels to display math blocks.
+
+    Strict 1-to-1 bijection guard: only modifies *markdown* when the number of
+    ``$$...$$`` display blocks equals ``len(margin_tags)`` AND every block that
+    already carries a ``\\tag{...}`` agrees with its corresponding margin label.
+    Multi-line ``align``/``eqnarray``/``gather`` blocks containing ``\\\\`` are left
+    untouched to avoid mis-tagging multi-equation environments.
+    """
+    if not markdown or not margin_tags:
+        return markdown
+    blocks = list(_DISPLAY_MATH_RE.finditer(markdown))
+    if len(blocks) != len(margin_tags):
+        return markdown
+
+    norm_tags = [str(t).strip().removeprefix("(").removesuffix(")").strip() for t in margin_tags]
+    if not all(norm_tags):
+        return markdown
+
+    # Verify every already-tagged block matches its expected margin label.
+    existing_per_block: list[bool] = []
+    for blk, expected in zip(blocks, norm_tags):
+        m_tag = _HAS_TAG_RE.search(blk.group(1))
+        if m_tag:
+            got = m_tag.group(1).strip().removeprefix("(").removesuffix(")").strip()
+            if got != expected:
+                return markdown
+            existing_per_block.append(True)
+        else:
+            existing_per_block.append(False)
+
+    if all(existing_per_block):
+        return markdown
+
+    out_parts: list[str] = []
+    cursor = 0
+    for blk, expected, has_tag in zip(blocks, norm_tags, existing_per_block):
+        out_parts.append(markdown[cursor : blk.start()])
+        body = blk.group(1)
+        if has_tag or (_MULTI_EQ_ENV_RE.search(body) and r"\\" in body):
+            out_parts.append(blk.group(0))
+        else:
+            stripped = body.rstrip()
+            trailing = body[len(stripped) :]
+            out_parts.append(f"$${stripped} \\tag{{{expected}}}{trailing}$$")
+        cursor = blk.end()
+    out_parts.append(markdown[cursor:])
+    return "".join(out_parts)
+
 
 def normalize_equation_tags(markdown: str) -> str:
     """Canonicalize ``\\eqno``, inline ``$...\\tag{}$``, and trailing display tags."""

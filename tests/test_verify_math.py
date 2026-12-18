@@ -135,3 +135,54 @@ def test_vlm_page_judge_rejects_overbar_collapse_and_multi_greek_drop() -> None:
         engine="qwen",
     )
     assert one_greek_judge.assess(out, qwen).accept is True
+
+
+def test_extract_and_restore_margin_equation_tags_on_real_pdf_page(tmp_path) -> None:
+    import fitz
+
+    from socr.math.verify_math import (
+        extract_margin_equation_tags,
+        restore_missing_equation_tags,
+    )
+
+    pdf_path = tmp_path / "eq_tags.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=540, height=700)
+    # Normal body lines establishing right margin around x1=460
+    page.insert_text(
+        (70, 80), "This paper studies optimal monetary policy under frictions.", fontsize=10
+    )
+    page.insert_text(
+        (70, 96), "As shown by (2.6) in the benchmark equilibrium we obtain:", fontsize=10
+    )
+    # Right-margin equation labels (2.6) and (2.7) at x=435..460
+    page.insert_text((180, 140), "R_t = beta^{-1}", fontsize=10)
+    page.insert_text((435, 140), "(2.6)", fontsize=10)
+    page.insert_text((180, 190), "Y_t = C_t + I_t", fontsize=10)
+    page.insert_text((435, 190), "(2.7)", fontsize=10)
+    # Prose line ending at margin so 95th percentile x1 is ~460
+    page.insert_text(
+        (70, 240),
+        "The equilibrium condition is summarized cleanly across the full line width.",
+        fontsize=10,
+    )
+    doc.save(pdf_path)
+    doc.close()
+
+    with fitz.open(pdf_path) as opened:
+        tags = extract_margin_equation_tags(opened[0])
+    assert tags == ["2.6", "2.7"]
+
+    # Both untagged -> both restored
+    md = "Intro.\n\n$$R_t = \\beta^{-1}$$\n\n$$Y_t = C_t + I_t$$\n"
+    restored = restore_missing_equation_tags(md, tags)
+    assert r"\tag{2.6}" in restored
+    assert r"\tag{2.7}" in restored
+
+    # Count mismatch -> untouched (fail-safe)
+    one_eq = "$$R_t = \\beta^{-1}$$"
+    assert restore_missing_equation_tags(one_eq, tags) == one_eq
+
+    # Existing tag mismatch -> untouched (fail-safe)
+    wrong_tag = "$$R_t = \\beta^{-1} \\tag{9.9}$$\n\n$$Y_t = C_t + I_t$$"
+    assert restore_missing_equation_tags(wrong_tag, tags) == wrong_tag

@@ -6292,6 +6292,7 @@ class UnifiedPipeline(
         # flush, the status aggregation, the initial save and the metadata --
         # so every terminal writer serializes the same reconciled text.
         page_texts = self._preserve_chart_regions(state, page_texts, output_dir)
+        page_texts = self._restore_missing_equation_tags(state, page_texts, pre_records)
         # #1276: every model page's placeholders are judged against the bytes that ship, the
         # crops GH-189 just linked included, resumed pages included.
         self._reconcile_model_placeholders(state, page_texts, pre_records, output_dir)
@@ -9473,6 +9474,54 @@ class UnifiedPipeline(
                 )
             )
         return kept
+
+    def _restore_missing_equation_tags(
+        self,
+        state: DocumentState,
+        page_texts: list[str],
+        pre_records: list,
+    ) -> list[str]:
+        """Re-attach dropped ``\\tag{n}`` labels on model-read pages via native margin geometry."""
+        from socr.core.pdf import open_pdf
+        from socr.core.verdict import model_reading_engines
+        from socr.math.verify_math import (
+            extract_margin_equation_tags,
+            restore_missing_equation_tags,
+        )
+
+        model_engines = model_reading_engines()
+        candidates: list[int] = []
+        for rec in pre_records:
+            pn = rec.page_num
+            if pn < 1 or pn > len(page_texts):
+                continue
+            out = rec.output
+            if out.table_floor_body or out.engine not in model_engines:
+                continue
+            body = page_texts[pn - 1]
+            if "$$" in body:
+                candidates.append(pn)
+        if not candidates or not state.handle.path.exists():
+            return page_texts
+
+        updated = list(page_texts)
+        changed = False
+        try:
+            with open_pdf(state.handle.path) as doc:
+                for pn in candidates:
+                    if pn < 1 or pn > len(doc):
+                        continue
+                    tags = extract_margin_equation_tags(doc[pn - 1])
+                    if not tags:
+                        continue
+                    new_body = restore_missing_equation_tags(updated[pn - 1], tags)
+                    if new_body != updated[pn - 1]:
+                        updated[pn - 1] = new_body
+                        changed = True
+        except Exception as exc:
+            logger.debug("equation tag restoration skipped: %s", exc)
+            return page_texts
+        return updated if changed else page_texts
 
     def _describe_and_embed_figures(
         self,
