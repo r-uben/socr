@@ -64,13 +64,23 @@ def flag_equations_unverified(text: str) -> tuple[str, list[str]]:
     return f"{text.rstrip()}\n\n> [{note}]\n", [note]
 
 
-def merge_crop_texts(parts: list[str]) -> str:
-    """Join crop OCR fragments, deduping lines duplicated at vertical overlap seams."""
+def merge_crop_texts(parts: list[str], *, labels: list[str] | None = None) -> str:
+    """Join crop OCR fragments, deduping lines duplicated at vertical overlap seams.
+
+    Non-overlapping horizontal two-column joins (``"L"`` -> ``"R"``) are
+    concatenated directly without seam deduplication so an identical line at the
+    bottom of the left column and top of the right column is never dropped.
+    """
     if not parts:
         return ""
     merged = parts[0]
-    for nxt in parts[1:]:
-        merged = _merge_crop_pair_dedupe_seam(merged, nxt)
+    for idx, nxt in enumerate(parts[1:], start=1):
+        prev_label = labels[idx - 1] if labels and idx - 1 < len(labels) else ""
+        curr_label = labels[idx] if labels and idx < len(labels) else ""
+        if prev_label == "L" and curr_label == "R":
+            merged = merged.rstrip() + "\n\n" + nxt.lstrip()
+        else:
+            merged = _merge_crop_pair_dedupe_seam(merged, nxt)
     return merged
 
 

@@ -252,7 +252,8 @@ class GemmaCloudEngine(BaseEngine):
                     )
                     continue
 
-                merged = merge_crop_texts(half_texts)
+                crop_labels = [stem.rsplit("_", 1)[-1] for stem, _ in stems]
+                merged = merge_crop_texts(half_texts, labels=crop_labels)
                 guarded = apply_gemma_output_guards(
                     merged,
                     page_num=page_num,
