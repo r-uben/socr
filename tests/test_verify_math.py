@@ -57,3 +57,81 @@ def test_audit_is_clean_when_greek_accents_and_tags_match() -> None:
     audit = audit_page_math_against_native(good_md, native, expected_tags=["2.10", "2.11"])
     assert audit.has_issues is False
     assert audit.summary() == ""
+
+
+def test_vlm_page_judge_rejects_overbar_collapse_and_multi_greek_drop() -> None:
+    from pathlib import Path
+
+    from socr.core.config import EngineType
+    from socr.core.providers import ProviderProfile
+    from socr.core.result import PageOutput, PageStatus
+    from socr.judge.judge import JudgeVerdict
+    from socr.pipeline.agentic import route_page
+    from socr.pipeline.judges import VLMPageJudge
+
+    qwen = ProviderProfile(
+        engine=EngineType.QWEN,
+        tier="local",
+        cost_per_page_usd=0.0,
+        supports_per_page=True,
+        id="qwen",
+        backend="ollama",
+        model="qwen3-vl:30b-a3b-instruct",
+    )
+    gemini = ProviderProfile(
+        engine=EngineType.GEMINI,
+        tier="cloud",
+        cost_per_page_usd=0.02,
+        supports_per_page=True,
+        id="gemini",
+        backend="gemini-api",
+        model="gemini-4-hydrogen",
+    )
+
+    class _AlwaysAcceptJudge:
+        model = "stub-judge"
+
+        def judge(self, image_path: Path, ocr_text: str) -> JudgeVerdict:
+            return JudgeVerdict(faithful=True, issues=[], confidence=0.95)
+
+    # Grimm REStud p. 9 shape: native has overbars ¯r_t, ¯π_t; qwen swaps all to \tilde,
+    # gemini preserves \bar. route_page must reject qwen and escalate to gemini.
+    native_grimm = "State space: ¯r_t + ¯π_t + ¯ts_t and ϕ_t"
+    judge = VLMPageJudge(
+        _AlwaysAcceptJudge(),
+        render_image=lambda _n: Path("/tmp/p9.png"),
+        native_text_for_page=lambda _n: native_grimm,
+    )
+    calls: list[str] = []
+
+    def run_engine(profile: ProviderProfile, page_num: int) -> PageOutput:
+        calls.append(profile.engine.value)
+        if profile.engine == EngineType.QWEN:
+            text = r"State space: $\tilde{r}_t + \tilde{\pi}_t + \tilde{ts}_t$ and $\phi_t$"
+        else:
+            text = r"State space: $\bar{r}_t + \bar{\pi}_t + \overline{ts}_t$ and $\phi_t$"
+        return PageOutput(
+            page_num=page_num,
+            text=text,
+            status=PageStatus.SUCCESS,
+            engine=profile.engine.value,
+        )
+
+    res = route_page(9, [qwen, gemini], run_engine, judge)
+    assert res.accepted is True
+    assert calls == ["qwen", "gemini"]
+    assert res.final_output.engine == "gemini"
+
+    # Single missing Greek letter does NOT trigger hard rejection (avoids chart-axis false positives).
+    one_greek_judge = VLMPageJudge(
+        _AlwaysAcceptJudge(),
+        render_image=lambda _n: Path("/tmp/p10.png"),
+        native_text_for_page=lambda _n: "Axis label α and prose about inflation.",
+    )
+    out = PageOutput(
+        page_num=10,
+        text="Prose about inflation.",
+        status=PageStatus.SUCCESS,
+        engine="qwen",
+    )
+    assert one_greek_judge.assess(out, qwen).accept is True

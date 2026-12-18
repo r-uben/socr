@@ -233,15 +233,13 @@ class VLMPageJudge:
         )
         faithful = bool(verdict.faithful)
         reason = "; ".join(verdict.issues) if verdict.issues else "faithful"
-        if (
-            not faithful
-            and self._native_text_for_page is not None
-            and _is_pure_false_truncation(verdict.issues)
-        ):
+        native_text = ""
+        if self._native_text_for_page is not None:
             try:
                 native_text = self._native_text_for_page(output.page_num) or ""
             except Exception:
                 native_text = ""
+        if not faithful and native_text and _is_pure_false_truncation(verdict.issues):
             if _output_reaches_native_tail(output.text, native_text):
                 logger.info(
                     "p%d (%s): overriding false end-of-page truncation rejection "
@@ -254,6 +252,19 @@ class VLMPageJudge:
                     "accepted (native tail confirms cross-page boundary; "
                     "judge flagged end-of-page truncation only)"
                 )
+        if faithful and native_text:
+            from socr.math.verify_math import audit_page_math_against_native
+
+            math_audit = audit_page_math_against_native(output.text, native_text)
+            if math_audit.accent_swaps or len(math_audit.missing_greek) >= 2:
+                logger.info(
+                    "p%d (%s): rejecting judge-accepted page on native math glyph mismatch: %s",
+                    output.page_num,
+                    provider.engine.value,
+                    math_audit.summary(),
+                )
+                faithful = False
+                reason = f"native math glyph mismatch: {math_audit.summary()}"
         return AcceptDecision(
             accept=faithful,
             reason=reason,
