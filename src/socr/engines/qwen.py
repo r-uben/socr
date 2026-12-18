@@ -361,6 +361,8 @@ class QwenEngine(BaseEngine):
             inp_tok, out_tok = parse_token_usage(result.stderr or "", result.stdout or "")
             import re
 
+            _failed_placeholder_re = re.compile(r"\*\[OCR failed for page \d+\]\*", re.IGNORECASE)
+
             def _read_crop_parts(
                 out_root: Path, src_root: Path, cmap: dict[int, str]
             ) -> tuple[dict[int, str], str | None]:
@@ -373,13 +375,14 @@ class QwenEngine(BaseEngine):
                         txt = agg.get(cidx)
                     if txt and txt.strip():
                         cleaned_part = re.sub(r"^\s*##\s+Page\s+\d+\s*\n+", "", txt).strip()
-                        if cleaned_part:
+                        if cleaned_part and not _failed_placeholder_re.search(cleaned_part):
                             found[cidx] = cleaned_part
                 return found, err
 
             parts_by_idx, agg_err = _read_crop_parts(cli_out, images_dir, crop_map)
             missing_indices = [idx for idx in sorted(crop_map) if idx not in parts_by_idx]
             combined_log = f"{result.stderr or ''}\n{result.stdout or ''}".lower()
+            recovered_by_retry = False
 
             if missing_indices and (
                 "token repeat limit reached" in combined_log or bool(parts_by_idx)
@@ -445,6 +448,8 @@ class QwenEngine(BaseEngine):
                                 parts_by_idx[orig_idx] = (
                                     f"{retry_parts[a_idx]}\n\n{retry_parts[b_idx]}"
                                 )
+                        if retry_res.returncode == 0 and len(parts_by_idx) == len(clips):
+                            recovered_by_retry = True
                     except subprocess.TimeoutExpired:
                         return PageOutput(
                             page_num=page_num,
@@ -496,6 +501,23 @@ class QwenEngine(BaseEngine):
                         f"Multi-panel qwen OCR incomplete on p{page_num} "
                         f"({len(parts_by_idx)}/{len(clips)} crops)"
                     ),
+                    llm_input_tokens=inp_tok,
+                    llm_output_tokens=out_tok,
+                    processing_time=time.time() - start_time,
+                )
+            if result.returncode != 0 and not recovered_by_retry:
+                detail = extract_cli_actionable_error(
+                    result.stderr or "",
+                    result.stdout or "",
+                    returncode=result.returncode,
+                )
+                return PageOutput(
+                    page_num=page_num,
+                    status=PageStatus.ERROR,
+                    engine=self.name,
+                    failure_mode=FailureMode.CLI_ERROR,
+                    audit_passed=False,
+                    error=f"CLI exited {result.returncode}: {detail}",
                     llm_input_tokens=inp_tok,
                     llm_output_tokens=out_tok,
                     processing_time=time.time() - start_time,

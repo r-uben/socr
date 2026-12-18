@@ -158,3 +158,60 @@ def test_multipanel_bisect_retry_recovers_token_repeat_abort_and_fails_closed(tm
         )
     assert res_fail.status == PageStatus.ERROR
     assert res_fail.failure_mode == FailureMode.CLI_ERROR
+
+
+def test_multipanel_qwen_rejects_failed_placeholder_and_nonzero_exit(tmp_path: Path) -> None:
+    """P0-4 regression guard: a panel emitting ``*[OCR failed for page N]*`` or
+    an unexplained non-zero CLI exit (e.g. 137) must never ship as SUCCESS."""
+    pdf_path = tmp_path / "panels_p04.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=612, height=792)
+    page.insert_text((72, 100), "Panel A: Top", fontsize=12)
+    page.insert_text((72, 420), "Panel B: Bottom", fontsize=12)
+    doc.save(pdf_path)
+    doc.close()
+
+    clips = [
+        ("panel_A", fitz.Rect(0, 0, 612, 396)),
+        ("panel_B", fitz.Rect(0, 396, 612, 792)),
+    ]
+    cfg = PipelineConfig(render_dpi=250, strict_local=True)
+    eng = QwenEngine()
+
+    # Case 1: Panel B writes *[OCR failed for page 1]* (both initial and retry).
+    def _fake_run_placeholder(cmd, capture_output=True, text=True, timeout=None):
+        in_dir = Path(cmd[2])
+        out_dir = Path(cmd[4])
+        stems = sorted(p.stem for p in in_dir.glob("*.png"))
+        for i, st in enumerate(stems):
+            d = out_dir / f"{st}_png"
+            d.mkdir(parents=True, exist_ok=True)
+            if st.endswith("panel_A"):
+                (d / f"{st}.md").write_text("Panel A content")
+            else:
+                (d / f"{st}.md").write_text("*[OCR failed for page 1]*")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    with patch("subprocess.run", side_effect=_fake_run_placeholder):
+        res_ph = eng._process_multipanel_page(
+            pdf_path, 1, clips, 0, cfg, dpi=250, subprocess_timeout=60.0
+        )
+    assert res_ph.status == PageStatus.ERROR
+    assert "*[OCR failed" not in (res_ph.text or "")
+
+    # Case 2: CLI exits 137 even though both panel files were written.
+    def _fake_run_exit_137(cmd, capture_output=True, text=True, timeout=None):
+        in_dir = Path(cmd[2])
+        out_dir = Path(cmd[4])
+        for st in sorted(p.stem for p in in_dir.glob("*.png")):
+            d = out_dir / f"{st}_png"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / f"{st}.md").write_text(f"Partial content for {st}")
+        return subprocess.CompletedProcess(cmd, 137, stdout="", stderr="Killed")
+
+    with patch("subprocess.run", side_effect=_fake_run_exit_137):
+        res_137 = eng._process_multipanel_page(
+            pdf_path, 1, clips, 0, cfg, dpi=250, subprocess_timeout=60.0
+        )
+    assert res_137.status == PageStatus.ERROR
+    assert res_137.failure_mode == FailureMode.CLI_ERROR
