@@ -9492,10 +9492,10 @@ class UnifiedPipeline(
         model_engines = model_reading_engines()
         candidates: list[int] = []
         for rec in pre_records:
-            pn = rec.page_num
+            out = rec.output
+            pn = out.page_num
             if pn < 1 or pn > len(page_texts):
                 continue
-            out = rec.output
             if out.table_floor_body or out.engine not in model_engines:
                 continue
             body = page_texts[pn - 1]
