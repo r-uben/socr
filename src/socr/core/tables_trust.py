@@ -103,6 +103,37 @@ WHOLE_PAGE_RESOLVING_KINDS: frozenset[str] = frozenset(
     {"table_escalation_accepted", TABLE_TWO_READER_VERIFIED_KIND}
 )
 
+# Pre-ladder / earlier-rung page-level (``table_id is None``) distrust events
+# that describe why the page was routed to the VLM table ladder or why an
+# earlier rung failed. When at least one table-scoped ``table_ladder_accepted``
+# lands later on the same page AND zero unresolved ladder-blocking events
+# remain on that page, these prior page-level events are superseded.
+# Never includes ``NON_RESOLVABLE_DISTRUST_KINDS`` or any per-table flag.
+LADDER_ACCEPTED_CLEARS_PAGE_LEVEL_KINDS: frozenset[str] = frozenset(
+    {
+        "native_table_verifier_warn",
+        "native_table_verifier_hard_fail",
+        "table_not_scorable",
+        "value_guard_row_count_warning",
+        "table_structure_failed",
+        "table_escalation_refused",
+    }
+)
+
+# Unresolved presence of any of these kinds on a page prevents per-table
+# ``table_ladder_accepted`` from clearing ``LADDER_ACCEPTED_CLEARS_PAGE_LEVEL_KINDS``.
+_LADDER_PAGE_BLOCKING_KINDS: frozenset[str] = frozenset(
+    {
+        TABLE_LADDER_REJECTED_KIND,
+        TABLE_LADDER_UNVERIFIED_KIND,
+        TABLE_LADDER_WITHHELD_KIND,
+        "structure_class_ladder_exhausted_floor",
+        "structure_floor_overrode_ladder",
+        "d3_floor_model_table_kept",
+        "table_region_unverifiable",
+    }
+)
+
 TABLE_DISTRUST_KINDS: frozenset[str] = frozenset(
     {
         "dualpass_flagged",
@@ -670,11 +701,13 @@ def build_tables_trust(
     # same table or page.
     resolved_page_last_idx: dict[int, int] = {}
     resolved_table_last_idx: dict[tuple[int, str], int] = {}
+    ladder_accepted_last_idx: dict[int, int] = {}
     two_reader_resolved_page_last_idx: dict[int, int] = {}
     for idx, event in enumerate(events):
         resolves_page, resolves_table = is_active_table_resolver(event)
         page_num = getattr(event, "page_num", 0)
-        if getattr(event, "kind", "") == TABLE_TWO_READER_VERIFIED_KIND:
+        kind = getattr(event, "kind", "")
+        if kind == TABLE_TWO_READER_VERIFIED_KIND:
             data = getattr(event, "data", None) or {}
             if data.get("dissenting_readers"):
                 two_reader_resolved_page_last_idx.pop(page_num, None)
@@ -685,9 +718,30 @@ def build_tables_trust(
         if resolves_table:
             data = getattr(event, "data", None) or {}
             resolved_table_last_idx[(page_num, str(data["table_id"]))] = idx
+            if kind == TABLE_LADDER_ACCEPTED_KIND:
+                ladder_accepted_last_idx[page_num] = idx
         elif resolves_page:
             resolved_page_last_idx[page_num] = idx
     trust.resolved_pages = sorted(resolved_page_last_idx)
+
+    # Pages with any unresolved table-ladder failure/incomplete/floor event
+    # keep their pre-ladder page-level distrust flags even if a sibling table
+    # was accepted.
+    pages_with_unresolved_ladder_blocker: set[int] = set()
+    for idx, event in enumerate(events):
+        kind = getattr(event, "kind", "")
+        if kind not in _LADDER_PAGE_BLOCKING_KINDS:
+            continue
+        page_num = getattr(event, "page_num", 0)
+        if idx < resolved_page_last_idx.get(page_num, -1):
+            continue
+        data = getattr(event, "data", None) or {}
+        table_id = data.get("table_id")
+        if table_id is not None and idx < resolved_table_last_idx.get(
+            (page_num, str(table_id)), -1
+        ):
+            continue
+        pages_with_unresolved_ladder_blocker.add(page_num)
 
     # Latest post-resolver ``structure_class_row_corroborated`` observation per
     # page so genuine A -> B transitions keep their history in ``audit_log.json``
@@ -772,6 +826,13 @@ def build_tables_trust(
                 continue
             if table_id is not None and idx < resolved_table_last_idx.get(
                 (page_num, str(table_id)), -1
+            ):
+                continue
+            if (
+                table_id is None
+                and kind in LADDER_ACCEPTED_CLEARS_PAGE_LEVEL_KINDS
+                and page_num not in pages_with_unresolved_ladder_blocker
+                and idx < ladder_accepted_last_idx.get(page_num, -1)
             ):
                 continue
 

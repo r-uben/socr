@@ -909,3 +909,115 @@ def test_resolution_kind_is_not_itself_a_distrust_kind():
     from socr.judge.table_verdict import TABLE_BINDING_BOUNDARY_RESOLVED_KIND
 
     assert TABLE_BINDING_BOUNDARY_RESOLVED_KIND not in TABLE_DISTRUST_KINDS
+
+
+# ----------------------------------------------------------------------
+# Pre-ladder page-level distrust clearance on table_ladder_accepted
+# ----------------------------------------------------------------------
+
+
+def test_ladder_accepted_clears_prior_page_level_pre_ladder_flags():
+    """Pre-ladder / earlier-rung page-level (table_id=None) flags are superseded
+    when table-scoped table_ladder_accepted lands later with zero unresolved
+    ladder-blocking events on the page."""
+    from socr.core.tables_trust import (
+        LADDER_ACCEPTED_CLEARS_PAGE_LEVEL_KINDS,
+        NON_RESOLVABLE_DISTRUST_KINDS,
+    )
+
+    assert LADDER_ACCEPTED_CLEARS_PAGE_LEVEL_KINDS.isdisjoint(NON_RESOLVABLE_DISTRUST_KINDS)
+
+    events = [
+        AuditEvent(page_num=64, kind="native_table_verifier_hard_fail"),
+        AuditEvent(page_num=64, kind="value_guard_row_count_warning"),
+        AuditEvent(page_num=64, kind="native_table_verifier_warn"),
+        AuditEvent(page_num=64, kind="table_not_scorable"),
+        AuditEvent(page_num=64, kind="table_structure_failed"),
+        AuditEvent(page_num=64, kind="table_escalation_refused"),
+        _ladder_event(64, "table_ladder_accepted", table_id="p64-t0"),
+        _ladder_event(64, "table_ladder_accepted", table_id="p64-t1"),
+    ]
+
+    trust = build_tables_trust("doc.pdf", events)
+
+    assert trust.untrusted_pages == []
+    assert trust.resolved_pages == [], "per-table accepts still do not enter resolved_pages"
+
+
+def test_ladder_accepted_does_not_clear_page_level_flags_when_sibling_is_unverified():
+    """If another table on the page is unverified/rejected/withheld, prior
+    page-level flags must stay active."""
+    events = [
+        AuditEvent(page_num=66, kind="native_table_verifier_warn"),
+        AuditEvent(page_num=66, kind="table_not_scorable"),
+        _ladder_event(66, "table_ladder_accepted", table_id="p66-t0"),
+        _ladder_event(66, "table_ladder_unverified", table_id="p66-t1"),
+    ]
+
+    trust = build_tables_trust("doc.pdf", events)
+
+    assert trust.untrusted_pages == [66]
+    reasons = set(trust.to_dict()["pages"]["66"]["reasons"])
+    assert {
+        "native_table_verifier_warn",
+        "table_not_scorable",
+        "table_ladder_unverified",
+    } <= reasons
+
+
+def test_ladder_accepted_does_not_clear_later_page_level_flags():
+    """Chronological guard: a page-level flag emitted AFTER table_ladder_accepted
+    must not be cleared."""
+    events = [
+        _ladder_event(12, "table_ladder_accepted", table_id="p12-t0"),
+        AuditEvent(page_num=12, kind="native_table_verifier_warn"),
+    ]
+
+    trust = build_tables_trust("doc.pdf", events)
+
+    assert trust.untrusted_pages == [12]
+    assert trust.to_dict()["pages"]["12"]["reasons"] == ["native_table_verifier_warn"]
+
+
+def test_ladder_accepted_never_clears_non_resolvable_page_level_flags():
+    """NON_RESOLVABLE_DISTRUST_KINDS (e.g. row-binding doubt) are never cleared
+    by table_ladder_accepted, even when table_id is None."""
+    events = [
+        AuditEvent(page_num=61, kind="table_row_binding_unverifiable"),
+        _ladder_event(61, "table_ladder_accepted", table_id="p61-t0"),
+    ]
+
+    trust = build_tables_trust("doc.pdf", events)
+
+    assert trust.untrusted_pages == [61]
+    assert "table_row_binding_unverifiable" in trust.to_dict()["pages"]["61"]["reasons"]
+
+
+def test_no_table_id_ladder_accepted_does_not_clear_page_level_flags():
+    """GH-353 TICKET-B2 invariant: a table_ladder_accepted without table_id is a
+    strict no-op and must not clear page-level flags either."""
+    events = [
+        AuditEvent(page_num=5, kind="native_table_verifier_warn"),
+        AuditEvent(page_num=5, kind="table_ladder_accepted"),
+    ]
+
+    trust = build_tables_trust("doc.pdf", events)
+
+    assert trust.untrusted_pages == [5]
+    assert trust.to_dict()["pages"]["5"]["reasons"] == ["native_table_verifier_warn"]
+
+
+def test_floor_override_blocks_clearing_prior_page_level_flags():
+    """If the structure floor overrode the ladder, prior table_structure_failed
+    must remain visible."""
+    events = [
+        AuditEvent(page_num=7, kind="table_structure_failed"),
+        _ladder_event(7, "table_ladder_accepted", table_id="p7-t0"),
+        AuditEvent(page_num=7, kind="structure_floor_overrode_ladder"),
+    ]
+
+    trust = build_tables_trust("doc.pdf", events)
+
+    assert trust.untrusted_pages == [7]
+    reasons = set(trust.to_dict()["pages"]["7"]["reasons"])
+    assert {"table_structure_failed", "structure_floor_overrode_ladder"} <= reasons
