@@ -276,6 +276,38 @@ class TestBaseEngineIntegration:
         result = BaseEngine._clean_output(raw)
         assert result == "Simple text\nwith CRLF"
 
+    def test_enclosed_numerals_are_not_mutated_into_digits(self) -> None:
+        """P0-3: NFKC must never turn footnote markers like '12.5①' into '12.51'."""
+        from socr.engines.base import BaseEngine
+
+        raw = "| Metric | Value |\n| --- | --- |\n| GDP | 12.5① |\n| CPI | 3.4② |"
+        result = BaseEngine._clean_output(raw, engine="qwen")
+        assert "12.5①" in result
+        assert "12.51" not in result
+        assert "3.4②" in result
+
+    def test_identical_table_rows_are_not_silently_collapsed(self) -> None:
+        """P0-3: _RE_LINE_REPEAT must not silently drop repeated pipe-table rows,
+        while still trimming runaway non-table prose loops."""
+        from socr.engines.base import BaseEngine
+
+        repeated_row = "| Fixed Effects | Yes | Yes | Yes |"
+        table = "\n".join(
+            [
+                "| Control | (1) | (2) | (3) |",
+                "| --- | --- | --- | --- |",
+                *[repeated_row for _ in range(6)],
+            ]
+        )
+        result = BaseEngine._clean_output(table, engine="qwen")
+        assert result.count(repeated_row) == 6
+
+        # Non-table runaway prose loop is still trimmed to one copy.
+        prose_loop = "\n".join(["This is a runaway repeated prose line."] * 6 + ["After."])
+        trimmed = BaseEngine._clean_output(prose_loop, engine="qwen")
+        assert trimmed.count("This is a runaway repeated prose line.") == 1
+        assert "After." in trimmed
+
 
 # ── Engine name is case-insensitive ──────────────────────────────────────
 
