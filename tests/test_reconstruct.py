@@ -78,6 +78,36 @@ def test_is_runhead_matches_journal_line_even_ocr_corrupted():
     assert not _is_runhead(["FabPr", "0.253", "0.179", "0.211"])  # a data row
 
 
+def test_clean_grid_preserves_leading_data_rows_and_headers_matching_runhead_words():
+    """P0-1 regression guard: leading rows with numeric cells or multi-column
+    headers containing 'Economic' / '(2020)' must never be deleted as running heads."""
+    for first_row in (
+        ["Economic growth", "2.1", "1.8"],
+        ["GDP (2020)", "1.4", "2.3"],
+        ["Economic decline", "−3.3", "−2.5"],
+        ["Price Tercile", "Economic Decline Frequency", "Debt Quintile"],
+        ["Model (2020)", "Model (2021)", "Model (2022)"],
+    ):
+        grid = [
+            first_row,
+            ["Inflation", "0.5", "0.7"],
+            ["Unemployment", "4.1", "3.9"],
+        ]
+        cleaned = _clean_grid(grid)
+        assert cleaned[0] == first_row, f"leading row wrongly stripped: {first_row!r} -> {cleaned}"
+        assert len(cleaned) == 3
+
+
+def test_is_runhead_still_strips_split_journal_running_head_without_numeric_cells():
+    grid = [
+        ["160 E.F. Fama", "chfJoumal ofFin", "ancial Economic"],
+        ["Var", "b", "s"],
+        ["x", "0.1", "0.2"],
+    ]
+    cleaned = _clean_grid(grid)
+    assert cleaned[0] == ["Var", "b", "s"]
+
+
 def test_looks_tabular_rejects_prose_accepts_numbers():
     numbers = [["v", "b", "s"], ["x", "0.1", "0.2"], ["y", "0.3", "0.4"]]
     prose = [["The", "quick", "brown"], ["fox", "jumps", "over"], ["the", "lazy", "dog"]]

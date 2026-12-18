@@ -38,8 +38,24 @@ logger = logging.getLogger(__name__)
 # ("jou[rm]nal", "econom", "review", "quarterly") or a year/volume in parens.
 # Best-effort: a stray runhead row is cosmetic, never a correctness risk.
 _RUNHEAD_RE = re.compile(
-    r"jou[rm]nal|econom|review|quarterly|econometrica|\([\d/]{3,5}\)",
+    r"jou(?:rn|m)al|econom|review|quarterly|econometrica|\([\d/]{3,5}\)",
     re.IGNORECASE,
+)
+
+# Stricter publication-title marker required when a candidate running-head row
+# spans multiple populated cells, so multi-column table headers like
+# ``["Variable", "Economic growth", "Inflation"]`` or ``["Model (2020)", "Model (2021)"]``
+# are never deleted as running heads.
+_RUNHEAD_MULTICELL_RE = re.compile(
+    r"jou(?:rn|m)al|quarterly|econometrica",
+    re.IGNORECASE,
+)
+
+# Standalone numeric cell (including Unicode minus, leading decimal, parenthesized
+# SEs, and footnote/percent markers). A row containing any standalone numeric cell
+# is table data or a numbered header, never a page running-head.
+_RUNHEAD_NUMERIC_CELL_RE = re.compile(
+    r"^\(?[+\-\u2212]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)\)?[%*†‡§]*$"
 )
 
 
@@ -83,12 +99,23 @@ def _is_runhead(row: list[str]) -> bool:
     """A page running-head swept into the grid: its joined text reads like a
     journal/volume/page line, not table data.
 
-    Matched on the whole row because text-strategy may split the head across
-    several cells. A real data row ("FabPr 0.253 0.124 ...") never matches the
-    journal/(year)/page-range pattern.
+    Fail-safe against deleting real table rows:
+    - Any row containing a standalone numeric cell (e.g. ``["Economic growth", "2.1", "1.8"]``
+      or ``["GDP (2020)", "1.4", "2.3"]``) is never a running head.
+    - A single-populated-cell row matches ``_RUNHEAD_RE``.
+    - A multi-populated-cell row must match ``_RUNHEAD_MULTICELL_RE`` (explicit journal
+      publication token such as ``Journal`` / ``Quarterly`` / ``Econometrica``), so
+      multi-column table headers containing ``Economic`` or ``(2020)`` survive intact.
     """
-    joined = " ".join(c for c in row if c)
-    return bool(joined) and bool(_RUNHEAD_RE.search(joined))
+    nonempty = [c.strip() for c in row if c and c.strip()]
+    if not nonempty:
+        return False
+    if any(_RUNHEAD_NUMERIC_CELL_RE.match(c) for c in nonempty):
+        return False
+    joined = " ".join(nonempty)
+    if len(nonempty) == 1:
+        return bool(_RUNHEAD_RE.search(joined))
+    return bool(_RUNHEAD_MULTICELL_RE.search(joined))
 
 
 def _looks_tabular(grid: list[list[str]]) -> bool:
@@ -995,9 +1022,7 @@ def _rowize_segment(
             elif abs(lane_centers[best] - w[0]) <= _LANE_X_TOL_PT * _LANE_SNAP_MULT:
                 existing = row_cells[best]
                 row_cells[best] = (existing + " " + w[4]).strip() if existing else w[4]
-            elif is_data_row and not _is_runhead(
-                [label, *row_cells, " ".join([*orphan_marginals, w[4]])]
-            ):
+            elif is_data_row and not _RUNHEAD_RE.search(" ".join([*orphan_marginals, w[4]])):
                 # GH-418 step 2: further than the snap radius from every lane,
                 # but the row already populates >= 2 numeric lanes -- the same
                 # predicate that makes this a "data row" -- so capture the
