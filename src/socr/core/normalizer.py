@@ -92,9 +92,13 @@ class OutputNormalizer:
         re.DOTALL,
     )
 
-    # Degenerate output patterns: repetition loops where the same line
-    # repeats 5+ times consecutively (partial degenerate, can be trimmed)
-    _RE_LINE_REPEAT = re.compile(r"^(.{20,})\n(?:\1\n){4,}", re.MULTILINE)
+    # Degenerate output patterns: repetition loops where the same non-table line
+    # repeats 5+ times consecutively (partial degenerate, can be trimmed).
+    # Pipe-table rows (starting with ``|``) are deliberately excluded here so
+    # identical table rows (e.g. repeated control/indicator rows) are never
+    # silently collapsed without an audit event; degenerate table-row loops are
+    # handled explicitly by ``truncate_repeated_table_rows`` (GH-97).
+    _RE_LINE_REPEAT = re.compile(r"^(?!\s*\|)(.{20,})\n(?:\1\n){4,}", re.MULTILINE)
 
     # Unicode replacements: smart quotes, ligatures, etc.
     _UNICODE_MAP = {
@@ -372,6 +376,9 @@ class OutputNormalizer:
             or 0x2070 <= cp <= 0x209F  # superscripts and subscripts block
             or 0x2100 <= cp <= 0x214F  # letterlike symbols (ℝ, ℵ, ℏ, ...)
             or 0x2150 <= cp <= 0x215E  # additional vulgar fractions
+            or 0x2460
+            <= cp
+            <= 0x24FF  # enclosed alphanumerics (①, ⑴, ...) — NFKC turns 12.5① into 12.51
             or 0x1D400 <= cp <= 0x1D7FF  # mathematical alphanumeric symbols
         )
 
