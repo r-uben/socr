@@ -641,7 +641,7 @@
       "UnifiedPipeline._crop_page_size": "function:21f655fe27102156d7dd481fdc1909687682041b64c4d46a7f3e88efdfcdd86c",
       "UnifiedPipeline._decorate_coverage_winner": "function:80c2026089d73043116d39e0ad4d3d8fa39ace1d3f8d2903aaa3289dcada94cf",
       "UnifiedPipeline._derive_chart_counts": "function:2b082824ac132f3e29acafa211c26c1534de358b24ac90c70975746a4106c998",
-      "UnifiedPipeline._describe_and_embed_figures": "function:6bee77d61040a5ad4dc039a1f9b5beca07f178c3b8e9e991cb0afba4dbec9741",
+      "UnifiedPipeline._describe_and_embed_figures": "function:2bf6723b0ebc3626971e987b67e4ae96192fcca6d96cc72feef075b46dcdfc63",
       "UnifiedPipeline._describe_crop_refs": "function:2fa6b8263863f526dc03dbf5dc5a481d8585c1ef33166597cecdfb330286e6d0",
       "UnifiedPipeline._detect_and_crop_equation_page": "function:d1069516faa3cf84292be754dea98a2da3f30a841485542033ebe718ba42dbf8",
       "UnifiedPipeline._detect_and_crop_equations": "function:faa71e26b59f84dc6b7944fd4556cbde593ae9619ddbb8d456b3d745bd6c8c65",

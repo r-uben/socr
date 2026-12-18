@@ -97,8 +97,6 @@ class VLLMServerManager:
             str(config.gpu_memory_utilization),
             "--dtype",
             config.dtype,
-            "--api-key",
-            config.api_key,
         ]
 
         if config.trust_remote_code:
@@ -110,6 +108,8 @@ class VLLMServerManager:
         self._log_file = log_dir / f"server_{config.port}.log"
 
         env = os.environ.copy()
+        if config.api_key:
+            env["VLLM_API_KEY"] = config.api_key
         # Ensure CUDA is visible
         if "CUDA_VISIBLE_DEVICES" not in env:
             env["CUDA_VISIBLE_DEVICES"] = "0"
