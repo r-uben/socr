@@ -8,6 +8,7 @@ bridge the page-level loop (``route_page``) to the actual quality check.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 
 from socr.core.providers import ProviderProfile
@@ -16,6 +17,52 @@ from socr.judge.judge import PageJudgeCircuitOpenError, is_page_judge_timeout
 
 # The records keep the logger name they had before the split.
 from socr.pipeline.agentic import AcceptDecision, PageJudge, logger
+
+# Pure cross-page boundary / header complaints that local VLM judges frequently
+# hallucinate as "truncation" when an academic PDF page ends mid-sentence.
+_FALSE_TRUNC_ISSUE_RE = re.compile(
+    r"truncat|cut off|incomplete|mid-sentence|mid-word|mid-phrase|"
+    r"final sentence|last sentence|last line|page number|running head|header|footer|author name",
+    re.IGNORECASE,
+)
+_REAL_DEFECT_ISSUE_RE = re.compile(
+    r"equation|formula|math|symbol|subscript|superscript|table|(?<!page )number|digit|"
+    r"garbl|wrong|incorrect|typo|missing the entire|missing paragraph|"
+    r"hallucinat|invent|repeat|loop|fraction|denominator|numerator",
+    re.IGNORECASE,
+)
+_ALPHA_WORD_RE = re.compile(r"[A-Za-z]{3,}")
+
+
+def _is_pure_false_truncation(issues: list[str]) -> bool:
+    """True when every judge issue is purely an end-of-page truncation / header complaint."""
+    cleaned = [i.strip() for i in issues if i and i.strip()]
+    if not cleaned:
+        return False
+    return all(
+        _FALSE_TRUNC_ISSUE_RE.search(issue) and not _REAL_DEFECT_ISSUE_RE.search(issue)
+        for issue in cleaned
+    )
+
+
+def _output_reaches_native_tail(output_text: str, native_text: str) -> bool:
+    """True when *output_text*'s ending reaches the tail words of *native_text*.
+
+    Proves a judge's "truncated at end of page" rejection was a false alarm on a
+    normal cross-page sentence continuation. Requires >= 5 alphabetic words in
+    ``native_text`` so scanned/empty native layers never trigger an override.
+    """
+    if not output_text or not native_text:
+        return False
+    native_words = _ALPHA_WORD_RE.findall(native_text.lower())
+    if len(native_words) < 5:
+        return False
+    output_words = _ALPHA_WORD_RE.findall(output_text.lower())
+    if len(output_words) < 3:
+        return False
+    native_tail = native_words[-3:]
+    output_tail_set = set(output_words[-35:])
+    return sum(1 for w in native_tail if w in output_tail_set) >= 2
 
 
 class HeuristicPageJudge:
@@ -129,12 +176,14 @@ class VLMPageJudge:
         judge,
         render_image: Callable[[int], object],
         record_call: Callable[[dict], None] | None = None,
+        native_text_for_page: Callable[[int], str] | None = None,
     ) -> None:
         self._judge = judge
         self._render_image = render_image
         # #1251: every call this judge makes is handed to this callback, reply included, so the
         # page's side file holds it. ``None`` keeps the judge usable standalone.
         self._record_call = record_call
+        self._native_text_for_page = native_text_for_page
 
     def _record(self, page_num: int, build_record: Callable[[], dict]) -> None:
         """Hand one call record to the recorder. The record is BUILT in here, inside the same
@@ -182,9 +231,32 @@ class VLMPageJudge:
                 verdict=verdict,
             ),
         )
+        faithful = bool(verdict.faithful)
+        reason = "; ".join(verdict.issues) if verdict.issues else "faithful"
+        if (
+            not faithful
+            and self._native_text_for_page is not None
+            and _is_pure_false_truncation(verdict.issues)
+        ):
+            try:
+                native_text = self._native_text_for_page(output.page_num) or ""
+            except Exception:
+                native_text = ""
+            if _output_reaches_native_tail(output.text, native_text):
+                logger.info(
+                    "p%d (%s): overriding false end-of-page truncation rejection "
+                    "(output reaches native text tail)",
+                    output.page_num,
+                    provider.engine.value,
+                )
+                faithful = True
+                reason = (
+                    "accepted (native tail confirms cross-page boundary; "
+                    "judge flagged end-of-page truncation only)"
+                )
         return AcceptDecision(
-            accept=bool(verdict.faithful),
-            reason="; ".join(verdict.issues) if verdict.issues else "faithful",
+            accept=faithful,
+            reason=reason,
             confidence=verdict.confidence,
             raw_verdict=verdict,
         )
