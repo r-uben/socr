@@ -556,11 +556,18 @@ class HeuristicsChecker:
         return latex_chars / len(text) > 0.30
 
     def _check_hallucination_loops(self, text: str) -> bool:
-        """Detect exact sentence repetition (hallucination loops).
+        """Detect exact sentence repetition and runaway inline/integer loops.
 
-        If the same sentence appears 3+ times consecutively, it's likely
-        a model hallucination rather than legitimate content.
+        Flags:
+        - The same sentence (20+ chars) repeated 3+ times consecutively.
+        - An inline non-separator n-gram (12+ chars) repeated 10+ times on one line.
+        - A non-table run of 25+ consecutive +1/-1 integers.
         """
+        from socr.core.text_recovery import has_runaway_repetition
+
+        if has_runaway_repetition(text):
+            return True
+
         # Split into sentences
         sentences = re.split(r"[.!?]\s+", text)
         if len(sentences) < 6:
