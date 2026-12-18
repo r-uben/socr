@@ -437,9 +437,11 @@ class OutputNormalizer:
 
         from socr.audit.boilerplate import strip_leading_ocr_boilerplate
         from socr.core.verdict import model_reading_engines
+        from socr.math.verify_math import normalize_equation_tags
 
         if engine in model_reading_engines():
             text = strip_leading_ocr_boilerplate(text)
+            text = normalize_equation_tags(text)
 
         return text.strip()
 
