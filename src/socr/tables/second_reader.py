@@ -294,13 +294,13 @@ _SIGN = f"[{re.escape(MINUS_CHARS)}{re.escape(TILDE)}]"
 _POINT_START = r"(?<![^\W\d_])(?<![)\]%\"'\u201d\u2019])\.\d+"
 _BODY = rf"(?:\d{{1,3}}(?:,\d{{3}})+(?!\d)|\d+)(?:\.\d+)?|{_POINT_START}"
 _TOKEN_RE = re.compile(
-    rf"{_FRAC_OPEN}(?P<num>\d+){_FRAC_MID}(?P<den>\d+){_FRAC_CLOSE}"
+    rf"(?P<f_open>\()?(?P<f_sign>(?<![\w.,)\]%]){_SIGN})?{_FRAC_OPEN}(?P<num>\d+){_FRAC_MID}(?P<den>\d+){_FRAC_CLOSE}(?P<f_close>\))?"
     rf"|(?P<open>\()?(?P<sign>(?<![\w.,)\]%]){_SIGN})?\$?(?P<body>{_BODY})(?P<close>%?\))?"
 )
 
 
 def _fraction(numerator: str, denominator: str) -> str:
-    return f" {_FRAC_OPEN}{numerator}{_FRAC_MID}{denominator}{_FRAC_CLOSE} "
+    return f"{_FRAC_OPEN}{numerator}{_FRAC_MID}{denominator}{_FRAC_CLOSE}"
 
 
 def _fold_notation(text: str) -> str:
@@ -339,7 +339,15 @@ def row_numbers(text: str) -> tuple[str, ...]:
     out: list[str] = []
     for match in _TOKEN_RE.finditer(_fold_notation(text)):
         if match["num"] is not None:
-            out.append(f"{int(match['num'])}/{int(match['den'])}")
+            f_val = f"{int(match['num'])}/{int(match['den'])}"
+            f_sign = match["f_sign"] or ""
+            if f_sign == TILDE:
+                f_val = TILDE + f_val
+            elif f_sign:
+                f_val = "-" + f_val
+            if match["f_open"] and match["f_close"]:
+                f_val = f"({f_val})"
+            out.append(f_val)
             continue
         sign = match["sign"] or ""
         body = match["body"].replace(",", "")
