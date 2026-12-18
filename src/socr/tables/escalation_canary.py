@@ -66,17 +66,22 @@ class CanaryVerdict:
     multiset_surplus: dict = field(default_factory=dict)  # diagnostics only, never gating
 
 
+def _native_value_oracle_counts(page) -> Counter[str]:
+    """Normalized numeric token multiplicities from *page*'s native text layer."""
+    try:
+        rows = native_rows_from_page(page)
+    except Exception:
+        return Counter()
+    return Counter(_normalize_numeric_token(v) for row in rows for v in row.values)
+
+
 def native_value_oracle(page) -> frozenset[str]:
     """Normalized numeric tokens that are genuine table *values* on *page*.
 
     Empty when the page is scanned, has no located table, or exposes no native
     text — in which case there is no oracle and no escalation may be judged.
     """
-    try:
-        rows = native_rows_from_page(page)
-    except Exception:
-        return frozenset()
-    return frozenset(_normalize_numeric_token(v) for row in rows for v in row.values)
+    return frozenset(_native_value_oracle_counts(page))
 
 
 def table_value_tokens(markdown: str) -> Counter:
@@ -114,10 +119,15 @@ def judge_escalation(page, incumbent_markdown: str, candidate_markdown: str) -> 
     inc_introduced = set(incumbent) - oracle
     cand_introduced = set(candidate) - oracle
     inc_covered = set(incumbent) & oracle
-    cand_covered = set(candidate) & oracle
+    oracle_counts = _native_value_oracle_counts(page)
 
     novel = sorted(cand_introduced - inc_introduced)
-    lost = sorted(inc_covered - cand_covered)
+    lost = sorted(
+        tok
+        for tok in inc_covered
+        if candidate.get(tok, 0)
+        < (min(incumbent[tok], oracle_counts[tok]) if tok in oracle_counts else 1)
+    )
 
     surplus = {
         tok: count - incumbent.get(tok, 0)

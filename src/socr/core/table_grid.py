@@ -58,7 +58,11 @@ NUM_TOKEN_RE = re.compile(r"^[\(\[]?-?\d[\d.,]*[\)\]%]?$")
 # GT typed by hand and engine output legitimately differ here, so cells
 # are normalized before detection AND comparison. Stars/percent/dagger
 # significance markers and currency prefixes stay part of the cell.
-NUMERIC_CELL_RE = re.compile(r"[-+(]?\s*[$€£]?\s*\d[\d,]*(?:\.\d+)?\s*[)%*†]*")
+# Supports leading decimals (``.014``, ``-.8``) and parenthesized values/negatives
+# (``(0.014)``, ``(-0.14)``); balanced parentheses are checked in ``is_numeric_cell``.
+NUMERIC_CELL_RE = re.compile(
+    r"(?P<open>\()?\s*[-+]?\s*[$€£]?\s*(?:\d[\d,]*(?:\.\d+)?|\.\d+)\s*(?P<close>\))?[%*†‡§]*"
+)
 
 # An escaped pipe (``a\|b``, the form core/html_tables emits inside
 # cells) is content, not a column separator.
@@ -104,12 +108,19 @@ def is_numeric_cell(cell: str) -> bool:
     ``normalize_cell`` -- a caller may hand this a raw cell that never passed
     through ``markdown_table_cells`` (e.g. ``native_rows.py``), so the unwrap
     cannot be left to that one call site.
+    Also folds Unicode minus (U+2212) and en-dash (U+2013) to ASCII hyphen so
+    raw cells like ``−3.3`` or ``(−0.14)`` are recognized identically to
+    normalized cells.
     """
     stripped = cell.strip()
     match = _MD_LINK_RE.match(stripped)
     if match:
         stripped = match.group(1)
-    return bool(NUMERIC_CELL_RE.fullmatch(stripped))
+    stripped = stripped.replace("−", "-").replace("–", "-").strip()
+    m = NUMERIC_CELL_RE.fullmatch(stripped)
+    if not m:
+        return False
+    return bool(m.group("open")) == bool(m.group("close"))
 
 
 # ---------------------------------------------------------------------------
