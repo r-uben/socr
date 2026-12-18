@@ -6009,6 +6009,9 @@ class UnifiedPipeline(
                         vj,
                         self._make_page_renderer(state),
                         record_call=lambda rec: self._record_page_judge_call(state, rec),
+                        native_text_for_page=lambda n: (
+                            (state.pages[n].native_text or "") if n in state.pages else ""
+                        ),
                     )
                     judge_identity = resolved_model
                     # #987: breaker target + leaf. An Ollama judge is probed with a
