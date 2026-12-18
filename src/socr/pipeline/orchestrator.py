@@ -9633,15 +9633,28 @@ class UnifiedPipeline(
             was_described = False
 
             if vision_engine is not None and fig.image is not None:
+                from socr.engines.gemini_api import is_figure_error_description
+
                 # Get page context for better descriptions
                 context = self._get_page_context(state, fig.page_num)
                 info = vision_engine.describe_figure(
                     fig.image,
                     context=context,
                 )
-                description = info.description
-                figure_type = info.figure_type or "extracted"
-                was_described = True
+                raw_desc = info.description or ""
+                if is_figure_error_description(raw_desc):
+                    logger.warning(
+                        "p%d figure %s: suppressing vision API error caption: %s",
+                        fig.page_num,
+                        getattr(fig, "figure_num", "?"),
+                        raw_desc[:120],
+                    )
+                    description = ""
+                    was_described = False
+                else:
+                    description = raw_desc
+                    figure_type = info.figure_type or "extracted"
+                    was_described = bool(description)
 
             # #1266 round 7: a page that holds a certified floor body gets this figure's
             # block certified with it, so the vision model's caption (no number check on this

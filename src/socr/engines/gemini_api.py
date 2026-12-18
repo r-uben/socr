@@ -49,6 +49,22 @@ class GeminiAPIConfig:
             )
 
 
+_FIGURE_ERROR_PREFIXES: tuple[str, ...] = (
+    "Gemini API error",
+    "Gemini API not available",
+    "Ollama figure error:",
+    "Unable to generate description",
+)
+
+
+def is_figure_error_description(text: str | None) -> bool:
+    """True when *text* is a vision-client error sentinel rather than a real caption."""
+    stripped = (text or "").strip()
+    if not stripped:
+        return False
+    return any(stripped.startswith(prefix) for prefix in _FIGURE_ERROR_PREFIXES)
+
+
 class GeminiAPIEngine:
     """Gemini vision API for figure descriptions only.
 
@@ -64,18 +80,19 @@ class GeminiAPIEngine:
     def name(self) -> str:
         return "gemini-api"
 
+    def _auth_headers(self) -> dict[str, str]:
+        return {"x-goog-api-key": self.config.api_key} if self.config.api_key else {}
+
     def _get_client(self) -> httpx.Client:
         if self._client is None:
             self._client = httpx.Client(
                 timeout=httpx.Timeout(self.config.timeout, connect=30.0),
+                headers=self._auth_headers(),
             )
         return self._client
 
     def _build_url(self) -> str:
-        return (
-            f"{self.config.base_url}/models/{self.config.model}"
-            f":generateContent?key={self.config.api_key}"
-        )
+        return f"{self.config.base_url}/models/{self.config.model}:generateContent"
 
     def initialize(self) -> bool:
         """Check API key availability and basic connectivity."""
@@ -85,8 +102,8 @@ class GeminiAPIEngine:
             return False
         try:
             client = self._get_client()
-            url = f"{self.config.base_url}/models?key={self.config.api_key}"
-            response = client.get(url, timeout=15.0)
+            url = f"{self.config.base_url}/models"
+            response = client.get(url, headers=self._auth_headers(), timeout=15.0)
             if response.status_code == 200:
                 self._initialized = True
                 return True
@@ -134,7 +151,11 @@ class GeminiAPIEngine:
             }
 
             client = self._get_client()
-            response = client.post(self._build_url(), json=payload)
+            response = client.post(
+                self._build_url(),
+                json=payload,
+                headers=self._auth_headers(),
+            )
 
             if response.status_code != 200:
                 return FigureInfo(
