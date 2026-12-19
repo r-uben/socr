@@ -103,6 +103,14 @@ def validate_latex_structure(latex: str) -> tuple[bool, str]:
     if not stripped:
         return False, "empty or whitespace-only LaTeX"
 
+    # Check 1b — runaway VLM repetition loop (e.g. Aoki p. 22 411x equation loop,
+    # which is syntactically valid LaTeX for LatexWalker).
+    from socr.core.text_recovery import has_runaway_repetition
+
+    runaway = has_runaway_repetition(stripped)
+    if runaway:
+        return False, f"runaway repetition: {runaway}"
+
     # Check 2 — structural parse
     try:
         walker = LatexWalker(stripped, tolerant_parsing=False)

@@ -64,3 +64,17 @@ def test_runaway_guard_does_not_false_positive_on_tables_or_separators() -> None
     prose = "The sample covers 1990, 1995, 2000, 2005, 2010, 2015, and 2020."
     assert has_runaway_repetition(prose) is None
     assert auditor._check_hallucination_loops(prose) is False
+
+
+def test_validate_latex_structure_rejects_runaway_equation_loop() -> None:
+    """Live spot-check regression guard (Aoki p. 22): syntactically valid LaTeX
+    that repeats an equation clause 10+ times must be rejected by 1A validation."""
+    from socr.math.validate_latex import validate_latex_structure
+
+    loop_latex = r"\pi = \bar{\pi} \quad \text{and} \quad " * 20
+    ok, reason = validate_latex_structure(loop_latex)
+    assert ok is False
+    assert "runaway repetition" in reason
+
+    clean_ok, _ = validate_latex_structure(r"\pi = \bar{\pi} \quad \text{and} \quad y = \bar{y}")
+    assert clean_ok is True
