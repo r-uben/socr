@@ -371,6 +371,22 @@ def _project_bbox_to_reading_upright(
 
 def detect_interleaved_two_column_prose(page: fitz.Page) -> int:
     """Return max L/R column switch count (>= 3) if native block order interleaves two columns."""
+    from socr.tables.reconstruct import chart_region_clusters
+
+    try:
+        clusters = list(chart_region_clusters(page) or [])
+    except Exception:
+        clusters = []
+    padded_charts = [
+        fitz.Rect(
+            float(core[0]) - 30.0,
+            float(core[1]) - 20.0,
+            float(core[2]) + 20.0,
+            float(core[3]) + 25.0,
+        )
+        for core, _ in clusters
+    ]
+
     dom_dir = _dominant_text_direction(page)
     blocks: list[tuple[float, float, float, float]] = []
     for blk in page.get_text("blocks"):
@@ -378,6 +394,13 @@ def detect_interleaved_two_column_prose(page: fitz.Page) -> int:
             continue
         if len(str(blk[4]).split()) < _MIN_BLOCK_WORDS:
             continue
+        if padded_charts:
+            br = fitz.Rect(float(blk[0]), float(blk[1]), float(blk[2]), float(blk[3]))
+            br_area = max(br.get_area(), 1.0)
+            if any(
+                cr.intersects(br) and (br & cr).get_area() >= 0.5 * br_area for cr in padded_charts
+            ):
+                continue
         blocks.append(
             _project_bbox_to_reading_upright(
                 float(blk[0]),

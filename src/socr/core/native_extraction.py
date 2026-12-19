@@ -734,12 +734,14 @@ class _NativeExtractionMixin:
                     if not overlapping:
                         kept = True
                         break
-                    # Drop in two shapes: (a) the bbox strictly pads a whole
-                    # chart core — a hallucinated container, not a frame; or
-                    # (b) every overlapping cluster carries genuine chart
-                    # marks outside the bbox. A ruled table frame coincides
-                    # with its cluster and has no outside marks: shape (b)
-                    # fails, so it is kept.
+                    # Drop in three shapes: (a) the bbox strictly pads a whole
+                    # chart core — a hallucinated container, not a frame; (b)
+                    # every overlapping cluster carries genuine chart marks
+                    # outside the bbox; or (c) on a caption-less chart-dominant
+                    # page, the box holds only a small non-numeric legend/label
+                    # (<=10 words, 0 digits — e.g. bar-chart gridlines with a
+                    # legend inside). A ruled table frame with numeric cells
+                    # fails all three and is kept.
                     if any(_strictly_contains(tb, core_raw[i]) for i in overlapping):
                         continue
                     if all(
@@ -747,6 +749,17 @@ class _NativeExtractionMixin:
                         for i in overlapping
                     ):
                         continue  # genuine chart content: drop this bbox only
+                    if not caption:
+                        try:
+                            box_words = page.get_text("words", clip=tb)
+                        except Exception:
+                            box_words = None
+                        if (
+                            box_words is not None
+                            and len(box_words) <= 10
+                            and not any(ch.isdigit() for w in box_words for ch in str(w[4]))
+                        ):
+                            continue  # empty/legend-only chart plot frame
                     kept = True
                     break
                 if kept:
@@ -1164,8 +1177,17 @@ class _NativeExtractionMixin:
         if len(alpha) < 20:
             return 0.0
         midcap = sum(1 for t in alpha if re.search(r"[a-z][A-Z]", t))
-        slash_digit = sum(1 for t in tokens if re.search(r"/\d|\d/|\(/", t))
-        run_on = sum(1 for t in alpha if len(t) >= 16)
+        slash_digit = sum(
+            1
+            for t in tokens
+            if re.search(r"/\d|\d/|\(/", t)
+            and not re.fullmatch(r"[(\[]?Q[1-4]/Q[1-4][)\],.;:]?", t)
+        )
+        run_on = sum(
+            1
+            for t in alpha
+            if any(len(seg) >= 16 for seg in re.split(r"[-/]", t.strip(".,;:()[]\"'")))
+        )
         return (midcap + slash_digit + run_on) / len(alpha)
 
     def _garbage_ratio(self, text: str) -> float:
