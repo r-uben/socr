@@ -91,15 +91,42 @@ _INLINE_LOOP_RE = re.compile(r"([^\n]{12,120}?)\1{9,}")
 _SEP_ONLY_RE = re.compile(r"^[\s\-_=|.*:+#~]+$")
 _INT_TOKEN_RE = re.compile(r"^\d{1,5}$")
 _CONSECUTIVE_INT_RUN_LIMIT = 25
+_MULTILINE_LOOP_MIN_REPEATS = 10
+_MULTILINE_LOOP_MAX_PERIOD = 12
+
+
+def _find_multiline_cycle(lines: list[str]) -> str | None:
+    """Return a reason if *lines* contains 10+ consecutive repeats of a 1..12-line block."""
+    n = len(lines)
+    for period in range(1, _MULTILINE_LOOP_MAX_PERIOD + 1):
+        if n < period * _MULTILINE_LOOP_MIN_REPEATS:
+            continue
+        match_run = 0
+        need_matches = period * (_MULTILINE_LOOP_MIN_REPEATS - 1)
+        for i in range(period, n):
+            if lines[i] == lines[i - period]:
+                match_run += 1
+                if match_run >= need_matches:
+                    block = lines[i - period + 1 : i + 1]
+                    joined = " ".join(block)
+                    if len(joined) >= 12:
+                        return (
+                            f"multiline_loop:{period}x{_MULTILINE_LOOP_MIN_REPEATS}:{joined[:40]!r}"
+                        )
+            else:
+                match_run = 0
+    return None
 
 
 def has_runaway_repetition(text: str | None) -> str | None:
     """Return a short reason if *text* contains a runaway VLM hallucination loop.
 
-    Checks two failure modes that sentence-splitting misses:
+    Checks three failure modes that sentence-splitting misses:
     1. An inline non-separator substring (12-120 chars) repeated 10+ times
        consecutively on a single line (e.g. a looping equation clause).
-    2. A non-table run of 25+ consecutive integers stepping by +1 or -1
+    2. A non-table multi-line block (1-12 lines, >=12 joined chars) repeated
+       10+ times consecutively (e.g. a looping multiline ``\\\\`` equation).
+    3. A non-table run of 25+ consecutive integers stepping by +1 or -1
        (e.g. ``99, 100, ..., 1000`` or ``2022, 2023, ..., 2099``).
     """
     if not text:
@@ -115,6 +142,22 @@ def has_runaway_repetition(text: str | None) -> str | None:
             # real multi-token phrase/equation loops are caught.
             if len(set(unit.split())) >= 2:
                 return f"inline_loop:{unit[:40]!r}"
+
+    multiline_buf: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip().lstrip(">").strip()
+        if not stripped or stripped.startswith("|") or _SEP_ONLY_RE.match(stripped):
+            if len(multiline_buf) >= _MULTILINE_LOOP_MIN_REPEATS:
+                reason = _find_multiline_cycle(multiline_buf)
+                if reason:
+                    return reason
+            multiline_buf.clear()
+            continue
+        multiline_buf.append(stripped)
+    if len(multiline_buf) >= _MULTILINE_LOOP_MIN_REPEATS:
+        reason = _find_multiline_cycle(multiline_buf)
+        if reason:
+            return reason
 
     run_len = 0
     prev_val: int | None = None
