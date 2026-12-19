@@ -78,3 +78,33 @@ def test_validate_latex_structure_rejects_runaway_equation_loop() -> None:
 
     clean_ok, _ = validate_latex_structure(r"\pi = \bar{\pi} \quad \text{and} \quad y = \bar{y}")
     assert clean_ok is True
+
+
+def test_validate_latex_structure_rejects_multiline_equation_loop() -> None:
+    """Live spot-check regression guard (Aoki p. 22 region r009): a 6-line
+    equation block repeated 10+ times with ``\\\\`` line breaks must be rejected."""
+    from socr.math.validate_latex import validate_latex_structure
+
+    block = (
+        r"\Delta \pi_{GB,t} \\"
+        "\n"
+        r"\tau_{d,t} \\"
+        "\n"
+        r"\overline{\pi} \\"
+        "\n"
+        r"\pi_{GB,t} \\"
+        "\n"
+        r"\tau_{d,t} \\"
+        "\n"
+        r"\overline{\pi} \\"
+        "\n"
+    )
+    multiline_loop = block * 12 + r"\pi_{GB,t}"
+    assert has_runaway_repetition(multiline_loop) is not None
+    ok, reason = validate_latex_structure(multiline_loop)
+    assert ok is False
+    assert "multiline_loop" in reason
+
+    # Two repeats of a short aligned block must not false-trigger.
+    ok_short, _ = validate_latex_structure(block * 2 + r"\pi_{GB,t}")
+    assert ok_short is True
