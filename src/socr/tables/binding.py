@@ -151,6 +151,45 @@ from socr.tables.row_column_align import (
 )
 
 
+import re
+
+_MD_BOLD_WRAP_RE = re.compile(r"^\*\*(.+)\*\*$")
+_MD_ITALIC_WRAP_RE = re.compile(r"^\*([^*].*[^*]|[^*])\*$")
+_LATEX_SUP_STARS_RE = re.compile(r"\^\{?\s*((?:\\?[*∗])+)\s*\}?")
+_TRAILING_STARS_RE = re.compile(r"([*∗]+)\s*[\)\]]*\s*$")
+
+
+def _significance_star_count(raw_token: str) -> int:
+    """Count trailing significance stars on a raw numeric cell token.
+
+    Distinguishes Markdown bold/italic wrappers (``**5.3**``, ``*5.3*``) from
+    statistical significance stars (``5.3***``, ``[3.5**]``, ``5.3\\*\\*``,
+    ``5.3^{***}``). Returns 0 when no significance stars are present.
+    """
+    s = (raw_token or "").strip()
+    if not s:
+        return 0
+    # Strip balanced Markdown bold/italic emphasis wrapping the entire cell.
+    m_bold = _MD_BOLD_WRAP_RE.match(s)
+    if m_bold:
+        s = m_bold.group(1).strip()
+    else:
+        m_ital = _MD_ITALIC_WRAP_RE.match(s)
+        if m_ital:
+            s = m_ital.group(1).strip()
+    # Unwrap inline $...$ and escaped markdown stars (\*).
+    s = s.strip("$").strip()
+    s = s.replace(r"\*", "*")
+    # Normalize LaTeX superscript stars (e.g. 5.3^{***}) to trailing stars.
+    sup = _LATEX_SUP_STARS_RE.search(s)
+    if sup:
+        return len(sup.group(1).replace("\\", ""))
+    m_tail = _TRAILING_STARS_RE.search(s)
+    if m_tail:
+        return len(m_tail.group(1))
+    return 0
+
+
 # --------------------------------------------------------------------------
 # Public result + entry point
 # --------------------------------------------------------------------------
@@ -864,7 +903,11 @@ def bind(
                     continue
                 if _normalize_binding_numeric_token(
                     native_value
-                ) == _normalize_binding_numeric_token(model_value_normalized):
+                ) == _normalize_binding_numeric_token(
+                    model_value_normalized
+                ) and _significance_star_count(native_value) == _significance_star_count(
+                    model_value
+                ):
                     result.matched_cells.append(
                         MatchedCell(
                             row_path=native_row.row_path, col_path=col_path, value=native_value
