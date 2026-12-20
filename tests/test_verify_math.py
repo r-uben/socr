@@ -225,3 +225,24 @@ def test_extract_left_margin_and_fold_detached_and_standalone_dollar_tags(tmp_pa
     res_single = restore_missing_equation_tags(md_single, tags)
     assert r"$$R_t = \beta^{-1} \tag{2}$$" in res_single
     assert r"$$Y_t = C_t + I_t \tag{3}$$" in res_single
+
+
+def test_audit_catches_single_high_prec_greek_drop_and_partial_bar_collapse() -> None:
+    """David v3 regressions: BCGM WP p. 19 (ϱ -> θ) and Grimm WP p. 11 (bars -> tildes)."""
+    from socr.math.verify_math import (
+        HIGH_PRECISION_GREEK_FAMILIES,
+        audit_page_math_against_native,
+    )
+
+    # BCGM WP p. 19: single high-precision Greek symbol ϱ dropped (swapped to \theta)
+    native_rho = "The adjustment cost is ϱ/2 (π_t - 1)^2."
+    bad_md = r"The adjustment cost is $\theta/2 (\pi_t - 1)^2$."
+    audit_rho = audit_page_math_against_native(bad_md, native_rho)
+    assert "rho" in audit_rho.missing_greek
+    assert any(g in HIGH_PRECISION_GREEK_FAMILIES for g in audit_rho.missing_greek)
+
+    # Grimm WP p. 11: 12 native bars collapse to 4 bars + 8 invented tildes
+    native_bars = "Trends: " + " ".join(["y¯"] * 12)
+    bad_tildes = "Trends: " + " ".join([r"\bar{y}"] * 4 + [r"\tilde{y}"] * 8)
+    audit_bars = audit_page_math_against_native(bad_tildes, native_bars)
+    assert any("partial overbar-to-tilde collapse" in s for s in audit_bars.accent_swaps)

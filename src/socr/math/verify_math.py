@@ -101,6 +101,26 @@ _NATIVE_TILDE_CHARS = ("\u02dc", "\u0303")  # ˜ (small tilde), combining tilde
 _MD_BAR_RE = re.compile(r"\\(?:bar|overline)(?![A-Za-z])|[\u00af\u0304]")
 _MD_TILDE_RE = re.compile(r"\\(?:tilde|widetilde)(?![A-Za-z])|[\u02dc\u0303]")
 
+# Distinct Greek families whose disappearance from a page is high-precision
+# (excludes Latin look-alikes such as nu/v, iota/i, kappa/k, chi/x).
+HIGH_PRECISION_GREEK_FAMILIES = frozenset(
+    {
+        "xi",
+        "rho",
+        "sigma",
+        "omega",
+        "lambda",
+        "phi",
+        "psi",
+        "theta",
+        "gamma",
+        "delta",
+        "zeta",
+        "eta",
+        "tau",
+    }
+)
+
 # Right- or left-margin standalone equation labels such as (1), (2.19), (A.99), (2a).
 _MARGIN_EQ_LABEL_RE = re.compile(r"^\(([A-Z]?\d+(?:\.\d+)?[a-z]?|[A-Z]\.\d+[a-z]?)\)$")
 _MULTI_EQ_ENV_RE = re.compile(r"\\begin\{(?:align|eqnarray|gather)\*?\}", re.IGNORECASE)
@@ -377,6 +397,11 @@ def audit_page_math_against_native(
     if native_bars >= 2 and md_bars == 0:
         accent_swaps.append(
             f"overbar collapse (native has {native_bars} bar(s), reading has 0; tildes={md_tildes})"
+        )
+    elif native_bars >= 6 and md_bars <= native_bars // 2 and md_tildes >= native_tildes + 4:
+        accent_swaps.append(
+            f"partial overbar-to-tilde collapse (native has {native_bars} bar(s), "
+            f"reading has {md_bars} bar(s) and {md_tildes} tilde(s))"
         )
     if native_tildes >= 2 and md_tildes == 0:
         accent_swaps.append(
