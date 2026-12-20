@@ -901,12 +901,13 @@ def bind(
                         )
                     )
                     continue
-                if _normalize_binding_numeric_token(
-                    native_value
-                ) == _normalize_binding_numeric_token(
-                    model_value_normalized
-                ) and _significance_star_count(native_value) == _significance_star_count(
-                    model_value
+                native_stars = _significance_star_count(native_value)
+                model_stars = _significance_star_count(model_value)
+                star_mismatch = model_stars > 0 and model_stars != native_stars
+                if (
+                    _normalize_binding_numeric_token(native_value)
+                    == _normalize_binding_numeric_token(model_value_normalized)
+                    and not star_mismatch
                 ):
                     result.matched_cells.append(
                         MatchedCell(

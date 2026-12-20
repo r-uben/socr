@@ -1007,7 +1007,7 @@
       "_word_overlap_fraction": "function:3a0c6973ad1dea816357c129b6d4d66c496482d9125e280953b90d303cea66f8",
       "_words_in_region": "function:018b1298f36b5c1a73aaa7a68199e98c80d8cd9dca33f4d9fc18246888a4d53b",
       "_wrapped_label_merge_plan": "function:a394512309533c910791d497ee12af9b3f7379d8b740909c15c7c69b9e229643",
-      "bind": "function:86f11690cd29a81d16e7ff595465a00b6db199842170e315f62ac48d5158404b",
+      "bind": "function:0be8309437e8038b64547bf415b23c1d709bbdfe623cc9ddcbb969a78c0e97c2",
       "build_column_header_paths": "function:ef8a46e4071a25dc98c4c903937d0df42e82d25a5c344fb2dc935f49b4a697fe",
       "classify_binding_evidence": "function:5acad394a2db03ebb07706b3b538f56d371e0ff41ef8dc74241320a18d6026f7",
       "model_row_is_header_tier": "function:aa34681c13c5063cc7b7e54095b307f1c3deb4055e63e31d8a85e6451c5ca27b",
