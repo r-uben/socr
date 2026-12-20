@@ -904,9 +904,19 @@ class _NativeExtractionMixin:
         lane-cooccupancy pass has no bbox and is not counted here at all.
         """
         try:
-            tables = getattr(page.find_tables(), "tables", []) or []
+            raw_tables = getattr(page.find_tables(), "tables", []) or []
         except Exception:
             return 0, []
+        # Filter out degenerate single-column (col_count <= 1) layout boxes that
+        # pymupdf_layout can emit over a booktabs table plus all body prose below
+        # it (e.g. BCGM REStud p. 24: 46x1 box spanning y=87..651). Dropping them
+        # lets born_digital fall back to booktabs_tables(), which bounds the real
+        # table cleanly and preserves the surrounding prose when a table fails.
+        tables = [
+            t
+            for t in raw_tables
+            if not (isinstance(getattr(t, "col_count", None), int) and t.col_count <= 1)
+        ]
         boxes: list[tuple[float, float, float, float]] = []
         for table in tables:
             bbox = getattr(table, "bbox", None)
