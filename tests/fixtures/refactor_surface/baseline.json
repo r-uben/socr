@@ -44,7 +44,7 @@
       "BornDigitalDetector._detect_equations": "function:3534feb9ff6d17da50920ae6e90d64cc9c1ea84b2407f97f9905fccf54597eb8",
       "BornDigitalDetector._detect_flattened_table": "classmethod:fa008143a429707f85bfd29059d80d67af5b82f22e37058b78413bee11c8a449",
       "BornDigitalDetector._detect_math_fonts": "staticmethod:315e18ac7be5f7516ea8b11c33b45574dc8bbbea1ad3d93764a91d9085c05a3e",
-      "BornDigitalDetector._detect_table_regions": "staticmethod:11863c15cb575a7e8d36c18ad84195ddb9a60f3b3d47c8a2f75e3d72addd04c8",
+      "BornDigitalDetector._detect_table_regions": "staticmethod:7a84c0d42d8187e11a2e4c7102516046e91ad67a3fd862fae0b1cbb3d53c6c1b",
       "BornDigitalDetector._detect_tables": "function:fe425ac81c7832586679b16ca555bf151caec538ecd9103454aa17165fb02ae0",
       "BornDigitalDetector._encoding_corruption_ratio": "function:35f006a86adb0e00b433808e69e9657c53b2f00b383938d04d7bda81de4e0d1b",
       "BornDigitalDetector._folio_slots": "staticmethod:1d74d6d3111dce3846f81aaf075aca3f7b1afa6cfe2442c1477767246ebc5f5e",
