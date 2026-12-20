@@ -6293,6 +6293,7 @@ class UnifiedPipeline(
         # so every terminal writer serializes the same reconciled text.
         page_texts = self._preserve_chart_regions(state, page_texts, output_dir)
         page_texts = self._restore_missing_equation_tags(state, page_texts, pre_records)
+        page_texts = self._restore_native_word_spellings(state, page_texts, pre_records)
         # #1276: every model page's placeholders are judged against the bytes that ship, the
         # crops GH-189 just linked included, resumed pages included.
         self._reconcile_model_placeholders(state, page_texts, pre_records, output_dir)
@@ -9520,6 +9521,58 @@ class UnifiedPipeline(
                         changed = True
         except Exception as exc:
             logger.debug("equation tag restoration skipped: %s", exc)
+            return page_texts
+        return updated if changed else page_texts
+
+    def _restore_native_word_spellings(
+        self,
+        state: DocumentState,
+        page_texts: list[str],
+        pre_records: list,
+    ) -> list[str]:
+        """Restore born-digital prose spellings silently edited or misspelled by a VLM."""
+        from socr.core.manifest import prior_ocr_layer_found
+        from socr.core.pdf import open_pdf
+        from socr.core.verdict import model_reading_engines
+        from socr.tables.layer_words import restore_native_word_spellings
+
+        model_engines = model_reading_engines()
+        candidates: list[int] = []
+        for rec in pre_records:
+            out = rec.output
+            pn = out.page_num
+            if pn < 1 or pn > len(page_texts):
+                continue
+            if out.table_floor_body or out.engine not in model_engines:
+                continue
+            ps = state.pages.get(pn)
+            if ps is not None and (
+                prior_ocr_layer_found(ps)
+                or getattr(ps, "prior_ocr_layer_suspect", False)
+                or getattr(ps, "prior_ocr_layer", False)
+            ):
+                continue
+            if page_texts[pn - 1].strip():
+                candidates.append(pn)
+        if not candidates or not state.handle.path.exists():
+            return page_texts
+
+        updated = list(page_texts)
+        changed = False
+        try:
+            with open_pdf(state.handle.path) as doc:
+                for pn in candidates:
+                    if pn < 1 or pn > len(doc):
+                        continue
+                    native_text = doc[pn - 1].get_text("text") or ""
+                    if not native_text:
+                        continue
+                    new_body = restore_native_word_spellings(updated[pn - 1], native_text)
+                    if new_body != updated[pn - 1]:
+                        updated[pn - 1] = new_body
+                        changed = True
+        except Exception as exc:
+            logger.debug("native word spelling restoration skipped: %s", exc)
             return page_texts
         return updated if changed else page_texts
 

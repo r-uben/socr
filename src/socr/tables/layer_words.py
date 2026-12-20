@@ -37,6 +37,7 @@ import unicodedata
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 
 #: The shortest word compared. Shorter words ("of", "the", "and", "in") occur many times
 #: on a page, so a multiset deficit in them says nothing about which sentence lost one,
@@ -513,3 +514,152 @@ def word_reference_from_page(page, *, repeated_slots, folio_slots) -> WordRefere
         sideways_blocks=sideways,
         figure_boxes=boxes,
     )
+
+
+#: Protected markdown spans whose interior must never be modified by prose spelling
+#: restoration: fenced code, display/inline math, inline code, pipe-table lines,
+#: markdown links/images, bare URLs, and socr callout banners.
+_PROTECTED_PROSE_SPAN_RE = re.compile(
+    r"```[\s\S]*?```"
+    r"|\$\$[\s\S]*?\$\$"
+    r"|(?<!\\)\$[^$\n]+?(?<!\\)\$"
+    r"|`[^`\n]+?`"
+    r"|^[ \t]*\|.*\|[ \t]*$"
+    r"|!?\[[^\]]*\]\([^)]*\)"
+    r"|https?://\S+"
+    r"|^>[ \t]*\[.*$",
+    re.MULTILINE,
+)
+_PROSE_WORD_RE = re.compile(r"\b[A-Za-z\u00C0-\u024F]{4,}\b")
+_SILENT_EDIT_MIN_NATIVE_WORDS = 20
+_SILENT_EDIT_MIN_SIMILARITY = 0.72
+_SILENT_EDIT_MAX_LEN_DELTA = 2
+_SILENT_EDIT_MAX_NEIGHBOR_GAP = 40
+
+
+@dataclass(frozen=True)
+class SilentWordEdit:
+    """A single VLM word substitution/typo-fix anchored by matching native neighbours."""
+
+    start: int
+    end: int
+    model_word: str
+    native_word: str
+    similarity: float
+
+
+def _mask_protected_prose_spans(markdown: str) -> str:
+    """Replace protected markdown spans with equal-length spaces so word offsets stay exact."""
+    return _PROTECTED_PROSE_SPAN_RE.sub(lambda m: " " * (m.end() - m.start()), markdown)
+
+
+def _is_native_layer_artifact(model_word: str, native_word: str) -> bool:
+    """Return True when *native_word* is a broken ligature, truncated accent, or glued token.
+
+    Born-digital PDF text layers frequently drop ``fi``/``fl``/``ff`` ligatures
+    (``nancial`` for ``financial``), detach accents (``Sebasti`` for ``Sebastiá``),
+    or glue a single math/index glyph onto a word (``Starti`` for ``Start``,
+    ``odrives`` for ``drives``). In those cases the VLM reading is right and must
+    not be reverted to the damaged native string.
+    """
+    ml = model_word.lower()
+    nl = native_word.lower()
+    if nl in ml:
+        return True
+    m_fold = _fold_diacritics(ml)
+    n_fold = _fold_diacritics(nl)
+    if n_fold in m_fold or n_fold == m_fold:
+        return True
+    for lig in _LIGATURES:
+        stripped = ml.replace(lig, "")
+        if nl == stripped or nl in stripped:
+            return True
+    # Native glued a 1-character math/index artifact onto the model word
+    # (e.g. ``Start`` -> ``Starti``, ``drives`` -> ``odrives``). Allow plural ``s``.
+    if len(nl) == len(ml) + 1 and (nl.startswith(ml) or nl.endswith(ml)):
+        if nl != ml + "s":
+            return True
+    return False
+
+
+def find_silent_word_edits(markdown: str, native_text: str) -> list[SilentWordEdit]:
+    """Find prose words where a VLM silently edited or misspelled a born-digital word.
+
+    Matches every alphabetic prose word (length >= 4) that is absent from *native_text*
+    against an unambiguous single native candidate flanked by the exact same
+    ``(prev_word, next_word)`` neighbours. Excludes broken PDF ligatures, detached
+    accents, and 1-char glued native artifacts so only genuine substitutions or
+    silent typo-corrections (e.g. ``Euler`` -> ``Eular``, ``homogeneous`` ->
+    ``homogenous``, ``Zakrajšek`` -> ``Zakrašjek``, ``Hakio`` -> ``Hakkio``,
+    ``Klang`` -> ``Khang``, ``unstable`` -> ``untestable``) are returned.
+    """
+    if not markdown or not native_text:
+        return []
+    # Never trust a native layer that already contains replacement chars or control bytes.
+    if "\ufffd" in native_text:
+        return []
+    nat_words = _PROSE_WORD_RE.findall(native_text)
+    if len(nat_words) < _SILENT_EDIT_MIN_NATIVE_WORDS:
+        return []
+
+    nat_lower_set = {w.lower() for w in nat_words}
+    nat_ctx: dict[tuple[str, str], set[str]] = {}
+    for idx in range(1, len(nat_words) - 1):
+        key = (nat_words[idx - 1].lower(), nat_words[idx + 1].lower())
+        nat_ctx.setdefault(key, set()).add(nat_words[idx])
+
+    masked = _mask_protected_prose_spans(markdown)
+    md_matches = list(_PROSE_WORD_RE.finditer(masked))
+    if len(md_matches) < 3:
+        return []
+
+    edits: list[SilentWordEdit] = []
+    for idx in range(1, len(md_matches) - 1):
+        cur = md_matches[idx]
+        prev_m = md_matches[idx - 1]
+        next_m = md_matches[idx + 1]
+        if (
+            cur.start() - prev_m.end() > _SILENT_EDIT_MAX_NEIGHBOR_GAP
+            or next_m.start() - cur.end() > _SILENT_EDIT_MAX_NEIGHBOR_GAP
+        ):
+            continue
+        model_word = cur.group(0)
+        wl = model_word.lower()
+        if wl in nat_lower_set:
+            continue
+        key = (prev_m.group(0).lower(), next_m.group(0).lower())
+        cands = nat_ctx.get(key)
+        if not cands or len(cands) != 1:
+            continue
+        native_word = next(iter(cands))
+        nl = native_word.lower()
+        if nl == wl:
+            continue
+        if abs(len(wl) - len(nl)) > _SILENT_EDIT_MAX_LEN_DELTA:
+            continue
+        if _is_native_layer_artifact(model_word, native_word):
+            continue
+        ratio = SequenceMatcher(None, wl, nl).ratio()
+        if ratio < _SILENT_EDIT_MIN_SIMILARITY:
+            continue
+        edits.append(
+            SilentWordEdit(
+                start=cur.start(),
+                end=cur.end(),
+                model_word=model_word,
+                native_word=native_word,
+                similarity=ratio,
+            )
+        )
+    return edits
+
+
+def restore_native_word_spellings(markdown: str, native_text: str) -> str:
+    """Restore born-digital word spellings where the VLM silently edited or misspelled them."""
+    edits = find_silent_word_edits(markdown, native_text)
+    if not edits:
+        return markdown
+    out = markdown
+    for edit in reversed(edits):
+        out = out[: edit.start] + edit.native_word + out[edit.end :]
+    return out
