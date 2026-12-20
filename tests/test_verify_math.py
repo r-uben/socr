@@ -186,3 +186,42 @@ def test_extract_and_restore_margin_equation_tags_on_real_pdf_page(tmp_path) -> 
     # Existing tag mismatch -> untouched (fail-safe)
     wrong_tag = "$$R_t = \\beta^{-1} \\tag{9.9}$$\n\n$$Y_t = C_t + I_t$$"
     assert restore_missing_equation_tags(wrong_tag, tags) == wrong_tag
+
+
+def test_extract_left_margin_and_fold_detached_and_standalone_dollar_tags(tmp_path) -> None:
+    """David v3 regressions: GK 2015 left-margin labels + detached (2), GKP standalone $...$."""
+    import fitz
+
+    from socr.math.verify_math import (
+        extract_margin_equation_tags,
+        restore_missing_equation_tags,
+    )
+
+    pdf_path = tmp_path / "left_eq_tags.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=540, height=700)
+    page.insert_text((70, 80), "Body prose establishing left margin at x0=70.", fontsize=10)
+    page.insert_text((70, 140), "(2)", fontsize=10)
+    page.insert_text((200, 140), "R_t = beta^{-1}", fontsize=10)
+    page.insert_text((70, 190), "(3)", fontsize=10)
+    page.insert_text((200, 190), "Y_t = C_t + I_t", fontsize=10)
+    page.insert_text((70, 240), "More body prose establishing left margin at x0=70.", fontsize=10)
+    doc.save(pdf_path)
+    doc.close()
+
+    with fitz.open(pdf_path) as opened:
+        tags = extract_margin_equation_tags(opened[0])
+    assert tags == ["2", "3"]
+
+    # Detached (2) before $$...$$ and bare \quad 3 inside $$...$$
+    md_detached = "(2)\n\n$$R_t = \\beta^{-1}$$\n\n$$Y_t = C_t + I_t \\quad 3$$\n"
+    res_detached = restore_missing_equation_tags(md_detached, tags)
+    assert r"$$R_t = \beta^{-1} \tag{2}$$" in res_detached
+    assert r"$$Y_t = C_t + I_t \tag{3}$$" in res_detached
+    assert "(2)\n" not in res_detached
+
+    # Standalone single-$ display paragraphs (GKP p. 8) promoted to $$... \tag{n}$$
+    md_single = "Intro.\n\n$R_t = \\beta^{-1}$\n\nNext:\n\n$Y_t = C_t + I_t$\n"
+    res_single = restore_missing_equation_tags(md_single, tags)
+    assert r"$$R_t = \beta^{-1} \tag{2}$$" in res_single
+    assert r"$$Y_t = C_t + I_t \tag{3}$$" in res_single

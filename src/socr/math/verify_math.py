@@ -101,18 +101,34 @@ _NATIVE_TILDE_CHARS = ("\u02dc", "\u0303")  # ˜ (small tilde), combining tilde
 _MD_BAR_RE = re.compile(r"\\(?:bar|overline)(?![A-Za-z])|[\u00af\u0304]")
 _MD_TILDE_RE = re.compile(r"\\(?:tilde|widetilde)(?![A-Za-z])|[\u02dc\u0303]")
 
-# Right-margin standalone equation labels such as (1), (2.19), (A.99), (2a).
+# Right- or left-margin standalone equation labels such as (1), (2.19), (A.99), (2a).
 _MARGIN_EQ_LABEL_RE = re.compile(r"^\(([A-Z]?\d+(?:\.\d+)?[a-z]?|[A-Z]\.\d+[a-z]?)\)$")
 _MULTI_EQ_ENV_RE = re.compile(r"\\begin\{(?:align|eqnarray|gather)\*?\}", re.IGNORECASE)
+_DETACHED_TAG_BEFORE_RE = re.compile(
+    r"(?m)^[ \t]*\(([A-Z]?\d+(?:\.\d+)?[a-z]?|[A-Z]\.\d+[a-z]?)\)[ \t]*\n+[ \t]*\$\$(.+?)\$\$",
+    re.DOTALL,
+)
+_DETACHED_TAG_AFTER_RE = re.compile(
+    r"(?m)\$\$(.+?)\$\$[ \t]*\n+[ \t]*\(([A-Z]?\d+(?:\.\d+)?[a-z]?|[A-Z]\.\d+[a-z]?)\)[ \t]*$",
+    re.DOTALL,
+)
+_BARE_QUAD_TAG_RE = re.compile(
+    r"\\(?:q?quad|hspace\{[^}]+\})\s*\(?([A-Z]?\d+(?:\.\d+)?[a-z]?|[A-Z]\.\d+[a-z]?)\)?\s*$"
+)
+# Display math block OR standalone single-$ display paragraph (bounded by blank lines / start / end).
+_DISPLAY_OR_STANDALONE_MATH_RE = re.compile(
+    r"\$\$(.+?)\$\$|(?<![^\n])(?:\n|\A)[ \t]*\$(?!\$)([^$\n]+(?:\n[^$\n]+)*?)\$[ \t]*(?=\n[ \t]*\n|\n?[ \t]*\Z)",
+    re.DOTALL,
+)
 
 
 def extract_margin_equation_tags(page) -> list[str]:
-    """Extract flush-right display-equation labels ``(n)`` from a PyMuPDF *page*.
+    """Extract flush-right or flush-left display-equation labels ``(n)`` from a PyMuPDF *page*.
 
     Filters out prose cross-references (e.g. ``by (2.10)``) by requiring each
-    label to sit near the page's right text margin (95th-percentile word ``x1``),
-    be the rightmost word on its line, and have a clear horizontal gap (>= 18 pt)
-    from any preceding word on the same line.
+    label to sit near the page's right margin (95th-percentile ``x1``) or left
+    margin (5th-percentile ``x0``), be the outermost word on its line, and have
+    a clear horizontal gap (>= 18 pt) from any neighbor on the same line.
     """
     try:
         words = page.get_text("words")
@@ -120,7 +136,9 @@ def extract_margin_equation_tags(page) -> list[str]:
         return []
     if not words:
         return []
+    x0s = sorted(w[0] for w in words)
     x1s = sorted(w[2] for w in words)
+    text_left = x0s[int(0.05 * (len(x0s) - 1))]
     text_right = x1s[int(0.95 * (len(x1s) - 1))]
     margin_tol = 12.0
     tags: list[tuple[float, str]] = []
@@ -129,18 +147,19 @@ def extract_margin_equation_tags(page) -> list[str]:
         if not m:
             continue
         x0, y0, x1, y1 = w[:4]
-        if x1 < text_right - margin_tol:
-            continue
         yc = 0.5 * (y0 + y1)
         same_line = [o for o in words if o is not w and abs(0.5 * (o[1] + o[3]) - yc) <= 5.0]
-        if any(o[0] > x0 for o in same_line):
-            continue
-        left_neighbors = [o for o in same_line if o[2] <= x0 + 2.0]
-        if left_neighbors:
-            gap = x0 - max(o[2] for o in left_neighbors)
-            if gap < 18.0:
+        # Flush-right margin label (e.g. REStud, AER, GKP, BCGM)
+        if x1 >= text_right - margin_tol and not any(o[0] > x0 for o in same_line):
+            left_neighbors = [o for o in same_line if o[2] <= x0 + 2.0]
+            if not left_neighbors or (x0 - max(o[2] for o in left_neighbors)) >= 18.0:
+                tags.append((y0, m.group(1)))
                 continue
-        tags.append((y0, m.group(1)))
+        # Flush-left margin label (e.g. Gertler & Kiyotaki 2015)
+        if x0 <= text_left + margin_tol and not any(o[2] < x1 for o in same_line):
+            right_neighbors = [o for o in same_line if o[0] >= x1 - 2.0]
+            if not right_neighbors or (min(o[0] for o in right_neighbors) - x1) >= 18.0:
+                tags.append((y0, m.group(1)))
     tags.sort(key=lambda t: t[0])
     return [t[1] for t in tags]
 
@@ -148,50 +167,95 @@ def extract_margin_equation_tags(page) -> list[str]:
 def restore_missing_equation_tags(markdown: str, margin_tags: Sequence[str]) -> str:
     """Deterministically re-attach dropped ``\\tag{n}`` labels to display math blocks.
 
-    Strict 1-to-1 bijection guard: only modifies *markdown* when the number of
-    ``$$...$$`` display blocks equals ``len(margin_tags)`` AND every block that
-    already carries a ``\\tag{...}`` agrees with its corresponding margin label.
-    Multi-line ``align``/``eqnarray``/``gather`` blocks containing ``\\\\`` are left
-    untouched to avoid mis-tagging multi-equation environments.
+    Applies three safe, source-verified passes:
+    1. Fold detached standalone ``(n)`` lines immediately before/after ``$$...$$``
+       into ``\\tag{n}`` when ``n`` is in *margin_tags*.
+    2. Normalize bare trailing ``\\quad n`` inside ``$$...$$`` to ``\\tag{n}``
+       when ``n`` is in *margin_tags*.
+    3. Strict 1-to-1 bijection fallback across display blocks (including
+       standalone single-``$`` display paragraphs, promoted to ``$$...$$``) when
+       block count equals ``len(margin_tags)`` and every already-tagged block
+       agrees with its corresponding margin label.
     """
     if not markdown or not margin_tags:
-        return markdown
-    blocks = list(_DISPLAY_MATH_RE.finditer(markdown))
-    if len(blocks) != len(margin_tags):
         return markdown
 
     norm_tags = [str(t).strip().removeprefix("(").removesuffix(")").strip() for t in margin_tags]
     if not all(norm_tags):
         return markdown
+    norm_set = set(norm_tags)
 
-    # Verify every already-tagged block matches its expected margin label.
+    def _fold_before(m: re.Match[str]) -> str:
+        tag, body = m.group(1), m.group(2)
+        if (
+            tag in norm_set
+            and not _HAS_TAG_RE.search(body)
+            and not (_MULTI_EQ_ENV_RE.search(body) and r"\\" in body)
+        ):
+            stripped = body.rstrip()
+            return f"$${stripped} \\tag{{{tag}}}{body[len(stripped) :]}$$"
+        return m.group(0)
+
+    def _fold_after(m: re.Match[str]) -> str:
+        body, tag = m.group(1), m.group(2)
+        if (
+            tag in norm_set
+            and not _HAS_TAG_RE.search(body)
+            and not (_MULTI_EQ_ENV_RE.search(body) and r"\\" in body)
+        ):
+            stripped = body.rstrip()
+            return f"$${stripped} \\tag{{{tag}}}{body[len(stripped) :]}$$"
+        return m.group(0)
+
+    def _fold_quad(m: re.Match[str]) -> str:
+        body = m.group(1)
+        if _HAS_TAG_RE.search(body) or (_MULTI_EQ_ENV_RE.search(body) and r"\\" in body):
+            return m.group(0)
+        qm = _BARE_QUAD_TAG_RE.search(body)
+        if qm and qm.group(1) in norm_set:
+            trimmed = body[: qm.start()].rstrip()
+            if trimmed:
+                return f"$${trimmed} \\tag{{{qm.group(1)}}}$$"
+        return m.group(0)
+
+    text = _DETACHED_TAG_BEFORE_RE.sub(_fold_before, markdown)
+    text = _DETACHED_TAG_AFTER_RE.sub(_fold_after, text)
+    text = _DISPLAY_MATH_RE.sub(_fold_quad, text)
+
+    blocks = list(_DISPLAY_OR_STANDALONE_MATH_RE.finditer(text))
+    if len(blocks) != len(norm_tags):
+        return text
+
     existing_per_block: list[bool] = []
     for blk, expected in zip(blocks, norm_tags):
-        m_tag = _HAS_TAG_RE.search(blk.group(1))
+        body = blk.group(1) if blk.group(1) is not None else blk.group(2)
+        m_tag = _HAS_TAG_RE.search(body)
         if m_tag:
             got = m_tag.group(1).strip().removeprefix("(").removesuffix(")").strip()
             if got != expected:
-                return markdown
+                return text
             existing_per_block.append(True)
         else:
             existing_per_block.append(False)
 
     if all(existing_per_block):
-        return markdown
+        return text
 
     out_parts: list[str] = []
     cursor = 0
     for blk, expected, has_tag in zip(blocks, norm_tags, existing_per_block):
-        out_parts.append(markdown[cursor : blk.start()])
-        body = blk.group(1)
+        out_parts.append(text[cursor : blk.start()])
+        is_double = blk.group(1) is not None
+        body = blk.group(1) if is_double else blk.group(2)
         if has_tag or (_MULTI_EQ_ENV_RE.search(body) and r"\\" in body):
             out_parts.append(blk.group(0))
         else:
+            prefix = "" if is_double else ("\n" if blk.group(0).startswith("\n") else "")
             stripped = body.rstrip()
             trailing = body[len(stripped) :]
-            out_parts.append(f"$${stripped} \\tag{{{expected}}}{trailing}$$")
+            out_parts.append(f"{prefix}$${stripped} \\tag{{{expected}}}{trailing}$$")
         cursor = blk.end()
-    out_parts.append(markdown[cursor:])
+    out_parts.append(text[cursor:])
     return "".join(out_parts)
 
 
