@@ -12,8 +12,8 @@ from click.testing import CliRunner
 from socr.cli import cli
 from socr.core.config import PipelineConfig
 from socr.core.providers import (
-    _GEMINI_USD_PER_M_INPUT_TOKENS,
-    _GEMINI_USD_PER_M_OUTPUT_TOKENS,
+    GEMINI_USD_PER_M_INPUT_TOKENS,
+    GEMINI_USD_PER_M_OUTPUT_TOKENS,
 )
 from socr.judge.table_rung_gemini import judge_table_gemini
 from socr.spend import summarize_spend
@@ -103,6 +103,6 @@ def test_gemini_table_judge_api_records_usage_metadata_cost(tmp_path: Path, monk
     assert result.input_tokens == 2000
     assert result.output_tokens == 200
     expected_usd = (
-        2000 * _GEMINI_USD_PER_M_INPUT_TOKENS + 200 * _GEMINI_USD_PER_M_OUTPUT_TOKENS
+        2000 * GEMINI_USD_PER_M_INPUT_TOKENS + 200 * GEMINI_USD_PER_M_OUTPUT_TOKENS
     ) / 1_000_000.0
     assert abs(result.cost_usd - expected_usd) < 1e-12

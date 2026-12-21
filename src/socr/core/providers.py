@@ -111,10 +111,23 @@ _GEMINI_MEASURED_INPUT_TOKENS = 118_042
 _GEMINI_MEASURED_OUTPUT_TOKENS = 252_503
 _GEMINI_USD_PER_M_INPUT_TOKENS = 1.50
 _GEMINI_USD_PER_M_OUTPUT_TOKENS = 7.50
+GEMINI_USD_PER_M_INPUT_TOKENS = _GEMINI_USD_PER_M_INPUT_TOKENS
+GEMINI_USD_PER_M_OUTPUT_TOKENS = _GEMINI_USD_PER_M_OUTPUT_TOKENS
 GEMINI_COST_PER_PAGE_USD = (
     _GEMINI_MEASURED_INPUT_TOKENS * _GEMINI_USD_PER_M_INPUT_TOKENS
     + _GEMINI_MEASURED_OUTPUT_TOKENS * _GEMINI_USD_PER_M_OUTPUT_TOKENS
 ) / (1_000_000 * _GEMINI_MEASURED_PAGES)
+
+
+def gemini_tokens_to_usd(input_tokens: int, output_tokens: int) -> float:
+    """Convert Gemini token counts to USD using the canonical list rates."""
+    if input_tokens <= 0 and output_tokens <= 0:
+        return 0.0
+    return (
+        input_tokens * GEMINI_USD_PER_M_INPUT_TOKENS
+        + output_tokens * GEMINI_USD_PER_M_OUTPUT_TOKENS
+    ) / 1_000_000.0
+
 
 PROFILE_GEMINI = ProviderProfile(
     engine=EngineType.GEMINI,

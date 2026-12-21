@@ -218,17 +218,9 @@ def _judge_table_gemini_api(
 
 def _gemini_tokens_to_usd(input_tokens: int, output_tokens: int) -> float:
     """Convert Gemini token counts to USD using the canonical rates in ``socr.core.providers``."""
-    from socr.core.providers import (
-        _GEMINI_USD_PER_M_INPUT_TOKENS,
-        _GEMINI_USD_PER_M_OUTPUT_TOKENS,
-    )
+    from socr.core.providers import gemini_tokens_to_usd
 
-    if input_tokens <= 0 and output_tokens <= 0:
-        return 0.0
-    return (
-        input_tokens * _GEMINI_USD_PER_M_INPUT_TOKENS
-        + output_tokens * _GEMINI_USD_PER_M_OUTPUT_TOKENS
-    ) / 1_000_000.0
+    return gemini_tokens_to_usd(input_tokens, output_tokens)
 
 
 def _run_gemini_cli(
