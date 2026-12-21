@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
+from dataclasses import replace
 
 from socr.core.providers import ProviderProfile
 from socr.core.result import PageOutput, PageStatus
@@ -177,6 +178,7 @@ class VLMPageJudge:
         render_image: Callable[[int], object],
         record_call: Callable[[dict], None] | None = None,
         native_text_for_page: Callable[[int], str] | None = None,
+        figure_only_greek_for_page: Callable[[int], frozenset[str]] | None = None,
     ) -> None:
         self._judge = judge
         self._render_image = render_image
@@ -184,6 +186,7 @@ class VLMPageJudge:
         # page's side file holds it. ``None`` keeps the judge usable standalone.
         self._record_call = record_call
         self._native_text_for_page = native_text_for_page
+        self._figure_only_greek_for_page = figure_only_greek_for_page
 
     def _record(self, page_num: int, build_record: Callable[[], dict]) -> None:
         """Hand one call record to the recorder. The record is BUILT in here, inside the same
@@ -204,6 +207,7 @@ class VLMPageJudge:
             judge_call_record,
         )
 
+        output.native_glyph_missing = ""
         if output.status != PageStatus.SUCCESS or not output.text.strip():
             return AcceptDecision(accept=False, reason="empty/error output")
         image_path = self._render_image(output.page_num)
@@ -259,6 +263,13 @@ class VLMPageJudge:
             )
 
             math_audit = audit_page_math_against_native(output.text, native_text)
+            if math_audit.missing_greek and self._figure_only_greek_for_page is not None:
+                # A chart's own labels are in the text layer but not in a transcription.
+                in_figures = self._figure_only_greek_for_page(output.page_num)
+                math_audit = replace(
+                    math_audit,
+                    missing_greek=tuple(g for g in math_audit.missing_greek if g not in in_figures),
+                )
             if (
                 math_audit.accent_swaps
                 or len(math_audit.missing_greek) >= 2
@@ -272,6 +283,8 @@ class VLMPageJudge:
                 )
                 faithful = False
                 reason = f"native math glyph mismatch: {math_audit.summary()}"
+                if len(math_audit.missing_greek) == 1 and not math_audit.accent_swaps:
+                    output.native_glyph_missing = math_audit.missing_greek[0]
         return AcceptDecision(
             accept=faithful,
             reason=reason,

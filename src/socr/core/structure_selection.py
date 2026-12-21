@@ -620,6 +620,50 @@ def d3_no_model_reading(p) -> bool:
     return not _model_attempt_ran(p) and detector_boxes_complete(p)
 
 
+def glyph_short_model_output(p) -> PageOutput | None:
+    """The refused reading to ship over a garbled native layer, or None.
+
+    A page whose every reading was refused falls back to its native text. When that text is
+    known to be garbled and a reading was refused ONLY for lacking one Greek family
+    (``native_glyph_missing``), the fallback is the worse of the two. Pages with a table
+    defect, a structure-class grid, an earlier-OCR layer or uncovered ink keep their own
+    endings, and so does a reading that authors a grid: the structural gate does not run on a
+    reading the page judge refused, so nothing has checked that grid.
+    """
+    from socr.tables.reconcile import has_authored_table_grid
+
+    if not (p.is_born_digital and p.native_text and garbled_math_suspect(p)):
+        return None
+    if (
+        p.is_structure_class()
+        or p.native_table_structure_failed
+        or getattr(p, "native_table_unverifiable", False)
+        or getattr(p, "native_table_structure_defective", False)
+        or getattr(p, "native_table_header_unattributed", False)
+        or getattr(p, "scanned_table_evidence_failed", False)
+        or getattr(p, "native_rotated_text_shredded", False)
+        or getattr(p, "prior_ocr_layer", False)
+        or getattr(p, "invisible_text_over_raster", False)
+        or p.chart_asset_render_failed
+        or text_ink_unread_suspect(p)
+        or text_coverage_unknown_suspect(p)
+        or (p.best_output is not None and p.best_output.audit_passed)
+    ):
+        return None
+    candidates = [
+        a
+        for a in p.attempts
+        if a.native_glyph_missing
+        and a.judge_accepted is False
+        and (a.text or "").strip()
+        and a.status is not PageStatus.ERROR
+        and a.failure_mode not in WITNESS_REJECT_MODES
+        and not engine_ships_native_text(a.engine or "")
+        and not has_authored_table_grid(a.text)
+    ]
+    return max(candidates, key=lambda a: (a.confidence, a.word_count), default=None)
+
+
 def garbled_math_suspect(p) -> bool:
     """#960: the native text layer garbled the page's mathematics, or the scan for that
     failed (unknown is not clean)."""

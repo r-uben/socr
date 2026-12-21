@@ -170,6 +170,9 @@ _PROVENANCE_TO_DISPOSITION: dict[SelectionProvenance, PageDisposition] = {
     SelectionProvenance.STRUCTURE_CLASS_TEXT_TABLE_FLOOR: PageDisposition(
         PageEnding.FAIL_CLOSED_MARKER, PagePrimaryReason.STRUCTURE_CLASS
     ),
+    SelectionProvenance.GLYPH_SHORT_MODEL_KEPT: PageDisposition(
+        PageEnding.MODEL_OUTPUT, PagePrimaryReason.UNACCEPTED_OUTPUT_KEPT
+    ),
     SelectionProvenance.NATIVE_FALLBACK: PageDisposition(
         PageEnding.DEMOTED_NATIVE, PagePrimaryReason.DEMOTED_NATIVE_RECOVERY_EXHAUSTION
     ),

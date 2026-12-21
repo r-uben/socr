@@ -657,6 +657,10 @@ class PageOutput:
     #: #259: how this output was refused, when socr can say. Empty means
     #: unknown -- see ``REJECTION_AMBIGUOUS_DEFERRED``, the only value written.
     rejection_class: str = ""
+    #: The one Greek family this reading lacks against the native text layer, set when that is
+    #: the ONLY reason the page judge's acceptance was overturned (``VLMPageJudge``). Such a
+    #: reading beats a native layer known to be garbled; "" means no such finding.
+    native_glyph_missing: str = ""
     #: TICKET-A1c (#641): the row-corroboration record behind a
     #: ``HEADER_BINDING_UNVERIFIED`` winner, so a consumer of the sidecar
     #: (``pages/NNN.json``'s ``winning_output``) can see the doubt without
@@ -806,6 +810,8 @@ class PageOutput:
         }
         if self.judge_accepted is not None:
             d["judge_accepted"] = self.judge_accepted
+        if self.native_glyph_missing:
+            d["native_glyph_missing"] = self.native_glyph_missing
         if self.table_corroboration is not None:
             d["table_corroboration"] = self.table_corroboration
         # #649: same omit-when-unset convention, same reason -- this field
@@ -902,6 +908,7 @@ class PageOutput:
             skip_reason=d.get("skip_reason", ""),
             judge_reason=d.get("judge_reason", ""),
             rejection_class=d.get("rejection_class", ""),
+            native_glyph_missing=d.get("native_glyph_missing", ""),
             judge_accepted=(
                 d.get("judge_accepted") if type(d.get("judge_accepted")) is bool else None
             ),

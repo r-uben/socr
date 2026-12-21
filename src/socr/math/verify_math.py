@@ -333,6 +333,11 @@ class MathGlyphAudit:
         return "; ".join(parts)
 
 
+def native_greek_family(char: str) -> str | None:
+    """The Greek family of one text-layer character, or None."""
+    return _UNICODE_GREEK_TO_FAMILY.get(char)
+
+
 def _markdown_greek_families(markdown: str) -> set[str]:
     found: set[str] = set()
     for ch in markdown:
