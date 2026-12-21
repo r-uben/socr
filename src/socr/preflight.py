@@ -35,6 +35,7 @@ tool with ``--allow-missing``, and the run records what it went without.
 
 from __future__ import annotations
 
+import shutil
 from dataclasses import dataclass
 from typing import Iterable
 
@@ -284,6 +285,8 @@ def check_maths_readers(config, pipeline) -> Check:
 
 def table_judge_routes(config) -> str:
     """Where each reader rung will go, so a run says it before any page (#1254)."""
+    from socr.judge.table_rung_gemini import gemini_api_key, gemini_api_model
+
     host, model = route_ollama(
         resolve_ollama_host(config.table_judge_rung1_host), config.table_judge_rung1_model
     )
@@ -292,7 +295,10 @@ def table_judge_routes(config) -> str:
         if host == OLLAMA_CLOUD_ENDPOINT
         else f"the ollama daemon at {safe_host_label(host)}"
     )
-    return f"rung 1: {model} via {via}; rung 2: {config.table_judge_rung2_binary} CLI"
+    rung2 = f"{config.table_judge_rung2_binary} CLI"
+    if shutil.which(config.table_judge_rung2_binary) is None and gemini_api_key() is not None:
+        rung2 = f"gemini HTTPS API ({gemini_api_model()})"
+    return f"rung 1: {model} via {via}; rung 2: {rung2}"
 
 
 def any_table_judge_reader_reachable(config) -> bool:
