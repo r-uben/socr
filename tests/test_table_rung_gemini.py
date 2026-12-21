@@ -624,3 +624,104 @@ def test_make_gemini_rung_binds_config_not_closure_over_call_site(tmp_path: Path
     argv, _, cwd = mock_run.call_args[0]
     assert argv[0] == "fast-gemini"
     assert cwd == crop.parent
+
+
+# --------------------------------------------------------------------------
+# Direct Gemini HTTPS API fallback (headless HPC / no CLI binary)
+# --------------------------------------------------------------------------
+
+
+def test_gemini_rung_reachable_falls_back_to_api_key_when_cli_missing(monkeypatch):
+    from socr.judge.table_rung_gemini import gemini_rung_reachable
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    with patch("socr.judge.table_rung_gemini.shutil.which", return_value=None):
+        assert gemini_rung_reachable("agy") is False
+        monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+        assert gemini_rung_reachable("agy") is True
+
+
+def test_judge_table_gemini_uses_https_api_when_cli_missing_and_key_set(
+    tmp_path: Path, monkeypatch
+):
+    import httpx
+
+    crop = tmp_path / "crop.png"
+    crop.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+    config = _config()
+    monkeypatch.setenv("GEMINI_API_KEY", "secret-key-123")
+    monkeypatch.setenv("SOCR_GEMINI_TABLE_JUDGE_MODEL", "gemini-3.8-flash")
+
+    fake_resp = httpx.Response(
+        200,
+        json={"candidates": [{"content": {"parts": [{"text": PASS_STDOUT}]}}]},
+    )
+
+    with (
+        patch(
+            "socr.judge.table_rung_gemini._run_gemini_cli",
+            side_effect=FileNotFoundError("agy not found"),
+        ),
+        patch(
+            "socr.judge.table_rung_gemini._post_gemini_api",
+            return_value=fake_resp,
+        ) as mock_post,
+    ):
+        result = judge_table_gemini(crop, "| a |\n|---|\n| 1 |", None, config)
+
+    assert result.ok is True
+    assert result.verdict is not None and result.verdict.passed is True
+    called_url = mock_post.call_args.args[0]
+    assert "gemini-3.8-flash:generateContent" in called_url
+    assert "secret-key-123" not in called_url
+    assert mock_post.call_args.kwargs["api_key"] == "secret-key-123"
+
+
+def test_judge_table_gemini_https_api_handles_http_errors_and_timeouts(tmp_path: Path, monkeypatch):
+    import httpx
+
+    crop = tmp_path / "crop.png"
+    crop.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+    config = _config()
+    monkeypatch.setenv("GEMINI_API_KEY", "secret-key-123")
+
+    with (
+        patch(
+            "socr.judge.table_rung_gemini._run_gemini_cli",
+            side_effect=FileNotFoundError("agy not found"),
+        ),
+        patch(
+            "socr.judge.table_rung_gemini._post_gemini_api",
+            return_value=httpx.Response(429, text="quota exceeded"),
+        ),
+    ):
+        r429 = judge_table_gemini(crop, "md", None, config)
+    assert r429.ok is False
+    assert r429.unavailable is True
+    assert r429.refusal is True
+
+    with (
+        patch(
+            "socr.judge.table_rung_gemini._run_gemini_cli",
+            side_effect=FileNotFoundError("agy not found"),
+        ),
+        patch(
+            "socr.judge.table_rung_gemini._post_gemini_api",
+            side_effect=httpx.ReadTimeout("timed out"),
+        ),
+    ):
+        rt = judge_table_gemini(crop, "md", None, config)
+    assert rt.ok is False
+    assert rt.unavailable is True
+
+
+def test_table_judge_routes_reports_gemini_https_api_when_cli_missing(monkeypatch):
+    from socr.preflight import table_judge_routes
+
+    config = _config()
+    monkeypatch.setenv("GEMINI_API_KEY", "secret-key-123")
+    monkeypatch.setenv("SOCR_GEMINI_TABLE_JUDGE_MODEL", "gemini-3.8-flash")
+    with patch("socr.preflight.shutil.which", return_value=None):
+        route = table_judge_routes(config)
+    assert "gemini HTTPS API (gemini-3.8-flash)" in route

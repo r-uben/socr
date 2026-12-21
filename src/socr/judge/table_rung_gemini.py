@@ -54,11 +54,15 @@ this.
 
 from __future__ import annotations
 
+import base64
 import logging
+import os
 import shutil
 import subprocess
 import time
 from pathlib import Path
+
+import httpx
 
 from socr.core.config import PipelineConfig
 from socr.judge.table_prompt import build_table_judge_prompt
@@ -80,6 +84,126 @@ logger = logging.getLogger(__name__)
 #: Bytes of stderr kept in the error message on a non-zero exit — enough for
 #: a human to see the cause in the audit trail without unbounded growth.
 _STDERR_ERROR_CHARS = 500
+
+#: Direct Gemini HTTPS API fallback when the headless CLI binary (`agy`) is
+#: absent (e.g. on Linux HPC compute nodes) and `GEMINI_API_KEY` is configured.
+_GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+_DEFAULT_GEMINI_API_MODEL = "gemini-3.8-flash"
+_GEMINI_API_MODEL_ENV = "SOCR_GEMINI_TABLE_JUDGE_MODEL"
+
+
+def gemini_api_key() -> str | None:
+    """Return a configured Gemini API key from the environment, or None."""
+    for var in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        val = (os.environ.get(var) or "").strip()
+        if val:
+            return val
+    return None
+
+
+def gemini_api_model() -> str:
+    """Return the model ID for the direct Gemini HTTPS table-judge fallback."""
+    return (os.environ.get(_GEMINI_API_MODEL_ENV) or "").strip() or _DEFAULT_GEMINI_API_MODEL
+
+
+def _post_gemini_api(
+    url: str,
+    *,
+    api_key: str,
+    payload: dict,
+    timeout_sec: float,
+) -> httpx.Response:
+    """Module-local HTTP seam so tests can exercise the HTTPS fallback offline."""
+    return httpx.post(
+        url,
+        headers={
+            "x-goog-api-key": api_key,
+            "Content-Type": "application/json",
+        },
+        json=payload,
+        timeout=timeout_sec,
+    )
+
+
+def _judge_table_gemini_api(
+    crop_path: Path,
+    prompt: str,
+    api_key: str,
+    timeout_sec: float,
+    start: float,
+) -> RungResult:
+    """Call Gemini generateContent over HTTPS with the crop PNG inline."""
+    model = gemini_api_model()
+    url = f"{_GEMINI_API_BASE}/{model}:generateContent"
+    try:
+        b64_png = base64.b64encode(crop_path.read_bytes()).decode("ascii")
+    except OSError as exc:
+        return RungResult(
+            rung=RUNG_ID,
+            ok=False,
+            latency_sec=time.monotonic() - start,
+            error=f"gemini API rung failed to read crop {crop_path}: {exc}",
+            unavailable=False,
+        )
+
+    payload = {
+        "contents": [
+            {
+                "parts": [
+                    {"inline_data": {"mime_type": "image/png", "data": b64_png}},
+                    {"text": prompt},
+                ]
+            }
+        ],
+        "generationConfig": {"temperature": 0.0},
+    }
+    try:
+        resp = _post_gemini_api(url, api_key=api_key, payload=payload, timeout_sec=timeout_sec)
+    except httpx.TimeoutException:
+        return RungResult(
+            rung=RUNG_ID,
+            ok=False,
+            latency_sec=time.monotonic() - start,
+            error=f"gemini API rung ({model}) timed out after {timeout_sec}s",
+            unavailable=True,
+        )
+    except httpx.HTTPError as exc:
+        return RungResult(
+            rung=RUNG_ID,
+            ok=False,
+            latency_sec=time.monotonic() - start,
+            error=f"gemini API rung ({model}) transport error: {exc}",
+            unavailable=True,
+        )
+
+    latency_sec = time.monotonic() - start
+    if resp.status_code != 200:
+        body_tail = (resp.text or "")[:_STDERR_ERROR_CHARS]
+        refusal = resp.status_code in (401, 403, 429) or output_reads_as_refusal(body_tail, "")
+        unavailable = resp.status_code >= 500 or refusal
+        return RungResult(
+            rung=RUNG_ID,
+            ok=False,
+            latency_sec=latency_sec,
+            error=f"gemini API rung ({model}) HTTP {resp.status_code}: {body_tail}",
+            unavailable=unavailable,
+            refusal=refusal,
+        )
+
+    try:
+        data = resp.json()
+        parts = data["candidates"][0]["content"]["parts"]
+        text = "".join(p.get("text", "") for p in parts if isinstance(p, dict))
+    except (ValueError, KeyError, IndexError, TypeError) as exc:
+        return RungResult(
+            rung=RUNG_ID,
+            ok=False,
+            latency_sec=latency_sec,
+            error=f"gemini API rung ({model}) malformed response: {exc}",
+            unavailable=False,
+        )
+
+    return rung_result_from_output(RUNG_ID, text, latency_sec)
 
 
 def _run_gemini_cli(
@@ -129,13 +253,15 @@ def gemini_rung_reachable(binary: str, timeout: float = _HEALTH_TIMEOUT_SEC) -> 
     latch is for; what this closes is the CLI that will never work at all.
     """
     if shutil.which(binary) is None:
-        return False
+        return gemini_api_key() is not None
     try:
         completed = _run_health_check([binary, *_HEALTH_ARGV_TAIL], timeout)
     except (OSError, subprocess.SubprocessError) as exc:
         logger.debug("table judge rung 2 health check for %r failed: %s", binary, exc)
-        return False
-    return completed.returncode == 0
+        return gemini_api_key() is not None
+    if completed.returncode == 0:
+        return True
+    return gemini_api_key() is not None
 
 
 def _run_health_check(argv: list[str], timeout_sec: float) -> subprocess.CompletedProcess[str]:
@@ -208,6 +334,9 @@ def judge_table_gemini(
     try:
         completed = _run_gemini_cli(argv, timeout_sec, crop_path.parent)
     except FileNotFoundError as exc:
+        api_key = gemini_api_key()
+        if api_key is not None:
+            return _judge_table_gemini_api(crop_path, prompt, api_key, timeout_sec, start)
         return RungResult(
             rung=RUNG_ID,
             ok=False,
