@@ -191,6 +191,7 @@ from socr.core.structure_selection import (
     figure_words_unread_suspect,
     flagged_model_page_output,
     garbled_math_suspect,
+    glyph_short_model_output,
     unrecovered_corrupt_math_suspect,
     kept_table_flag_note,
     kept_table_grid_defect,
@@ -2364,6 +2365,22 @@ def _select_page_output_tagged(
                     else SelectionProvenance.STRUCTURE_CLASS_TEXT_TABLE_FLOOR
                 )
             )
+
+        # A reading short of one Greek family beats a native layer known to be garbled.
+        # Status and mark only, like the flagged model above: ``audit_passed`` stays False,
+        # so the resume ledger still re-reads the page.
+        glyph_short = glyph_short_model_output(p)
+        if glyph_short is not None:
+            return replace(
+                glyph_short,
+                status=PageStatus.WARNING,
+                audit_passed=False,
+                failure_mode=(
+                    FailureMode.AUDIT_FAILED
+                    if glyph_short.failure_mode is FailureMode.NONE
+                    else glyph_short.failure_mode
+                ),
+            ), SelectionProvenance.GLYPH_SHORT_MODEL_KEPT
 
         # An enhancement page (native layer known deficient) whose recovery was
         # tried and never passed ships native text

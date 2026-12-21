@@ -81,7 +81,8 @@ def test_cascade_is_loop_free_so_exactly_one_ending_runs() -> None:
     # restored body would duplicate them on every resume.
     # #1156 Part A: +1 -- the earlier-OCR-layer floor is a new ending of the cascade.
     # #1156 Part B: +1 -- the masked-layer ending ships different bytes from both floors.
-    assert len(_returns(fn)) == 21
+    # Glyph-short reading: +1 -- a model reading short of one Greek letter ships its own bytes.
+    assert len(_returns(fn)) == 22
 
 
 def test_every_ending_carries_a_tag() -> None:
@@ -100,9 +101,10 @@ def test_tags_and_endings_are_in_bijection() -> None:
     """
     used = [n for r in _returns(_cascade()) for n in _tag_names(r)]
     # #1156 Part B: +1, ``PRIOR_OCR_LAYER_MASKED``.
-    assert len(used) == len(set(used)) == 25, "two endings share a tag or tag count != 25"
+    # Glyph-short reading: +1, ``GLYPH_SHORT_MODEL_KEPT``.
+    assert len(used) == len(set(used)) == 26, "two endings share a tag or tag count != 26"
     assert set(used) == {k.name for k in SelectionProvenance}
-    assert len({k.value for k in SelectionProvenance}) == len(list(SelectionProvenance)) == 25
+    assert len({k.value for k in SelectionProvenance}) == len(list(SelectionProvenance)) == 26
 
 
 def test_tag_order_matches_enum_declaration_order() -> None:
@@ -205,9 +207,9 @@ def test_provenance_to_disposition_pins_allowed_equivalence_groups() -> None:
         by_disposition[d].add(member)
         by_reason[d.primary_reason].add(member)
 
-    # 1. Total count of mapped provenance members must be exactly 25 (#1156 Part A: +1,
-    #    Part B: +1).
-    assert len(list(SelectionProvenance)) == 25
+    # 1. Total count of mapped provenance members must be exactly 26 (#1156 Part A: +1,
+    #    Part B: +1, glyph-short reading: +1, joining the unaccepted-output group).
+    assert len(list(SelectionProvenance)) == 26
 
     # 2. Check full disposition equivalence groups (exactly 15 distinct disposition pairs)
     #    #713's two new members join EXISTING groups rather than making new ones:
@@ -240,6 +242,7 @@ def test_provenance_to_disposition_pins_allowed_equivalence_groups() -> None:
         PageDisposition(PageEnding.MODEL_OUTPUT, PagePrimaryReason.UNACCEPTED_OUTPUT_KEPT): {
             SelectionProvenance.BEST_OUTPUT_UNVERIFIED,
             SelectionProvenance.BEST_ATTEMPT_FLAGGED,
+            SelectionProvenance.GLYPH_SHORT_MODEL_KEPT,
         },
         # #1004: the untrusted-judge-timeout native ending joins the native fallback group.
         PageDisposition(
@@ -277,6 +280,7 @@ def test_provenance_to_disposition_pins_allowed_equivalence_groups() -> None:
         PagePrimaryReason.UNACCEPTED_OUTPUT_KEPT: {
             SelectionProvenance.BEST_OUTPUT_UNVERIFIED,
             SelectionProvenance.BEST_ATTEMPT_FLAGGED,
+            SelectionProvenance.GLYPH_SHORT_MODEL_KEPT,
         },
         PagePrimaryReason.DEMOTED_NATIVE_RECOVERY_EXHAUSTION: {
             SelectionProvenance.NATIVE_FALLBACK,

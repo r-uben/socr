@@ -50,6 +50,7 @@ from socr.core.manifest import (
     PageDisposition as PageDisposition,
     PageEnding as PageEnding,
     PagePrimaryReason as PagePrimaryReason,
+    SelectionProvenance,
     figure_words_unread_suspect,
     engine_ships_native_text,
     garbled_math_suspect,
@@ -5960,6 +5961,19 @@ class UnifiedPipeline(
 
     _record_page_judge_call = staticmethod(_timeout_judge._record_page_judge_call)
 
+    @staticmethod
+    def _figure_only_greek(state: DocumentState, page_num: int) -> frozenset[str]:
+        """Greek families the page prints only in its figures; empty on any failure."""
+        from socr.core.pdf import open_pdf
+        from socr.math.figure_greek import figure_only_greek_families
+
+        try:
+            with open_pdf(state.handle.path) as doc:
+                return figure_only_greek_families(doc[page_num - 1])
+        except Exception as exc:
+            logger.warning("figure Greek scan could not read p%s: %s", page_num, exc)
+            return frozenset()
+
     def _build_page_judge(self, state: DocumentState):
         """Select the page judge: VLM if requested+available, else heuristics.
 
@@ -6012,6 +6026,7 @@ class UnifiedPipeline(
                         native_text_for_page=lambda n: (
                             (state.pages[n].native_text or "") if n in state.pages else ""
                         ),
+                        figure_only_greek_for_page=lambda n: self._figure_only_greek(state, n),
                     )
                     judge_identity = resolved_model
                     # #987: breaker target + leaf. An Ollama judge is probed with a
@@ -6744,6 +6759,14 @@ class UnifiedPipeline(
         native_fallback_pages = [
             n for n in native_fallback_pages if n not in judge_timeout_native_pages
         ]
+        # The model's reading ships on these, short of one Greek family; native did not.
+        glyph_short_pages = [
+            r.output.page_num
+            for r in pre_records
+            if r.selection_provenance is SelectionProvenance.GLYPH_SHORT_MODEL_KEPT
+            and r.output.page_num not in failed_pages
+        ]
+        native_fallback_pages = [n for n in native_fallback_pages if n not in glyph_short_pages]
 
         # #913: a page whose native text layer reads a minus as the digit "2" (or whose
         # scan failed) but whose NATIVE text is what ships anyway, with no OCR attempt
@@ -7150,6 +7173,7 @@ class UnifiedPipeline(
         # cannot report a clean SUCCESS. AUDIT_FAILED, not ERROR: the page
         # ships the better of the two readings, nothing was lost.
         pages_ok = pages_ok and not flagged_model_pages
+        pages_ok = pages_ok and not glyph_short_pages
         # S1: the general structure-class case (C2). Same reasoning as #259 --
         # the page ships the kept model reading over native, so it is not a
         # page failure, but the document cannot report a clean SUCCESS either.
@@ -7478,6 +7502,7 @@ class UnifiedPipeline(
         if (
             failed_pages
             or native_fallback_pages
+            or glyph_short_pages
             or judge_timeout_native_pages
             or d3_floor_pages
             or native_only_distrust_pages
@@ -7572,6 +7597,20 @@ class UnifiedPipeline(
                         kind="native_fallback",
                         engine="native",
                         detail=NATIVE_FALLBACK_EVENT_DETAIL,
+                    )
+                )
+            for r in pre_records:
+                if r.output.page_num not in glyph_short_pages:
+                    continue
+                state.events.append(
+                    AuditEvent(
+                        page_num=r.output.page_num,
+                        kind="glyph_short_model_kept",
+                        engine=r.output.engine or "",
+                        detail="no reading was accepted; this one lacks only the Greek letter "
+                        f"{r.output.native_glyph_missing} against the page's text layer, and "
+                        "that layer is garbled, so the reading shipped WARNING instead",
+                        data={"missing_greek": r.output.native_glyph_missing},
                     )
                 )
             for n in judge_timeout_native_pages:
@@ -8166,6 +8205,12 @@ class UnifiedPipeline(
                     console.print(
                         f"  [yellow]{len(native_fallback_pages)} structured/enhancement page(s) "
                         f"fell back to native text: {native_fallback_pages}[/yellow]"
+                    )
+                if glyph_short_pages:
+                    console.print(
+                        f"  [yellow]{len(glyph_short_pages)} page(s) shipped a model reading "
+                        "short of one Greek letter (the native text is garbled): "
+                        f"{glyph_short_pages}[/yellow]"
                     )
                 if judge_timeout_native_pages:
                     console.print(
