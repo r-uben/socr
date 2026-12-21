@@ -372,6 +372,10 @@ class RungResult:
     #: per-run circuit breaker for this rung, so one refusal does not get
     #: re-paid by every remaining table in the run.
     refusal: bool = False
+    #: Token usage & USD spend reported by direct HTTPS API rungs (0 for free/CLI rungs).
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd: float = 0.0
 
 
 # --------------------------------------------------------------------------
