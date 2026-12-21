@@ -607,7 +607,7 @@
       "UnifiedPipeline._apply_native_cell_check_demotion": "function:3d6c0c7bcce4a464880ae0cfd09037c1ba50f1daea66a74f032cfedb051f5155",
       "UnifiedPipeline._apply_native_table_first": "function:5bebe702ddf59ef4ab06fd5da0787c179b93d3f4e5c1a8e9b05748b339d62181",
       "UnifiedPipeline._apply_presence_decision": "function:929aa9625c9483b8bd29230fd58b3fb536c7966a78865fdc85c02b0493382629",
-      "UnifiedPipeline._apply_row_binding_policy": "function:a63ad66da48898abe1b6506620422fbf3be98525068eece3c7eae561dabe1bb0",
+      "UnifiedPipeline._apply_row_binding_policy": "function:8c6c5f8e3100a13fef7bc4f0a821d5751ce90f8f4e2793a9d1d507e20f304e07",
       "UnifiedPipeline._apply_scanned_table_floor": "function:5e4fb5af351cd0496aa719d2e9874e70cabfa39ada03ff524e268ba16cffe49a",
       "UnifiedPipeline._apply_text_coverage": "function:1a5f5ff29a6d18d1b42e142fd11f97608709ac57ee70f0afa0d04c34da0acd8d",
       "UnifiedPipeline._assessment_for_page": "function:9b7ba090ddbf9fd1601058fc254526e83a2fc4d443a29b8e5af96e4540f7faf8",

@@ -558,7 +558,8 @@ class TableGateLaneMixin:
             bo.status = PageStatus.WARNING
         if not bo.failure_mode:
             bo.failure_mode = FailureMode.TABLE_UNVERIFIED
-        ps.unchecked_table_kind = "unverified"
+        if ps.unchecked_table_kind != "disputed":  # the stronger mark stays
+            ps.unchecked_table_kind = "unverified"
 
     def _row_binding_applies(self, ps: PageState, out: PageOutput | None, page=None) -> bool:
         """``tables.row_binding_check.layer_can_judge_tables`` under this run's config: the ONE

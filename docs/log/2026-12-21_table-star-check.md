@@ -18,7 +18,7 @@ check covers that pattern.
 **Measured.**
 
 - 14-paper run (`out-v4`, Greenwood still running): Greenwood p. 10 (1 value) and p. 33 (3 values),
-  no other table flagged. Older runs of the same papers add p. 17 (`9.5`) and p. 39 (`-1.3`).
+  then p. 39 (`-1.3`, 1 value) as the run went on; no other table. An older run adds p. 17 (`9.5`).
 - Papers library (saved Markdown of other OCR runs, not socr v4): 131 papers, 14,447 table numbers,
   4,319 with stars, 89 tables flagged. 85 crops of an earlier pass (87 flags) were looked at, one
   value per table. This found three causes of false alarms, now fixed: stars in their own column,
@@ -29,3 +29,7 @@ check covers that pattern.
 **Limits.** Silent when the layer prints no star in the table (Greenwood pp. 23 and 24 are pictures),
 when the reading holds more copies of a value than the page, and when an unstarred copy of the same
 value is printed in the same box. It marks; it does not correct the cell.
+
+**Review fixes.** The row-binding policy no longer replaces a page's "disputed" state with
+"unverified". Faux-bold words painted twice count once. Detached stars set above the number's own
+box do not attach: 1 of 2,621 detached star words in the library, so nothing was added for it.

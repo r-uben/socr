@@ -90,11 +90,11 @@ def layer_numbers(
     Stars printed as their own word belong to the number just left of them on the same line,
     however wide the gap (some tables give stars a column).  They are attached before the region
     is applied: a detected box can end between a number and its stars."""
-    from socr.tables.row_binding_check import _in_region
+    from socr.tables.row_binding_check import _dedupe_overprint, _in_region
 
     entries: list[list] = []  # [word, value or None, stars]
     lone: list[tuple] = []
-    for w in words:
+    for w in _dedupe_overprint(words):
         text = str(w[4]).translate(_STAR_GLYPHS).strip()
         if _LONE_STARS.fullmatch(text):
             lone.append((w, len(text)))

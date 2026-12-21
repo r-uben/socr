@@ -255,3 +255,29 @@ def test_a_disputed_table_shows_its_star_errors_beside_the_dispute():
 
     assert MARK in marked({"table_index": 0, "stars": stars})
     assert MARK not in marked({"table_index": 0})
+
+
+def test_overprinted_words_count_once():
+    """Faux bold paints a word twice in place; both copies of the stars joined one number."""
+    words = [_w(10, 30, "5.3"), _w(10, 30, "5.3"), _w(31, 39, "**"), _w(31.2, 39.2, "**")]
+    assert layer_numbers(words) == [("5.3", 2)]
+
+
+def test_wrong_stars_do_not_weaken_a_dispute(tmp_path, monkeypatch):
+    """Through the real check: a disputed page keeps its stronger mark and gains the star mark."""
+    from socr.core.finalization import _apply_unverified_table_mark
+    from socr.core.marks import DISPUTED_TABLE_MARK_RE
+
+    pipeline, state, bo, _rung = _run_ladder_accept(tmp_path)
+    ps = state.pages[1]
+    ps.unchecked_table_kind, ps.unchecked_table_values = "disputed", "5.3"
+    stars = tuple(star_mismatches([("5.3", 3)], [("5.3", 2)]))
+    monkeypatch.setattr(pipeline, "_row_binding_applies", lambda ps, out, page=None: page is None)
+    monkeypatch.setattr(
+        "socr.tables.row_binding_check.check_page_stars_only",
+        lambda *a, **k: [RowBindingResult(TableOutcome.UNVERIFIABLE, (), stars)],
+    )
+    assert pipeline._run_row_binding_check(state, 1, ps, bo, bo)
+    assert ps.unchecked_table_kind == "disputed"
+    text = _apply_unverified_table_mark(bo, ps).text
+    assert DISPUTED_TABLE_MARK_RE.search(text) and "significance stars" in text
