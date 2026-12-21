@@ -192,6 +192,12 @@ def _judge_table_gemini_api(
 
     try:
         data = resp.json()
+        usage = data.get("usageMetadata") if isinstance(data, dict) else None
+        in_tok = int((usage or {}).get("promptTokenCount") or 0)
+        out_tok = int((usage or {}).get("candidatesTokenCount") or 0) + int(
+            (usage or {}).get("thoughtsTokenCount") or 0
+        )
+        cost_usd = _gemini_tokens_to_usd(in_tok, out_tok)
         parts = data["candidates"][0]["content"]["parts"]
         text = "".join(p.get("text", "") for p in parts if isinstance(p, dict))
     except (ValueError, KeyError, IndexError, TypeError) as exc:
@@ -203,7 +209,26 @@ def _judge_table_gemini_api(
             unavailable=False,
         )
 
-    return rung_result_from_output(RUNG_ID, text, latency_sec)
+    res = rung_result_from_output(RUNG_ID, text, latency_sec)
+    res.input_tokens = in_tok
+    res.output_tokens = out_tok
+    res.cost_usd = cost_usd
+    return res
+
+
+def _gemini_tokens_to_usd(input_tokens: int, output_tokens: int) -> float:
+    """Convert Gemini token counts to USD using the canonical rates in ``socr.core.providers``."""
+    from socr.core.providers import (
+        _GEMINI_USD_PER_M_INPUT_TOKENS,
+        _GEMINI_USD_PER_M_OUTPUT_TOKENS,
+    )
+
+    if input_tokens <= 0 and output_tokens <= 0:
+        return 0.0
+    return (
+        input_tokens * _GEMINI_USD_PER_M_INPUT_TOKENS
+        + output_tokens * _GEMINI_USD_PER_M_OUTPUT_TOKENS
+    ) / 1_000_000.0
 
 
 def _run_gemini_cli(

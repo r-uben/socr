@@ -1075,6 +1075,54 @@ def _print_results_summary(results) -> None:
         console.print(paper_table)
 
 
+@cli.command("spend")
+@click.argument("path", type=click.Path(exists=True, path_type=Path))
+@click.option("--top", default=10, show_default=True, help="Show top N documents by spend.")
+@click.option("--json", "as_json", is_flag=True, help="Output machine-readable JSON.")
+def spend_cmd(path: Path, top: int, as_json: bool) -> None:
+    """Summarize recorded API spend across a socr output directory or batch tree."""
+    import json as _json
+
+    from rich.table import Table
+
+    from socr.spend import summarize_spend
+
+    summary = summarize_spend(path)
+    if as_json:
+        click.echo(_json.dumps(summary.to_dict(top=top), indent=2))
+        return
+
+    console.print(
+        f"[bold]socr spend[/bold] ({summary.root}): "
+        f"[green]${summary.total_cost_usd:.4f}[/green] across "
+        f"{summary.total_docs} doc(s), {summary.total_pages} page(s) "
+        f"({summary.paid_docs} paid doc(s), {summary.paid_pages} paid page(s))"
+    )
+    if summary.unknown_cost_pages:
+        console.print(
+            f"  [yellow]Warning:[/yellow] {summary.unknown_cost_pages} page(s) had unmetered/unknown cost."
+        )
+
+    if summary.by_provider:
+        ptable = Table(title="Spend by Provider")
+        ptable.add_column("Provider", style="cyan")
+        ptable.add_column("USD", justify="right", style="green")
+        for prov, usd in sorted(summary.by_provider.items(), key=lambda kv: -kv[1]):
+            ptable.add_row(prov, f"${usd:.4f}")
+        console.print(ptable)
+
+    paid = [d for d in summary.docs if d.cost_usd > 0.0]
+    if paid and top > 0:
+        dtable = Table(title=f"Top {min(top, len(paid))} Documents by Spend")
+        dtable.add_column("Document", style="cyan")
+        dtable.add_column("Pages", justify="right")
+        dtable.add_column("Paid pp", justify="right")
+        dtable.add_column("USD", justify="right", style="green")
+        for d in sorted(paid, key=lambda x: (-x.cost_usd, x.name))[:top]:
+            dtable.add_row(d.name, str(d.pages), str(d.paid_pages), f"${d.cost_usd:.4f}")
+        console.print(dtable)
+
+
 def main() -> None:
     """Entry point."""
     cli()

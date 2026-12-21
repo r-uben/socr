@@ -25,7 +25,8 @@
       "preflight_cmd": "function:824bf53363128d62f3202bba5eb84069d436fcac892345275b41f9e377f235d0",
       "process": "function:1ddab823ead997d733dcba1413b2f6bb4d2044e56fad7cad4b3b4be2a6efe1d1",
       "replay": "function:87968715319d1694da6cd037c111e0964329c548095e0a89d782dee76e007832",
-      "review": "function:5ee9cb1d1e68faabde5c4b180ea24b93ab50c3e599bd639d3e34b9d7095aa8c8"
+      "review": "function:5ee9cb1d1e68faabde5c4b180ea24b93ab50c3e599bd639d3e34b9d7095aa8c8",
+      "spend_cmd": "function:9d3eab0f19a56448c605d93f762508d54304c273d9a5b3497d551ca2ca3e0759"
     },
     "src/socr/core/born_digital.py": {
       "BornDigitalDetector.__init__": "function:9c69c9f6646134dc7894619eda43ffac1fc7cb81192ba1bdfcb8681c72c8f6a8",
@@ -825,7 +826,7 @@
       "UnifiedPipeline._run_fingerprint": "function:939b5f028a5f80e7efcc5c1edba4528c46c840d0641d32f22b2af08de8818251",
       "UnifiedPipeline._run_native_cell_binding_check": "function:950ea7203580172fd97c2c245131909d4ef9e3891a546adcf53c276d0399cb8f",
       "UnifiedPipeline._run_row_binding_check": "function:d8b28708ce1441e115a51435d4476a473e9a7794f3a52fc84e27c87b3bfb8696",
-      "UnifiedPipeline._run_table_judge_gate": "function:60b73247243ec88188751e5abfeeec3a43281c851c94d73e5aed04f4987367bd",
+      "UnifiedPipeline._run_table_judge_gate": "function:93005a3daae26be266dacbb96e894a6ba7d72df23e97f74354e6413455ec194a",
       "UnifiedPipeline._sanitize_agentic_page_image_refs": "function:8d28546437b37314299731cd92eb3136dc09500ae6f283e757b2b6f39fd9a6b8",
       "UnifiedPipeline._save_markdown": "function:7dbc6154dec25363398c0f97621a3af527ada030f5518ada634ad0754f5773a8",
       "UnifiedPipeline._scanned_figure_note": "staticmethod:2f2fd0c5a5005312a16d3c4d808c2727db122fc395813969cef05ba01f351aad",

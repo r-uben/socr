@@ -1225,6 +1225,14 @@ class TableGateLaneMixin:
                             )
                         executed_rungs_by_table[witness.table_id] = list(live_rungs)
                         self._record_table_rung_refusals(live_rungs, ladder_result)
+                        judge_cost = sum(
+                            getattr(rr, "cost_usd", 0.0) or 0.0
+                            for rr in (ladder_result.rung_results or [])
+                        )
+                        if judge_cost > 0.0:
+                            self._add_page_cost(state.pages.get(page_num), judge_cost)
+                            if state.total_cost is not None:
+                                state.total_cost += judge_cost
                         # P1 (owner rulings Q1/Q2): the two soft terminals are
                         # not settled by the ladder. Run the ruled guard chain
                         # HERE, inside the witness context manager, because the
