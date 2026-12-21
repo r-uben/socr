@@ -66,6 +66,28 @@ def row_binding_unverifiable_table_mark(table_number: int) -> str:
     )
 
 
+def star_mismatch_phrase(stars: list[dict]) -> str:
+    """What the page's text layer prints for each value whose significance stars differ.  Counts,
+    not ``*`` characters: a Markdown viewer would read those as emphasis."""
+
+    def side(value: str, counts: list[int]) -> str:
+        return f"{value} with {'/'.join(str(c) for c in counts)} star(s)"
+
+    return "significance stars differ from the page's text layer: " + "; ".join(
+        f"{side(m['value'], m['shipped_stars'])}, printed {side(m['printed'], m['printed_stars'])}"
+        for m in stars
+    )
+
+
+def star_mismatch_table_mark(table_number: int, stars: list[dict]) -> str:
+    """The unverified mark of a table whose stars the text layer contradicts; it names them.
+    Still matches ``UNVERIFIED_TABLE_MARK_RE``."""
+    return (
+        f"> [table unverified: table {table_number}, {star_mismatch_phrase(stars)}; "
+        "verify it against the page image before citing]"
+    )
+
+
 #: #1048 (owner ruling 2026-10-12): the stronger mark for a scanned table whose numbers or
 #: labels a second reading disputes.
 DISPUTED_TABLE_MARK_RE = re.compile(r"^> \[table disputed: ", re.MULTILINE)

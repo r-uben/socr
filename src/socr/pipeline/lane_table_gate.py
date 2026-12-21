@@ -779,10 +779,12 @@ class TableGateLaneMixin:
         if not self._row_binding_applies(ps, out):
             return False
         from socr.core.audit_log import AuditEvent
+        from socr.core.marks import star_mismatch_phrase
         from socr.tables.reconcile import find_table_blocks
         from socr.tables.row_binding_check import (
             TableOutcome,
             check_page_row_binding,
+            check_page_stars_only,
             effective_outcome,
             row_evidence_dicts,
             table_payload,
@@ -834,7 +836,9 @@ class TableGateLaneMixin:
             block_lines = _out_lines[_b.start : _b.end + 1]
             return reps if self._repairs_ship(reps, out, block_lines) else None
 
-        def _record(table_index: int, outcome: str, rows: list[dict], error: str = "") -> bool:
+        def _record(
+            table_index: int, outcome: str, rows: list[dict], error: str = "", stars: tuple = ()
+        ) -> bool:
             table_id = f"p{page_num}-t{table_index}"
             payload = table_payload(
                 page_num,
@@ -843,6 +847,7 @@ class TableGateLaneMixin:
                 rows,
                 error,
                 table_sha=table_block_digest(out.text, table_index),
+                stars=stars,
             )
             counts = payload["counts"]
             _repairs = _valid_repairs(table_index)
@@ -860,8 +865,10 @@ class TableGateLaneMixin:
             # block the VLM ladder already accepted is not a demotion. The
             # record above keeps the fact; no distrust event, no unverified
             # mark, and no TABLE_UNVERIFIED overwrite. CONTRADICTED never
-            # takes this exemption (always fail-closed below).
-            if outcome == TableOutcome.UNVERIFIABLE.value:
+            # takes this exemption (always fail-closed below), and neither does a table whose
+            # significance stars the layer contradicts: the ladder's readers misread the same
+            # small glyphs, so their agreement does not settle them.
+            if outcome == TableOutcome.UNVERIFIABLE.value and not stars:
                 _accepted_sha = _ladder_accepted_sha.get(table_id, "")
                 _shipped_sha = str(payload.get("table_sha", "") or "")
                 if _accepted_sha and _shipped_sha and _accepted_sha == _shipped_sha:
@@ -875,6 +882,8 @@ class TableGateLaneMixin:
                 f"table {table_id}: row labels do not bind to the page's text-layer values "
                 f"({', '.join(f'{n} {v}' for v, n in sorted(counts.items()))})"
                 if kind == TABLE_ROW_BINDING_CONTRADICTED_KIND
+                else f"table {table_id}: {star_mismatch_phrase(payload['stars'])}"
+                if stars
                 else f"table {table_id}: row binding unverifiable on the text layer"
                 + (f" ({error})" if error else "")
             )
@@ -930,16 +939,21 @@ class TableGateLaneMixin:
                 page = doc[page_num - 1]
                 # The classifier also refuses real layers as excessively spaced (9 of the 35
                 # convicted held-out pages). Every other refusal doubts the layer's characters.
-                if not self._row_binding_applies(ps, out, page):
-                    return False
-                ps.row_binding_table_count = len(blocks)
                 regions = [tuple(b.bbox) for b in locate_tables(page)] or None
-                results, _rotation = check_page_row_binding(page, out.text, regions)
+                if self._row_binding_applies(ps, out, page):
+                    results, _rotation = check_page_row_binding(page, out.text, regions)
+                else:
+                    results = check_page_stars_only(page, out.text, regions)
+                    if not any(results):
+                        return False
+                ps.row_binding_table_count = len(blocks)
             for idx, result in enumerate(results):
+                if result is None:
+                    continue
                 rows = row_evidence_dicts(result)
                 # #1282: a table with a repaired row is never recorded BOUND (no mark lifts)
                 outcome = effective_outcome(result.outcome.value, bool(_valid_repairs(idx)))
-                _ladder_protected = _record(idx, outcome, rows)
+                _ladder_protected = _record(idx, outcome, rows, stars=result.stars)
                 if outcome == TableOutcome.CONTRADICTED.value:
                     worst = TableOutcome.CONTRADICTED.value
                 elif (
