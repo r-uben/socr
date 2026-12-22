@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING, Any
 from socr.core.providers import is_cloud_model, resolved_provenance
 from socr.core.result import (
     JUDGE_OUTCOME_TIMEOUT,
+    DocumentStatus,
+    EngineResult,
     FailureMode,
     FigureInfo,
     PageStatus,
@@ -42,7 +44,35 @@ if TYPE_CHECKING:
     from socr.core.providers import ProviderProfile
     from socr.core.result import PageOutput
     from socr.core.state import DocumentState, PageState
+    from socr.judge.table_ladder import TableLadderResult
     from socr.tables.native_cell_check import NativeCellOutcome
+
+
+#: Journal name of a paid table-judge call. Deliberately not a rung id: ``gemini`` is
+#: also an OCR engine, and an engine run under that name reads as Gemini OCR.
+TABLE_JUDGE_RUN_ENGINE = "table_judge"
+
+
+def _record_paid_rungs(
+    state: DocumentState, page_num: int, ladder_result: TableLadderResult
+) -> None:
+    """Journal each rung call that cost money, once (GH-1645).
+
+    ``record_engine_run`` also charges the page, so ``_add_page_cost`` must not be
+    called as well. ``state.total_cost`` is derived from the journal and has no setter.
+    """
+    for rung_result in ladder_result.rung_results:
+        if rung_result.cost_usd > 0.0:
+            state.record_engine_run(
+                EngineResult(
+                    document_path=state.handle.path,
+                    engine=TABLE_JUDGE_RUN_ENGINE,
+                    status=DocumentStatus.SUCCESS if rung_result.ok else DocumentStatus.ERROR,
+                    model_version=rung_result.rung,
+                    cost=rung_result.cost_usd,
+                ),
+                page_nums=[page_num],
+            )
 
 
 def _under_page_ladder_budget(gate):
@@ -1240,14 +1270,7 @@ class TableGateLaneMixin:
                             )
                         executed_rungs_by_table[witness.table_id] = list(live_rungs)
                         self._record_table_rung_refusals(live_rungs, ladder_result)
-                        judge_cost = sum(
-                            getattr(rr, "cost_usd", 0.0) or 0.0
-                            for rr in (ladder_result.rung_results or [])
-                        )
-                        if judge_cost > 0.0:
-                            self._add_page_cost(state.pages.get(page_num), judge_cost)
-                            if state.total_cost is not None:
-                                state.total_cost += judge_cost
+                        _record_paid_rungs(state, page_num, ladder_result)
                         # P1 (owner rulings Q1/Q2): the two soft terminals are
                         # not settled by the ladder. Run the ruled guard chain
                         # HERE, inside the witness context manager, because the
