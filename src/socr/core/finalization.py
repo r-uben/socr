@@ -23,6 +23,7 @@ from socr.core.marks import (
     is_canonical_mark,
     parse_canonical_mark,
     row_binding_unverifiable_table_mark,
+    star_mismatch_table_mark,
 )
 from socr.core.native_paragraphs import NativeVocabulary, reflow_native_prose
 from socr.core.page_predicates import (
@@ -629,6 +630,11 @@ def _apply_unverified_table_mark(output: PageOutput, p) -> PageOutput:
         if kind != "disputed"
         else set()
     )
+    _star_records = {
+        int(r["table_index"]): r["stars"]
+        for r in (getattr(p, "row_binding", None) or {}).values()
+        if isinstance(r, dict) and r.get("stars")
+    }
     unverified = (
         kind in ("disputed", "unverified")
         or getattr(p, "table_ladder_disposition", None) is FailureMode.TABLE_UNVERIFIED
@@ -665,13 +671,21 @@ def _apply_unverified_table_mark(output: PageOutput, p) -> PageOutput:
         if start >= 2 and mark_re.match(lines[start - 2]) and not lines[start - 1].strip():
             continue
         _k = _md_index.get(start)
+        _stars = _star_records.get(_k)
         if _k in _row_binding_unverifiable:
-            _mark = row_binding_unverifiable_table_mark(_k + 1)
+            _mark = (
+                star_mismatch_table_mark(_k + 1, _stars)
+                if _stars
+                else row_binding_unverifiable_table_mark(_k + 1)
+            )
         elif _only_listed and _k is not None:
             continue
         else:
             _mark = mark
         insert = [_mark + "\n", "\n"]
+        if kind == "disputed" and _stars:
+            # The disputed mark stays next to the table; it does not say what the stars should be.
+            insert[:0] = [star_mismatch_table_mark(_k + 1, _stars) + "\n", "\n"]
         if start > 0 and lines[start - 1].strip():
             insert.insert(0, "\n")
         lines[start:start] = insert

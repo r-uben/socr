@@ -28,11 +28,12 @@ import html
 import re
 import statistics
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 
 from socr.tables.native_verifier import _normalize_binding_numeric_token, is_numeric_token
 from socr.tables.reconcile import _is_separator_row, _parse_grid, _split_row, find_table_blocks
+from socr.tables.star_check import StarMismatch, block_star_mismatches, mismatch_dicts
 
 # ---------------------------------------------------------------------------
 # Named constants.  Every one is taken from the frame-1 comparator measurements in
@@ -129,6 +130,8 @@ class RowEvidence:
 class RowBindingResult:
     outcome: TableOutcome
     rows: tuple[RowEvidence, ...]
+    #: Values whose significance stars the text layer contradicts (``tables.star_check``).
+    stars: tuple[StarMismatch, ...] = ()
 
     def count(self, verdict: RowVerdict) -> int:
         return sum(1 for r in self.rows if r.verdict is verdict)
@@ -1165,6 +1168,7 @@ def table_payload(
     rows: list[dict],
     error: str = "",
     table_sha: str = "",
+    stars: tuple[StarMismatch, ...] = (),
 ) -> dict:
     """One table's ``ps.row_binding`` record (before ``withheld_markdown`` / ``repairs``).
 
@@ -1184,6 +1188,8 @@ def table_payload(
         payload["error"] = error
     if table_sha:
         payload["table_sha"] = table_sha
+    if stars:
+        payload["stars"] = mismatch_dicts(stars)
     return payload
 
 
@@ -1912,7 +1918,10 @@ def check_page_row_binding(
     detected table boxes (raw page frame) with the same pivot and rotation the rowizer uses
     (``reconstruct._words_center`` / ``_rotate_point``).  Block *i* takes box *i* when there is one box
     per block; otherwise every block takes the union of the boxes (a superset: it can only add
-    ambiguity, never a false line).  Returns ``(results per block, rotation)``."""
+    ambiguity, never a false line).  Returns ``(results per block, rotation)``.
+
+    A table whose rows bind but whose significance stars the layer contradicts is UNVERIFIABLE:
+    marked, never withheld (its numbers and labels are right)."""
     words, (boxes, union), rotation = _page_frame(page, regions_raw)
     md_lines = markdown.splitlines()
     blocks = find_table_blocks(markdown)
@@ -1920,7 +1929,35 @@ def check_page_row_binding(
     for i, b in enumerate(blocks):
         region = boxes[i] if len(boxes) == len(blocks) else union
         results.append(check_row_binding(words, region, "\n".join(md_lines[b.start : b.end + 1])))
+    texts = ["\n".join(md_lines[b.start : b.end + 1]) for b in blocks]
+    found = block_star_mismatches(texts, words, boxes, union)
+    results = [
+        replace(
+            r,
+            stars=stars,
+            outcome=TableOutcome.UNVERIFIABLE if r.outcome is TableOutcome.BOUND else r.outcome,
+        )
+        if stars
+        else r
+        for r, stars in zip(results, found)
+    ]
     return results, rotation
+
+
+def check_page_stars_only(
+    page, markdown: str, regions_raw: list[tuple[float, float, float, float]] | None = None
+) -> list[RowBindingResult | None]:
+    """The star comparison alone, for a page whose layer may not judge row labels.
+
+    A refused layer (damaged symbols, say) can still print its table numbers and stars, and a
+    contradiction here only ever adds a mark.  ``None`` for a block with nothing to report."""
+    words, (boxes, union), _rotation = _page_frame(page, regions_raw)
+    md_lines = markdown.splitlines()
+    texts = ["\n".join(md_lines[b.start : b.end + 1]) for b in find_table_blocks(markdown)]
+    return [
+        RowBindingResult(TableOutcome.UNVERIFIABLE, (), stars) if stars else None
+        for stars in block_star_mismatches(texts, words, boxes, union)
+    ]
 
 
 def _drawn_boxes(page, rotation: int) -> list | None:

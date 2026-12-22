@@ -220,6 +220,7 @@ def repair_page(
                 effective_outcome(result.outcome.value, bool(rows_data)),
                 row_evidence_dicts(result),
                 table_sha=table_block_digest(new_text, idx),
+                stars=result.stars,
             )
             if "withheld_markdown" in records[table_id]:
                 payload["withheld_markdown"] = records[table_id]["withheld_markdown"]

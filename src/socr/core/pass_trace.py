@@ -403,6 +403,7 @@ ROW_BINDING_PASS_REASON = (
 )
 ROW_BINDING_FAIL_REASON = "row labels of this table do not bind to the page's text-layer values"
 ROW_BINDING_UNKNOWN_REASON = "row binding of this table could not be settled on the text layer"
+STAR_MISMATCH_REASON = "significance stars of this table differ from the page's text layer"
 _ROW_BINDING_RESULTS = {
     "bound": (TraceResult.PASS, ROW_BINDING_PASS_REASON),
     "contradicted": (TraceResult.FAIL, ROW_BINDING_FAIL_REASON),
@@ -426,6 +427,8 @@ def row_binding_record_entries(records: dict) -> list[TraceEntry]:
         result, reason = _ROW_BINDING_RESULTS.get(
             str(record.get("outcome")), (TraceResult.UNKNOWN, ROW_BINDING_UNKNOWN_REASON)
         )
+        if record.get("stars") and result is TraceResult.UNKNOWN:
+            reason = STAR_MISMATCH_REASON
         sha = record.get("table_sha")
         entries.append(
             TraceEntry(
