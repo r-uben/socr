@@ -555,7 +555,7 @@
       "SourceEvidenceTableJudge.assess": "function:f9de73f2c8f774aa77f28ab1e1d862eab477453aa223c541e3fe387f66cc60a3",
       "VLMPageJudge.__init__": "function:ba81e9283fed72c8464ba3dd8d3d5c9bccb44768466ad985c10b2b7e1795ef89",
       "VLMPageJudge._record": "function:7daa20ec71cbaa5034d621aeba80aa7dce10055428c2e502cd337ccb448a5041",
-      "VLMPageJudge.assess": "function:e0810ec16082937377fd0c61785d85cac1dfe692db9d1b6f9b36ef8676d36d9a",
+      "VLMPageJudge.assess": "function:23d7cc3e68184290d3d2b65ef0cc1279058eb0b0efac7610d21f17e66d54a2dd",
       "_PromotionLayerAbstainJudge.__init__": "function:baa6a9366ae548eb82714ed728c7c18268382e28e5042f3c8f347ea7eea039cf",
       "_PromotionLayerAbstainJudge._layer_may_not_decide": "function:2e979d4a58ab79b3ad556d13ef16c9867342545bc713e01eada0f3c9f408ea9d",
       "_PromotionLayerAbstainJudge.assess": "function:bb5c3854ef44172fd46eacfe33a975dfb15d810dc2fb80971d0b89de92ea53aa",

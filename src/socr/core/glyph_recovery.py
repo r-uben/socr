@@ -105,8 +105,45 @@ GLYPH_UNICODE: dict[str, str] = {
     "H6126": "̄",  # COMBINING MACRON (an overbar, e.g. a sample mean)
 }
 
+# Greek letters a PDF names in its own ``/Differences`` array under a name MuPDF does not
+# decode. MathTime and its relatives name an upright capital with a trailing ``1``; the
+# extractor hands back the raw code instead (a control byte, or ``!`` for a printed Xi).
+#
+# Provenance: every name was rendered from the 14-paper benchmark and from the papers
+# library and identified by eye (``docs/log/2026-12-22_differences-greek-names.md``). None
+# was decoded correctly anywhere in either.
+#
+# Large brackets and operators (``parenleftbig``, ``summationdisplay``) fail the same way
+# and are left out ON PURPOSE: their garbled text is the signal that sends a page with
+# displayed equations to a model (``_math_extension_garbled_count``, #1517). Repairing the
+# characters would not repair the flattened layout, and would hide it.
+DIFFERENCES_GREEK: dict[str, str] = {
+    "Gamma1": "Γ",
+    "Delta1": "Δ",
+    "Theta1": "Θ",
+    "Lambda1": "Λ",
+    "Xi1": "Ξ",
+    "Pi1": "Π",
+    "Sigma1": "Σ",
+    "Phi1": "Φ",
+    "Psi1": "Ψ",
+    "Omega1": "Ω",
+    "kappa1": "ϰ",
+}
+
 # ``dup <code> /<glyphname> put`` -- the Type1 encoding-vector idiom.
 _ENCODING_ENTRY = re.compile(r"dup\s+(\d+)\s*/([A-Za-z0-9._]+)\s+put")
+
+# A ``/Differences`` array: numbers set the next code, names take consecutive codes.
+_DIFFERENCES_TOKEN = re.compile(r"(\d+)(?=[\s/\]])|/([^\s/\[\]<>()]+)")
+
+# The two ways a ToUnicode CMap maps codes, one by one and by range.
+_BFCHAR_BLOCK = re.compile(r"beginbfchar(.*?)endbfchar", re.DOTALL)
+_BFRANGE_BLOCK = re.compile(r"beginbfrange(.*?)endbfrange", re.DOTALL)
+_BFCHAR_ENTRY = re.compile(r"<\s*([0-9A-Fa-f]+)\s*>\s*<[0-9A-Fa-f\s]*>")
+_BFRANGE_ENTRY = re.compile(
+    r"<\s*([0-9A-Fa-f]+)\s*>\s*<\s*([0-9A-Fa-f]+)\s*>\s*(?:<[^>]*>|\[[^\]]*\])"
+)
 
 # Glyph names that carry no text and need no mapping, so they are not reported as
 # unmapped. ``.notdef`` is the Type1 placeholder for "no glyph".
@@ -140,6 +177,10 @@ class GlyphRepairReport:
     #: Object xrefs are a property of the file's bytes, so a plan is only valid
     #: for a file whose identity is unchanged -- see ``socr.core.pdf``.
     cmaps: dict[int, bytes] = field(default_factory=dict)
+    #: font xref -> the CMap that REPLACES the font's own, which it contains in full plus the
+    #: codes the publisher left out. Separate from ``cmaps`` because a replay must attach it
+    #: to a font that already has a ToUnicode.
+    completed_cmaps: dict[int, bytes] = field(default_factory=dict)
 
     @property
     def repaired(self) -> bool:
@@ -278,6 +319,107 @@ def _attach_cmap(doc: fitz.Document, font_xref: int, cmap: bytes) -> None:
     doc.xref_set_key(font_xref, "ToUnicode", f"{stream_xref} 0 R")
 
 
+def _differences(doc: fitz.Document, xref: int) -> dict[int, str]:
+    """Character code -> glyph name, from the font's ``/Encoding /Differences`` array."""
+    kind, value = doc.xref_get_key(xref, "Encoding")
+    if kind == "xref":
+        kind, value = doc.xref_get_key(int(value.split()[0]), "Differences")
+    elif kind == "dict":
+        kind, value = doc.xref_get_key(xref, "Encoding/Differences")
+    else:
+        return {}
+    if kind == "xref":
+        value = doc.xref_object(int(value.split()[0]))
+    elif kind != "array":
+        return {}
+    names: dict[int, str] = {}
+    code = 0
+    for number, name in _DIFFERENCES_TOKEN.findall(value):
+        if number:
+            code = int(number)
+        else:
+            names[code] = name
+            code += 1
+    return names
+
+
+def _codes_in_cmap(cmap: str) -> set[int]:
+    """The character codes a ``/ToUnicode`` CMap gives a text for."""
+    codes: set[int] = set()
+    for block in _BFCHAR_BLOCK.findall(cmap):
+        codes.update(int(code, 16) for code in _BFCHAR_ENTRY.findall(block))
+    for block in _BFRANGE_BLOCK.findall(cmap):
+        for first, last in _BFRANGE_ENTRY.findall(block):
+            codes.update(range(int(first, 16), int(last, 16) + 1))
+    return codes
+
+
+def _complete_cmap(own: bytes, mapping: dict[int, str]) -> bytes | None:
+    """The font's *own* CMap with *mapping* added, or None when it has no end to add before."""
+    head, end, tail = own.rpartition(b"endcmap")
+    if not end:
+        return None
+    added = _build_tounicode_cmap(mapping)
+    # The publisher's code range can start above the codes it left out, so the added block
+    # brings its own range along. MuPDF decodes without it; the CMap format requires it.
+    start, stop = added.index(b"1 begincodespacerange"), added.index(b"endcmap")
+    return head + b"\n" + added[start:stop] + end + tail
+
+
+def _decode_differences_greek(doc: fitz.Document, report: GlyphRepairReport) -> None:
+    """Decode the ``DIFFERENCES_GREEK`` letters the publisher's own map does not cover.
+
+    A code the publisher does map keeps the publisher's text. Adds no entry to
+    ``unmapped_glyphs``: a name outside the table is no worse than before this pass.
+    """
+    seen: set[int] = set()
+    for page_num in range(doc.page_count):
+        try:
+            page_fonts = doc.get_page_fonts(page_num, full=True)
+        except Exception as exc:
+            logger.debug("[glyph] page %d font list failed: %s", page_num, exc)
+            continue
+        for entry in page_fonts:
+            xref, basefont = entry[0], str(entry[3])
+            if xref in seen:
+                continue
+            seen.add(xref)
+            try:
+                mapping = {
+                    code: DIFFERENCES_GREEK[name]
+                    for code, name in _differences(doc, xref).items()
+                    if name in DIFFERENCES_GREEK
+                }
+                if not mapping:
+                    continue
+                kind, value = doc.xref_get_key(xref, "ToUnicode")
+                if kind == "null":
+                    cmap = _build_tounicode_cmap(mapping)
+                    _attach_cmap(doc, xref, cmap)
+                    report.cmaps[xref] = cmap
+                elif kind == "xref":
+                    own = doc.xref_stream(int(value.split()[0])) or b""
+                    covered = _codes_in_cmap(own.decode("latin-1"))
+                    mapping = {c: text for c, text in mapping.items() if c not in covered}
+                    completed = _complete_cmap(own, mapping) if mapping else None
+                    if completed is None:
+                        continue
+                    _attach_cmap(doc, xref, completed)
+                    report.completed_cmaps[xref] = completed
+                else:
+                    continue
+            except Exception as exc:
+                logger.warning("[glyph] %s: /Differences not decoded (%s)", basefont, exc)
+                continue
+            report.repaired_fonts.append(basefont)
+            report.mapped_glyph_count += len(mapping)
+            logger.info(
+                "[glyph] %s: decoded %d Greek letter(s) named in /Differences",
+                basefont,
+                len(mapping),
+            )
+
+
 def replay_cmaps(doc: fitz.Document, cmaps: dict[int, bytes]) -> None:
     """Re-apply an already-derived plan to a freshly-opened copy of the file.
 
@@ -293,12 +435,25 @@ def replay_cmaps(doc: fitz.Document, cmaps: dict[int, bytes]) -> None:
             logger.warning("[glyph] replay onto xref %d failed (%s)", font_xref, exc)
 
 
+def replay_completed_cmaps(doc: fitz.Document, completed_cmaps: dict[int, bytes]) -> None:
+    """Re-apply the maps that replace a font's own one (``completed_cmaps``).
+
+    Each holds everything the font's own map did, so attaching it again changes nothing.
+    Run after :func:`replay_cmaps`, in the order the repair built them.
+    """
+    for font_xref, cmap in completed_cmaps.items():
+        try:
+            _attach_cmap(doc, font_xref, cmap)
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("[glyph] replay onto xref %d failed (%s)", font_xref, exc)
+
+
 def repair_symbol_font_text(doc: fitz.Document) -> GlyphRepairReport:
     """Give every embedded font that lacks a ToUnicode map the one it should have.
 
     Mutates *doc* in memory only; the file on disk is never written. Fonts that
-    already carry a ToUnicode map are left alone -- the publisher's own map wins,
-    since this recovery exists only for the case where there is none.
+    already carry a ToUnicode map keep every entry of it -- the publisher's own map wins.
+    Only a Greek letter it leaves out (``DIFFERENCES_GREEK``) is added to it.
 
     Returns a :class:`GlyphRepairReport`. Callers must surface it: a page whose
     report is ``repaired`` but not ``complete`` still contains characters this
@@ -389,6 +544,8 @@ def repair_symbol_font_text(doc: fitz.Document) -> GlyphRepairReport:
             )
 
     report.unmapped_glyphs = sorted(unmapped)
+    # Last, so a map built above counts as the font's own and is completed, not replaced.
+    _decode_differences_greek(doc, report)
     return report
 
 

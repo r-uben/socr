@@ -258,8 +258,8 @@ class VLMPageJudge:
                 )
         if faithful and native_text:
             from socr.math.verify_math import (
-                HIGH_PRECISION_GREEK_FAMILIES,
                 audit_page_math_against_native,
+                rejects_reading,
             )
 
             math_audit = audit_page_math_against_native(output.text, native_text)
@@ -270,11 +270,7 @@ class VLMPageJudge:
                     math_audit,
                     missing_greek=tuple(g for g in math_audit.missing_greek if g not in in_figures),
                 )
-            if (
-                math_audit.accent_swaps
-                or len(math_audit.missing_greek) >= 2
-                or any(g in HIGH_PRECISION_GREEK_FAMILIES for g in math_audit.missing_greek)
-            ):
+            if rejects_reading(math_audit, native_text):
                 logger.info(
                     "p%d (%s): rejecting judge-accepted page on native math glyph mismatch: %s",
                     output.page_num,
