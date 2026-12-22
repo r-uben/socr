@@ -227,6 +227,39 @@ def test_document_reports_the_kept_reading_and_not_a_native_fallback(tmp_path) -
     assert kept.status is fell.status is DocumentStatus.AUDIT_FAILED
 
 
+def test_a_reading_short_of_a_bar_ships_with_the_bar_named(tmp_path) -> None:
+    missing = "overbar over phi x1"
+    state = _state(tmp_path, "bar", missing=missing)
+    cfg = PipelineConfig(
+        primary_engine=EngineType.QWEN, local_engine=EngineType.QWEN,
+        enabled_engines=[EngineType.QWEN], quiet=True, table_judge_ladder=False,
+    )  # fmt: skip
+    pipeline = UnifiedPipeline(cfg)
+    pipeline._scan_root = tmp_path
+    result = pipeline._phase_assemble(state, tmp_path / "out_bar")
+    (event,) = [e for e in state.events if e.kind == "glyph_short_model_kept"]
+    assert event.data == {"missing": missing}
+    assert f"lacks only {missing} against" in event.detail
+    assert _READING in result.markdown and missing in result.markdown
+    kept, tag = _select_page_output_tagged(state, 1)
+    assert (kept.status, tag) == (PageStatus.WARNING, SelectionProvenance.GLYPH_SHORT_MODEL_KEPT)
+
+
+def test_chart_label_areas_keeps_a_figure_that_runs_into_its_note() -> None:
+    from socr.math.figure_greek import chart_label_areas, figure_regions
+
+    page = fitz.open().new_page()
+    assert chart_label_areas(page) == ([], [])
+    _panel(page, 100, 100)
+    page.insert_text((105, 200), "a note of several words set inside the box", fontsize=7)
+    page.insert_text((150, 150), "r", fontsize=7)
+    figures, running_text = chart_label_areas(page)
+    label, note = fitz.Point(151, 149), fitz.Point(120, 199)
+    assert any(label in f for f in figures) and not any(label in t for t in running_text)
+    assert any(note in f for f in figures) and any(note in t for t in running_text)
+    assert figure_regions(page) == []
+
+
 def test_loaded_source_is_this_checkout() -> None:
     import socr
 

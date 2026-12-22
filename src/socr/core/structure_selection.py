@@ -620,35 +620,53 @@ def d3_no_model_reading(p) -> bool:
     return not _model_attempt_ran(p) and detector_boxes_complete(p)
 
 
+def missing_glyph_phrase(missing: str) -> str:
+    """``PageOutput.native_glyph_missing`` in words."""
+    return missing if missing.startswith("overbar") else f"the Greek letter {missing}"
+
+
+def glyph_short_reading_may_ship(p) -> bool:
+    """Whether page *p* would ship a reading that a check on single symbols refused.
+
+    Known before any reading exists, so a check can ask first: refusing a reading over one
+    symbol on any other page would trade it for the garbled layer or for no text at all.
+    """
+    return bool(
+        p.is_born_digital
+        and p.native_text
+        and garbled_math_suspect(p)
+        and not (
+            p.is_structure_class()
+            or p.native_table_structure_failed
+            or getattr(p, "native_table_unverifiable", False)
+            or getattr(p, "native_table_structure_defective", False)
+            or getattr(p, "native_table_header_unattributed", False)
+            or getattr(p, "scanned_table_evidence_failed", False)
+            or getattr(p, "native_rotated_text_shredded", False)
+            or getattr(p, "prior_ocr_layer", False)
+            or getattr(p, "invisible_text_over_raster", False)
+            or p.chart_asset_render_failed
+            or text_ink_unread_suspect(p)
+            or text_coverage_unknown_suspect(p)
+        )
+    )
+
+
 def glyph_short_model_output(p) -> PageOutput | None:
     """The refused reading to ship over a garbled native layer, or None.
 
     A page whose every reading was refused falls back to its native text. When that text is
-    known to be garbled and a reading was refused ONLY for lacking one Greek family
-    (``native_glyph_missing``), the fallback is the worse of the two. Pages with a table
+    known to be garbled and a reading was refused ONLY for lacking one Greek family or some
+    overbars (``native_glyph_missing``), the fallback is the worse of the two. Pages with a table
     defect, a structure-class grid, an earlier-OCR layer or uncovered ink keep their own
     endings, and so does a reading that authors a grid: the structural gate does not run on a
     reading the page judge refused, so nothing has checked that grid.
     """
     from socr.tables.reconcile import has_authored_table_grid
 
-    if not (p.is_born_digital and p.native_text and garbled_math_suspect(p)):
+    if not glyph_short_reading_may_ship(p):
         return None
-    if (
-        p.is_structure_class()
-        or p.native_table_structure_failed
-        or getattr(p, "native_table_unverifiable", False)
-        or getattr(p, "native_table_structure_defective", False)
-        or getattr(p, "native_table_header_unattributed", False)
-        or getattr(p, "scanned_table_evidence_failed", False)
-        or getattr(p, "native_rotated_text_shredded", False)
-        or getattr(p, "prior_ocr_layer", False)
-        or getattr(p, "invisible_text_over_raster", False)
-        or p.chart_asset_render_failed
-        or text_ink_unread_suspect(p)
-        or text_coverage_unknown_suspect(p)
-        or (p.best_output is not None and p.best_output.audit_passed)
-    ):
+    if p.best_output is not None and p.best_output.audit_passed:
         return None
     candidates = [
         a

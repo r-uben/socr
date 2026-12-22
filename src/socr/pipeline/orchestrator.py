@@ -18,6 +18,7 @@ import re
 import tempfile
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Iterable
 from collections.abc import Mapping as Mapping
 from contextlib import contextmanager, nullcontext
@@ -5974,6 +5975,23 @@ class UnifiedPipeline(
             logger.warning("figure Greek scan could not read p%s: %s", page_num, exc)
             return frozenset()
 
+    @staticmethod
+    def _native_overbars(state: DocumentState, page_num: int) -> Counter[str]:
+        """Overbars the page prints, or none where a short reading could not ship anyway."""
+        from socr.core.pdf import open_pdf
+        from socr.core.structure_selection import glyph_short_reading_may_ship
+        from socr.math.overbars import native_overbars
+
+        ps = state.pages.get(page_num)
+        if ps is None or not glyph_short_reading_may_ship(ps):
+            return Counter()
+        try:
+            with open_pdf(state.handle.path) as doc:
+                return native_overbars(doc[page_num - 1])
+        except Exception as exc:
+            logger.warning("overbar scan could not read p%s: %s", page_num, exc)
+            return Counter()
+
     def _build_page_judge(self, state: DocumentState):
         """Select the page judge: VLM if requested+available, else heuristics.
 
@@ -6027,6 +6045,7 @@ class UnifiedPipeline(
                             (state.pages[n].native_text or "") if n in state.pages else ""
                         ),
                         figure_only_greek_for_page=lambda n: self._figure_only_greek(state, n),
+                        native_overbars_for_page=lambda n: self._native_overbars(state, n),
                     )
                     judge_identity = resolved_model
                     # #987: breaker target + leaf. An Ollama judge is probed with a
@@ -7599,6 +7618,8 @@ class UnifiedPipeline(
                         detail=NATIVE_FALLBACK_EVENT_DETAIL,
                     )
                 )
+            from socr.core.structure_selection import missing_glyph_phrase
+
             for r in pre_records:
                 if r.output.page_num not in glyph_short_pages:
                     continue
@@ -7607,10 +7628,11 @@ class UnifiedPipeline(
                         page_num=r.output.page_num,
                         kind="glyph_short_model_kept",
                         engine=r.output.engine or "",
-                        detail="no reading was accepted; this one lacks only the Greek letter "
-                        f"{r.output.native_glyph_missing} against the page's text layer, and "
-                        "that layer is garbled, so the reading shipped WARNING instead",
-                        data={"missing_greek": r.output.native_glyph_missing},
+                        detail="no reading was accepted; this one lacks only "
+                        f"{missing_glyph_phrase(r.output.native_glyph_missing)} against the "
+                        "page's text layer, and that layer is garbled, so the reading shipped "
+                        "WARNING instead",
+                        data={"missing": r.output.native_glyph_missing},
                     )
                 )
             for n in judge_timeout_native_pages:
@@ -8209,7 +8231,7 @@ class UnifiedPipeline(
                 if glyph_short_pages:
                     console.print(
                         f"  [yellow]{len(glyph_short_pages)} page(s) shipped a model reading "
-                        "short of one Greek letter (the native text is garbled): "
+                        "short of a Greek letter or overbars (the native text is garbled): "
                         f"{glyph_short_pages}[/yellow]"
                     )
                 if judge_timeout_native_pages:

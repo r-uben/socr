@@ -192,6 +192,8 @@ from socr.core.structure_selection import (
     flagged_model_page_output,
     garbled_math_suspect,
     glyph_short_model_output,
+    glyph_short_reading_may_ship,
+    missing_glyph_phrase,
     unrecovered_corrupt_math_suspect,
     kept_table_flag_note,
     kept_table_grid_defect,

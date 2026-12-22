@@ -369,6 +369,13 @@ def native_greek_family(char: str) -> str | None:
     return _UNICODE_GREEK_TO_FAMILY.get(char)
 
 
+def latex_greek_family(command: str) -> str | None:
+    """The Greek family of one LaTeX command name (``varphi`` -> ``phi``), or None."""
+    if not _LATEX_GREEK_RE.fullmatch("\\" + command):
+        return None
+    return _LATEX_VARIANT_TO_FAMILY.get(command, command)
+
+
 def _markdown_greek_families(markdown: str) -> set[str]:
     found: set[str] = set()
     for ch in markdown:
