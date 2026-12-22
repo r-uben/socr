@@ -88,9 +88,9 @@ def test_two_underscore_bars_at_nearly_one_height_are_two_bars() -> None:
 
 def test_underscore_bars_on_two_text_lines_stay_apart() -> None:
     page = _page()
-    for dx, line in ((0, 0), (60, 30)):
-        _put(page, "R", dx=dx, dy=line)
-        _put(page, "_", dx=dx + 1, dy=line - 8)
+    for line in (0, 30):
+        _put(page, "R", dy=line)
+        _put(page, "_", dx=1, dy=line - 8)
     assert native_overbars(page) == Counter(R=2)
 
 
