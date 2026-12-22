@@ -76,6 +76,44 @@ def _merge_panels(panels: list, blockers: list) -> list:
     return panels
 
 
+def _running_text(page) -> list[fitz.Rect]:
+    """The text lines too long to be chart labels."""
+    return [
+        fitz.Rect(line["bbox"])
+        for block in page.get_text("dict")["blocks"]
+        for line in block.get("lines", ())
+        if len(_WORD_RE.findall("".join(s["text"] for s in line["spans"])))
+        >= RUNNING_TEXT_MIN_WORDS
+    ]
+
+
+def _figures_and_tables(page) -> tuple[list[fitz.Rect], list[fitz.Rect]]:
+    """The page's clusters of drawing ink: those with a chart's marks, and the rest."""
+    from socr.tables.chart_clusters import (
+        has_filled_rects_or_thick_strokes,
+        sized_drawing_clusters,
+    )
+
+    clusters = [fitz.Rect(core) for core, _expanded in sized_drawing_clusters(page)]
+    drawings = page.get_drawings() if clusters else []
+    figures, tables = [], []
+    for region in clusters:
+        is_figure = _draws_curve_or_diagonal(drawings, region) or has_filled_rects_or_thick_strokes(
+            page, tuple(region)
+        )
+        (figures if is_figure else tables).append(region)
+    return figures, tables
+
+
+def chart_label_areas(page) -> tuple[list[fitz.Rect], list[fitz.Rect]]:
+    """(figures, running text): a glyph inside the first and outside the second is a label.
+
+    Unlike :func:`figure_regions` this keeps a figure whose box runs into its own note.
+    """
+    figures, _tables = _figures_and_tables(page)
+    return figures, _running_text(page) if figures else []
+
+
 def figure_regions(page) -> list[fitz.Rect]:
     """The page's charts and diagrams, panels of one figure joined so shared labels count.
 
@@ -83,31 +121,11 @@ def figure_regions(page) -> list[fitz.Rect]:
     a ruled table carries none of them. A cluster with running text inside is a frame around
     prose and is dropped.
     """
-    from socr.tables.chart_clusters import (
-        has_filled_rects_or_thick_strokes,
-        sized_drawing_clusters,
-    )
-
-    clusters = [fitz.Rect(core) for core, _expanded in sized_drawing_clusters(page)]
-    if not clusters:
+    figures, tables = _figures_and_tables(page)
+    if not figures:
         return []
-    running_text = [
-        fitz.Rect(line["bbox"])
-        for block in page.get_text("dict")["blocks"]
-        for line in block.get("lines", ())
-        if len(_WORD_RE.findall("".join(s["text"] for s in line["spans"])))
-        >= RUNNING_TEXT_MIN_WORDS
-    ]
-    drawings = page.get_drawings()
-    panels, tables = [], []
-    for region in clusters:
-        is_figure = _draws_curve_or_diagonal(drawings, region) or has_filled_rects_or_thick_strokes(
-            page, tuple(region)
-        )
-        if not is_figure:
-            tables.append(region)
-        elif not any(_overlaps(box, region) for box in running_text):
-            panels.append(region)
+    running_text = _running_text(page)
+    panels = [f for f in figures if not any(_overlaps(box, f) for box in running_text)]
     return _merge_panels(panels, running_text + tables)
 
 

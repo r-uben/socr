@@ -9,6 +9,7 @@ bridge the page-level loop (``route_page``) to the actual quality check.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import replace
 
@@ -179,6 +180,7 @@ class VLMPageJudge:
         record_call: Callable[[dict], None] | None = None,
         native_text_for_page: Callable[[int], str] | None = None,
         figure_only_greek_for_page: Callable[[int], frozenset[str]] | None = None,
+        native_overbars_for_page: Callable[[int], Counter[str]] | None = None,
     ) -> None:
         self._judge = judge
         self._render_image = render_image
@@ -187,6 +189,7 @@ class VLMPageJudge:
         self._record_call = record_call
         self._native_text_for_page = native_text_for_page
         self._figure_only_greek_for_page = figure_only_greek_for_page
+        self._native_overbars_for_page = native_overbars_for_page
 
     def _record(self, page_num: int, build_record: Callable[[], dict]) -> None:
         """Hand one call record to the recorder. The record is BUILT in here, inside the same
@@ -198,6 +201,22 @@ class VLMPageJudge:
             self._record_call(build_record())
         except Exception as exc:
             logger.warning("page-judge call record failed on p%s: %s", page_num, exc)
+
+    def _missing_overbars(self, output: PageOutput) -> str:
+        """The overbars *output* drops, as ``overbar over phi x1``, or "".
+
+        A reading that draws a table is skipped: refused, it could not ship in place of the
+        garbled layer (``glyph_short_model_output``).
+        """
+        from socr.math.overbars import missing_overbars
+        from socr.tables.reconcile import has_authored_table_grid
+
+        if self._native_overbars_for_page is None or has_authored_table_grid(output.text):
+            return ""
+        missing = missing_overbars(self._native_overbars_for_page(output.page_num), output.text)
+        if not missing:
+            return ""
+        return "overbar over " + ", ".join(f"{s} x{n}" for s, n in sorted(missing.items()))
 
     def assess(self, output: PageOutput, provider: ProviderProfile) -> AcceptDecision:
         from socr.judge.judge import (
@@ -270,7 +289,9 @@ class VLMPageJudge:
                     math_audit,
                     missing_greek=tuple(g for g in math_audit.missing_greek if g not in in_figures),
                 )
-            if rejects_reading(math_audit, native_text):
+            missing_bars = self._missing_overbars(output)
+            refused = rejects_reading(math_audit, native_text)
+            if refused:
                 logger.info(
                     "p%d (%s): rejecting judge-accepted page on native math glyph mismatch: %s",
                     output.page_num,
@@ -281,6 +302,21 @@ class VLMPageJudge:
                 reason = f"native math glyph mismatch: {math_audit.summary()}"
                 if len(math_audit.missing_greek) == 1 and not math_audit.accent_swaps:
                     output.native_glyph_missing = math_audit.missing_greek[0]
+            if missing_bars:
+                logger.info(
+                    "p%d (%s): judge-accepted page is short of %s",
+                    output.page_num,
+                    provider.engine.value,
+                    missing_bars,
+                )
+                reason = (
+                    f"{reason}; short of {missing_bars}" if refused else f"short of {missing_bars}"
+                )
+                faithful = False
+                if not refused:
+                    output.native_glyph_missing = missing_bars
+                elif output.native_glyph_missing:
+                    output.native_glyph_missing += f" and {missing_bars}"
         return AcceptDecision(
             accept=faithful,
             reason=reason,
