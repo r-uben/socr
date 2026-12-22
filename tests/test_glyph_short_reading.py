@@ -232,3 +232,8 @@ def test_loaded_source_is_this_checkout() -> None:
 
     root = Path(__file__).resolve().parents[1]
     assert Path(socr.__file__).resolve().is_relative_to(root / "src"), socr.__file__
+
+
+def test_judge_refuses_a_reading_that_turned_the_script_kappa_into_a_latin_letter() -> None:
+    assert _assess("p = ϰ", text="p = x") == (False, "kappa")
+    assert _assess("p = κ", text="p = k") == (True, "")

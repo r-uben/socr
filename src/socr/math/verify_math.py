@@ -118,8 +118,39 @@ HIGH_PRECISION_GREEK_FAMILIES = frozenset(
         "zeta",
         "eta",
         "tau",
+        # Capitals no Latin letter resembles. Until 2026-12-22 most of them reached this
+        # check as control bytes (``glyph_recovery.DIFFERENCES_GREEK``).
+        "Gamma",
+        "Delta",
+        "Theta",
+        "Lambda",
+        "Xi",
+        "Pi",
+        "Sigma",
+        "Phi",
+        "Psi",
+        "Omega",
     }
 )
+
+#: The script kappa. ``kappa`` stays out of the set above because a plain κ and a ``k`` are
+#: easily confused, but nobody prints ϰ for a ``k``; models read it as ``x`` or ``\chi``
+#: (Gertler, Kiyotaki and Prestipino 2020, pp. 14 and 40).
+_SCRIPT_KAPPA = "ϰ"
+
+#: How a reading can write a capital Greek letter other than by its name. A summation sign
+#: is a Sigma in some symbol fonts, and U+2206 / U+2126 are the same glyphs as Δ / Ω.
+_CAPITAL_ALIAS_RE = re.compile(r"\\(sum|prod|triangle)(?![A-Za-z])|[∑∏∆△\u2126]")
+_CAPITAL_ALIAS_TO_FAMILY: dict[str, str] = {
+    "sum": "Sigma",
+    "∑": "Sigma",
+    "prod": "Pi",
+    "∏": "Pi",
+    "triangle": "Delta",
+    "∆": "Delta",
+    "△": "Delta",
+    "\u2126": "Omega",
+}
 
 # Right- or left-margin standalone equation labels such as (1), (2.19), (A.99), (2a).
 _MARGIN_EQ_LABEL_RE = re.compile(r"^\(([A-Z]?\d+(?:\.\d+)?[a-z]?|[A-Z]\.\d+[a-z]?)\)$")
@@ -347,6 +378,8 @@ def _markdown_greek_families(markdown: str) -> set[str]:
     for m in _LATEX_GREEK_RE.finditer(markdown):
         cmd = m.group(1)
         found.add(_LATEX_VARIANT_TO_FAMILY.get(cmd, cmd))
+    for m in _CAPITAL_ALIAS_RE.finditer(markdown):
+        found.add(_CAPITAL_ALIAS_TO_FAMILY[m.group(1) or m.group(0)])
     return found
 
 
@@ -357,6 +390,16 @@ def _native_greek_families(native_text: str) -> set[str]:
         if fam:
             found.add(fam)
     return found
+
+
+def rejects_reading(audit: MathGlyphAudit, native_text: str) -> bool:
+    """Whether *audit* is strong enough evidence to refuse a reading the judge accepted."""
+    return bool(
+        audit.accent_swaps
+        or len(audit.missing_greek) >= 2
+        or any(g in HIGH_PRECISION_GREEK_FAMILIES for g in audit.missing_greek)
+        or ("kappa" in audit.missing_greek and _SCRIPT_KAPPA in native_text)
+    )
 
 
 def audit_page_math_against_native(

@@ -40,6 +40,7 @@ from socr.core.glyph_recovery import (
     GlyphRepairReport,
     repair_symbol_font_text,
     replay_cmaps,
+    replay_completed_cmaps,
 )
 
 logger = logging.getLogger(__name__)
@@ -105,6 +106,7 @@ def apply_glyph_recovery(doc: fitz.Document, path: Path | str) -> GlyphRepairRep
             # Same bytes, so the same object xrefs and the same plan. Replay it
             # rather than re-deriving: this is the whole point of the cache.
             replay_cmaps(doc, cached.cmaps)
+            replay_completed_cmaps(doc, cached.completed_cmaps)
             return cached
 
     try:
