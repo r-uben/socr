@@ -114,6 +114,8 @@ def _glyphs_and_lines(page) -> tuple[list[_Glyph], list[_Line]]:
                 continue
             for span in text_line["spans"]:
                 size = span["size"]
+                if size <= 0:
+                    continue
                 for item in span["chars"]:
                     char, (x0, _y0, x1, _y1) = item["c"], item["bbox"]
                     baseline = item["origin"][1]
@@ -124,12 +126,15 @@ def _glyphs_and_lines(page) -> tuple[list[_Glyph], list[_Line]]:
                     elif char.isprintable() and char.strip():
                         glyphs.append(_Glyph(char, x0, x1, baseline, size))
     # Underscores set end to end draw one long line, as a fraction rule.
-    for piece in sorted(underscores, key=lambda u: (round(u.y), u.x0)):
-        last = lines[-1] if lines else None
-        if last and not last.is_macron and abs(last.y - piece.y) < 1 and piece.x0 - last.x1 < 1:
-            lines[-1] = _Line(last.x0, max(last.x1, piece.x1), last.y)
+    rules: list[_Line] = []
+    for piece in sorted(underscores, key=lambda u: u.x0):
+        for i, rule in enumerate(rules):
+            if abs(rule.y - piece.y) < 1 and piece.x0 - rule.x1 < 1:
+                rules[i] = _Line(rule.x0, max(rule.x1, piece.x1), rule.y)
+                break
         else:
-            lines.append(piece)
+            rules.append(piece)
+    lines.extend(rules)
     for drawing in page.get_drawings():
         rect = drawing["rect"]
         if rect.height <= _RULE_MAX_THICKNESS and rect.width > _RULE_MAX_THICKNESS:

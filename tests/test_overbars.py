@@ -76,6 +76,34 @@ def test_underscores_set_end_to_end_are_one_rule() -> None:
     assert not native_overbars(page)
 
 
+def test_two_underscore_bars_at_nearly_one_height_are_two_bars() -> None:
+    """The right-hand one sits a fraction of a point higher, across a rounding boundary."""
+    page = _page()
+    _put(page, "R")
+    _put(page, "_", dx=1, dy=-7.9)
+    _put(page, "x", dx=200)
+    _put(page, "_", dx=200, dy=-8.2)
+    assert native_overbars(page) == Counter(R=1, x=1)
+
+
+def test_underscore_bars_on_two_text_lines_stay_apart() -> None:
+    page = _page()
+    for dx, line in ((0, 0), (60, 30)):
+        _put(page, "R", dx=dx, dy=line)
+        _put(page, "_", dx=dx + 1, dy=line - 8)
+    assert native_overbars(page) == Counter(R=2)
+
+
+def test_a_rule_joins_across_another_underscore_and_a_small_step() -> None:
+    page = _page()
+    _put(page, "R")
+    for dx, dy in ((-8, -7.9), (-2.5, -8.2), (3, -7.9), (8.5, -8.2)):
+        _put(page, "_", dx=dx, dy=dy)
+    _put(page, "x", dx=200)
+    _put(page, "_", dx=200, dy=-8.1)
+    assert native_overbars(page) == Counter(x=1)
+
+
 def test_the_text_line_above_is_not_a_numerator() -> None:
     page = _page()
     _put(page, "R")
@@ -126,13 +154,14 @@ def test_a_line_running_past_the_letter_is_not_a_bar() -> None:
     assert not native_overbars(page)
 
 
-def test_a_zero_width_character_is_not_a_numerator() -> None:
+def test_a_zero_width_or_zero_size_character_is_dropped() -> None:
     from socr.math.overbars import _glyphs_and_lines
 
     char = {"c": "\u200b", "bbox": (1, 0, 1, 9), "origin": (1, 8)}
     span = {"size": 10, "chars": [char, {**char, "c": "R", "bbox": (1, 0, 7, 9)}]}
+    line = {"dir": (1.0, 0.0), "spans": [{**span, "size": 0}, span]}
     page = SimpleNamespace(
-        get_text=lambda *_a, **_k: {"blocks": [{"lines": [{"dir": (1.0, 0.0), "spans": [span]}]}]},
+        get_text=lambda *_a, **_k: {"blocks": [{"lines": [line]}]},
         get_drawings=lambda: [],
     )
     assert [g.char for g in _glyphs_and_lines(page)[0]] == ["R"]
