@@ -350,6 +350,15 @@ def is_cloud_model(model: str | None) -> bool:
     return "cloud" in (model or "").casefold()
 
 
+def cloud_forbidden_by(config: object) -> str:
+    """The setting that forbids cloud calls on this run, else ""."""
+    if getattr(config, "strict_local", False):
+        return "strict-local"
+    if zero_cap_pinned_forbids_cloud(config):
+        return "--max-cost-per-page 0"
+    return ""
+
+
 def cloud_pinned_qwen_refusal(config: PipelineConfig) -> str:
     """Why the LOCAL qwen rung must be refused under the run's policy, else "".
 
@@ -358,16 +367,20 @@ def cloud_pinned_qwen_refusal(config: PipelineConfig) -> str:
     (``--strict-local``) and the zero-cap filter, both of which read the
     PROFILE, let a cloud tag through and pages reached Ollama Cloud. The
     profile's tier is not the truth for this rung: the model that will run is.
-    """
-    from socr.engines.qwen import resolve_qwen_intent
 
-    _backend, model = resolve_qwen_intent(config)
-    if not is_cloud_model(model):
+    The backend decides too: ``qwen-ocr --backend api`` is DashScope or OpenRouter
+    whatever the model is called.
+    """
+    from socr.engines.qwen import CLOUD_BACKEND, resolve_qwen_intent
+
+    policy = cloud_forbidden_by(config)
+    if not policy:
         return ""
-    if getattr(config, "strict_local", False):
-        return f"strict-local forbids remote qwen model {model}"
-    if zero_cap_pinned_forbids_cloud(config):
-        return f"--max-cost-per-page 0 forbids remote qwen model {model}"
+    backend, model = resolve_qwen_intent(config)
+    if backend == CLOUD_BACKEND:
+        return f"{policy} forbids the qwen {backend} backend (DashScope/OpenRouter)"
+    if is_cloud_model(model):
+        return f"{policy} forbids remote qwen model {model}"
     return ""
 
 

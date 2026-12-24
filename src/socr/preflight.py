@@ -46,7 +46,11 @@ from socr.core.ollama_utils import (
     route_ollama,
     safe_host_label,
 )
-from socr.core.providers import is_cloud_model, zero_cap_pinned_forbids_cloud
+from socr.core.providers import (
+    cloud_pinned_qwen_refusal,
+    is_cloud_model,
+    zero_cap_pinned_forbids_cloud,
+)
 from socr.engines.registry import get_engine, has_cli_engine
 from socr.judge.table_rung_gemini import gemini_rung_reachable
 from socr.judge.table_rung_ollama import ollama_rung_reachable as table_judge_ollama_rung_reachable
@@ -139,7 +143,7 @@ def check_model_server(config) -> Check:
     if backend in LOCAL_BACKENDS:
         ok, detail = _probe_ollama_model(config, model)
         return Check(CHECK_MODEL_SERVER, True, ok, detail)
-    forbidden = _cloud_forbidden(config, model)
+    forbidden = _cloud_forbidden(config, model) or cloud_pinned_qwen_refusal(config)
     if forbidden:
         return Check(CHECK_MODEL_SERVER, True, False, forbidden)
     url = config.qwen_vllm_url
