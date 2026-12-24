@@ -5193,17 +5193,18 @@ class UnifiedPipeline(
                 # row-binding check after it all see the repaired bytes once.
                 _pre_repair_text = bo.text
                 _repairs_committed = False
+                _row_binding_checked = False
                 with clock.span("tables"):
                     self._repair_dropped_points(state, page_num, ps, bo)
 
+                from ocr_output_contract import PAGE_MARKER_RE
+
+                from socr.core.manifest import _whole_doc_page_texts, finalized_page_record
+
+                def _finalize_page(page_num: int = page_num) -> FinalizedPageRecord:
+                    return finalized_page_record(state, page_num, _whole_doc_page_texts(state))
+
                 try:
-                    from ocr_output_contract import PAGE_MARKER_RE
-
-                    from socr.core.manifest import (
-                        _whole_doc_page_texts,
-                        finalized_page_record,
-                    )
-
                     with clock.span("flush"):
                         if _page_blob_store is not None:
                             try:
@@ -5228,33 +5229,18 @@ class UnifiedPipeline(
                         # floor disposition already lives inside the record, so deriving
                         # it separately was a third path to the same bytes.
                         self._apply_text_coverage(state, page_num, ps, output_dir)
-                        _record = finalized_page_record(
-                            state, page_num, _whole_doc_page_texts(state)
-                        )
+                        _record = _finalize_page()
                         # #1267: the row-binding check judges the table text that SHIPS, so it
                         # runs here, on the finalized record, after every step that can change
                         # a page's table (reread, crop patch + re-judge, escalation, ladder gate,
                         # both withhold gates, the finalize guards). A demotion changes what the
                         # record says, so the record is taken once more in that case only.
-                        if self._run_row_binding_check(state, page_num, ps, bo, _record.output):
-                            # A withheld table ships the failure marker and a link to the page
-                            # picture, rendered exactly as the ladder withhold renders it
-                            # (marker only if the render fails, as there).
-                            if (
-                                ps.row_binding_contradicted_tables
-                                and not getattr(ps, "d3_floor_png_ref", "")
-                                and _chart_figures_dir is not None
-                            ):
-                                ps.d3_floor_png_ref = self._render_d3_floor_png(
-                                    state.handle.path,
-                                    page_num,
-                                    _chart_figures_dir,
-                                    stem="failed_table",
-                                    label="Failed table page",
-                                )
-                            _record = finalized_page_record(
-                                state, page_num, _whole_doc_page_texts(state)
-                            )
+                        _row_binding_demoted = self._check_shipped_row_binding(
+                            state, page_num, ps, bo, _record.output, _chart_figures_dir
+                        )
+                        _row_binding_checked = True
+                        if _row_binding_demoted:
+                            _record = _finalize_page()
 
                         # #1282: the repairs are recorded now that the page's final output is
                         # known: only those whose repaired row is in the bytes that ship.
@@ -5265,9 +5251,7 @@ class UnifiedPipeline(
                         if _was_repaired and not getattr(bo, "point_repaired", False):
                             # #1300: the restore changed the reading; the shipped record (and
                             # so the flushed fragment and sidecar) is taken from it again.
-                            _record = finalized_page_record(
-                                state, page_num, _whole_doc_page_texts(state)
-                            )
+                            _record = _finalize_page()
                         _repairs_committed = True
                         # #1253 B3: recorded last, on the record that ships after the
                         # row-binding withhold and the point repairs; assemble updates it once
@@ -5289,16 +5273,33 @@ class UnifiedPipeline(
                         state, page_num, output_dir, terminal=False, record=_record
                     )
                 except Exception as exc:
-                    logger.debug(
+                    logger.warning(
                         "PP-2 provisional flush failed for p%d (%s); continuing",
                         page_num,
                         exc,
+                    )
+                    _repairs_undone = not _repairs_committed and bool(
+                        getattr(bo, "point_repaired", False)
                     )
                     if not _repairs_committed:
                         # #1282: the repaired bytes would ship with no record.
                         self._abandon_point_repairs(ps, bo, _pre_repair_text)
                     if not ps.timings_s:
                         ps.timings_s = clock.finalize()
+                    # Assemble does not run the row-binding check.  A check that read repairs
+                    # undone just now says nothing about the text that ships, unless it
+                    # withheld the page: that stands.
+                    self._recover_failed_flush(
+                        state,
+                        page_num,
+                        ps,
+                        bo,
+                        _chart_figures_dir,
+                        output_dir,
+                        _finalize_page,
+                        check=not _row_binding_checked
+                        or (_repairs_undone and not ps.row_binding_contradicted_tables),
+                    )
             finally:
                 if ps is not None and not (getattr(ps, "timings_s", None) or {}):
                     ps.timings_s = clock.finalize()
