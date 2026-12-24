@@ -630,6 +630,10 @@ def glyph_short_reading_may_ship(p) -> bool:
 
     Known before any reading exists, so a check can ask first: refusing a reading over one
     symbol on any other page would trade it for the garbled layer or for no text at all.
+
+    ``native_table_structure_failed`` is left out because it can be set after that question is
+    answered: when every reading is refused, one refused for its table sets it on a page
+    where no table was detected. A page with a detected table is excluded by the other terms.
     """
     return bool(
         p.is_born_digital
@@ -637,7 +641,6 @@ def glyph_short_reading_may_ship(p) -> bool:
         and garbled_math_suspect(p)
         and not (
             p.is_structure_class()
-            or p.native_table_structure_failed
             or getattr(p, "native_table_unverifiable", False)
             or getattr(p, "native_table_structure_defective", False)
             or getattr(p, "native_table_header_unattributed", False)
