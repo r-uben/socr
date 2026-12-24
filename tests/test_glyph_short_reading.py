@@ -25,6 +25,7 @@ from socr.core.result import (  # noqa: E402
     PageStatus,
 )
 from socr.core.state import DocumentState  # noqa: E402
+from socr.core.structure_selection import glyph_short_reading_may_ship  # noqa: E402
 from socr.judge.judge import JudgeVerdict  # noqa: E402
 from socr.math.figure_greek import figure_only_greek_families, figure_regions  # noqa: E402
 from socr.pipeline.agentic import VLMPageJudge  # noqa: E402
@@ -196,6 +197,17 @@ def _hermetic(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_other_endings_keep_their_pages(tmp_path, change) -> None:
     _out, tag = _select_page_output_tagged(_state(tmp_path, "c", **change), 1)
     assert tag is not SelectionProvenance.GLYPH_SHORT_MODEL_KEPT
+
+
+def test_a_failed_table_flag_blocks_only_a_page_that_has_a_table(tmp_path) -> None:
+    flag = {"native_table_structure_failed": True}
+    state = _state(tmp_path, "flagged", **flag)
+    kept, tag = _select_page_output_tagged(state, 1)
+    assert (kept.text, tag) == (_READING, SelectionProvenance.GLYPH_SHORT_MODEL_KEPT)
+    assert glyph_short_reading_may_ship(state.pages[1])
+    for table in ("has_tables", "native_table_unverifiable", "native_table_header_unattributed"):
+        page = _state(tmp_path, table, **flag, **{table: True}).pages[1]
+        assert not glyph_short_reading_may_ship(page), table
 
 
 def test_the_finding_survives_the_sidecar_and_is_sparse() -> None:
