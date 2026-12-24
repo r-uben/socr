@@ -1056,7 +1056,7 @@ class TableGateLaneMixin:
             )
         return demoted
 
-    def _check_row_binding_after_failed_flush(
+    def _recover_failed_flush(
         self,
         state: DocumentState,
         page_num: int,
@@ -1065,16 +1065,43 @@ class TableGateLaneMixin:
         figures_dir: Path | None,
         output_dir: Path,
         finalize: Callable[[], FinalizedPageRecord],
+        *,
+        check: bool,
     ) -> None:
-        """Run the row-binding check a failed page flush skipped, or mark the page unverified.
+        """Finish a page whose flush failed: the row-binding check if *check*, then its files.
 
-        *finalize* is the page loop's own select-and-finalize call.  It is made again to get the
-        text that ships; if that fails too, the check reads the winning output.  The page files
-        are then written once more: assemble does not rewrite them for a document whose every
-        page is withheld.
+        *finalize* is the page loop's own select-and-finalize call.  The files are written here
+        because assemble does not rewrite them for a document whose every page is withheld.
         """
         from ocr_output_contract import PAGE_MARKER_RE
 
+        if check:
+            self._check_row_binding_after_failed_flush(
+                state, page_num, ps, bo, figures_dir, finalize
+            )
+        try:
+            record = finalize()
+            body = record.output.text or ""
+            if marker := PAGE_MARKER_RE.match(body.lstrip()):
+                body = body.lstrip()[marker.end() :].lstrip("\n")
+            self._flush_page_fragment(state, page_num, body, output_dir)
+            self._flush_page_sidecar(state, page_num, output_dir, terminal=False, record=record)
+        except Exception as exc:
+            logger.warning("p%d: page files not written before assemble: %s", page_num, exc)
+
+    def _check_row_binding_after_failed_flush(
+        self,
+        state: DocumentState,
+        page_num: int,
+        ps: PageState,
+        bo: PageOutput,
+        figures_dir: Path | None,
+        finalize: Callable[[], FinalizedPageRecord],
+    ) -> None:
+        """Run the row-binding check on the text that ships, or mark the page unverified.
+
+        If the page cannot be finalized again, the check reads the winning output.
+        """
         try:
             shipped = finalize().output
         except Exception as exc:
@@ -1109,15 +1136,6 @@ class TableGateLaneMixin:
             )
             # No table was checked, so none may go unmarked as a bound sibling.
             ps.row_binding_mark_only = False
-        try:
-            record = finalize()
-            body = record.output.text or ""
-            if marker := PAGE_MARKER_RE.match(body.lstrip()):
-                body = body.lstrip()[marker.end() :].lstrip("\n")
-            self._flush_page_fragment(state, page_num, body, output_dir)
-            self._flush_page_sidecar(state, page_num, output_dir, terminal=False, record=record)
-        except Exception as exc:
-            logger.warning("p%d: page files not written before assemble: %s", page_num, exc)
 
     def _build_table_cell_adjudicator(self):
         """The blind-cell adjudicator callable, or None when it cannot run.

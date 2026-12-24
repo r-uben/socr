@@ -5278,22 +5278,28 @@ class UnifiedPipeline(
                         page_num,
                         exc,
                     )
+                    _repairs_undone = not _repairs_committed and bool(
+                        getattr(bo, "point_repaired", False)
+                    )
                     if not _repairs_committed:
                         # #1282: the repaired bytes would ship with no record.
                         self._abandon_point_repairs(ps, bo, _pre_repair_text)
                     if not ps.timings_s:
                         ps.timings_s = clock.finalize()
-                    if not _row_binding_checked:
-                        # Assemble rewrites the files, but it does not run this check.
-                        self._check_row_binding_after_failed_flush(
-                            state,
-                            page_num,
-                            ps,
-                            bo,
-                            _chart_figures_dir,
-                            output_dir,
-                            _finalize_page,
-                        )
+                    # Assemble does not run the row-binding check.  A check that read repairs
+                    # undone just now says nothing about the text that ships, unless it
+                    # withheld the page: that stands.
+                    self._recover_failed_flush(
+                        state,
+                        page_num,
+                        ps,
+                        bo,
+                        _chart_figures_dir,
+                        output_dir,
+                        _finalize_page,
+                        check=not _row_binding_checked
+                        or (_repairs_undone and not ps.row_binding_contradicted_tables),
+                    )
             finally:
                 if ps is not None and not (getattr(ps, "timings_s", None) or {}):
                     ps.timings_s = clock.finalize()

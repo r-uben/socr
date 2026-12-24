@@ -31,6 +31,7 @@ from test_gh1267_row_binding_pipeline import (
     _sidecar,
     _stable,
 )
+from test_gh1282_point_repair_pipeline import DISPLACED, DROPPED, NATIVE, _noop
 
 from socr.core import manifest
 from socr.pipeline.orchestrator import UnifiedPipeline
@@ -128,3 +129,27 @@ def test_the_failure_is_logged_where_an_operator_sees_it(
     with caplog.at_level("WARNING"), _FAILURES["finalize-once"]():
         _run(tmp_path, CLEAN_ROWS, 0, check_runs=True, out_name="failed")
     assert any("injected failure" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.parametrize("rows", [DROPPED, DISPLACED], ids=["dropped-point", "contradicted"])
+def test_a_check_of_undone_repairs_does_not_stand(tmp_path: Path, rows: list) -> None:
+    """The check passed the repaired table, then a crash undid the repair (#1282).
+
+    What ships is the unrepaired table, so the page must equal one that was never repaired.
+    """
+    with patch.object(UnifiedPipeline, "_repair_dropped_points", _noop):
+        *_, unrepaired_dir, pdf = _run(
+            tmp_path, rows, 0, check_runs=True, out_name="unrepaired", native=NATIVE
+        )
+    with patch.object(
+        UnifiedPipeline, "_commit_point_repairs", side_effect=RuntimeError("injected failure")
+    ) as commit:
+        *_, failed_dir, _ = _run(
+            tmp_path, rows, 0, check_runs=True, out_name="failed", pdf=pdf, native=NATIVE
+        )
+
+    assert commit.called
+    assert _shipped(failed_dir) == _shipped(unrepaired_dir)
+    failed, unrepaired = _sidecar(failed_dir), _sidecar(unrepaired_dir)
+    assert failed["row_binding"] == unrepaired["row_binding"]
+    assert failed["row_binding"]["p1-t0"]["outcome"] != "bound"
