@@ -714,23 +714,25 @@ def test_real_greenbook_page_4_keeps_heading_through_reflow():
 
 
 @pytest.mark.parametrize(
-    ("filename", "page_index", "good", "bad"),
+    ("filename", "page_index", "has_tables", "good", "bad"),
     [
         (
             "fed-meetings-2024-2024-07-2024-07-01-monetary-policy-report-4da09902.pdf",
             52,
+            True,
             ("$7.3 trillion", "$1.7 trillion"),
             ("7 .3", "1 .7"),
         ),
         (
             "fed-meetings-2026-2026-07-2026-07-10-monetary-policy-report.pdf",
             13,
+            False,  # three figures, no table (#1555)
             ("2.4 percent", "1.8 percent"),
             ("2. 4", "1. 8"),
         ),
     ],
 )
-def test_assessment_repairs_structured_prose(filename, page_index, good, bad):
+def test_assessment_repairs_structured_prose(filename, page_index, has_tables, good, bad):
     path = PDF_DIR / filename
     if not path.exists():
         pytest.skip("Fed source PDFs are not mounted")
@@ -738,7 +740,7 @@ def test_assessment_repairs_structured_prose(filename, page_index, good, bad):
         detector = BornDigitalDetector()
         assessment = detector._assess_page(doc[page_index], page_index + 1)
         structured = detector.extract_structured(doc[page_index]) if page_index == 52 else None
-    assert assessment.has_tables
+    assert assessment.has_tables is has_tables
     for value in good:
         assert value in assessment.native_text
     for value in bad:
