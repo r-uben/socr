@@ -39,6 +39,8 @@ from socr.pipeline._shared import (
 from socr.pipeline.agentic import is_failed_candidate
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from socr.core.config import PipelineConfig
     from socr.core.manifest import FinalizedPageRecord
     from socr.core.providers import ProviderProfile
@@ -168,6 +170,8 @@ class TableGateLaneMixin:
         def _suppress_chart_table_skeletons(
             self, state: DocumentState, page_num: int, bo: Any
         ) -> int: ...
+        def _flush_page_fragment(self, *args: Any, **kwargs: Any) -> Path: ...
+        def _flush_page_sidecar(self, *args: Any, **kwargs: Any) -> Path: ...
         def _probe_table_judge_rung_kind(self, *args: Any, **kwargs: Any) -> Any: ...
         def _record_page_judge_call(self, *args: Any, **kwargs: Any) -> Any: ...
         def _record_unresolved_binding_boundary(
@@ -1021,6 +1025,99 @@ class TableGateLaneMixin:
             unverifiable=bool(ps.row_binding_unverifiable_tables),
         )
         return True
+
+    def _check_shipped_row_binding(
+        self,
+        state: DocumentState,
+        page_num: int,
+        ps: PageState,
+        bo: PageOutput,
+        shipped: PageOutput,
+        figures_dir: Path | None,
+    ) -> bool:
+        """Run the row-binding check on *shipped*; True when it changed the page's state.
+
+        A withheld table ships the failure marker and a link to the page picture, rendered
+        exactly as the ladder withhold renders it (marker only if the render fails, as there).
+        """
+        demoted = self._run_row_binding_check(state, page_num, ps, bo, shipped)
+        if (
+            demoted
+            and ps.row_binding_contradicted_tables
+            and not getattr(ps, "d3_floor_png_ref", "")
+            and figures_dir is not None
+        ):
+            ps.d3_floor_png_ref = self._render_d3_floor_png(
+                state.handle.path,
+                page_num,
+                figures_dir,
+                stem="failed_table",
+                label="Failed table page",
+            )
+        return demoted
+
+    def _check_row_binding_after_failed_flush(
+        self,
+        state: DocumentState,
+        page_num: int,
+        ps: PageState,
+        bo: PageOutput,
+        figures_dir: Path | None,
+        output_dir: Path,
+        finalize: Callable[[], FinalizedPageRecord],
+    ) -> None:
+        """Run the row-binding check a failed page flush skipped, or mark the page unverified.
+
+        *finalize* is the page loop's own select-and-finalize call.  It is made again to get the
+        text that ships; if that fails too, the check reads the winning output.  The page files
+        are then written once more: assemble does not rewrite them for a document whose every
+        page is withheld.
+        """
+        from ocr_output_contract import PAGE_MARKER_RE
+
+        try:
+            shipped = finalize().output
+        except Exception as exc:
+            logger.warning(
+                "p%d could not be finalized for its row-binding check (%s: %s); "
+                "checking the winning output",
+                page_num,
+                type(exc).__name__,
+                exc,
+            )
+            shipped = bo
+        try:
+            self._check_shipped_row_binding(state, page_num, ps, bo, shipped, figures_dir)
+        except Exception as exc:
+            from socr.core.audit_log import AuditEvent
+
+            detail = f"row binding could not be checked (check_error:{type(exc).__name__})"
+            logger.warning("p%d: %s: %s", page_num, detail, exc)
+            state.events.append(
+                AuditEvent(
+                    page_num=page_num,
+                    kind=TABLE_ROW_BINDING_UNVERIFIABLE_KIND,
+                    engine=shipped.engine or "",
+                    detail=detail,
+                )
+            )
+            self._apply_row_binding_policy(
+                ps,
+                bo,
+                contradicted=bool(ps.row_binding_contradicted_tables),
+                unverifiable=True,
+            )
+            # No table was checked, so none may go unmarked as a bound sibling.
+            ps.row_binding_mark_only = False
+        try:
+            record = finalize()
+            body = record.output.text or ""
+            if marker := PAGE_MARKER_RE.match(body.lstrip()):
+                body = body.lstrip()[marker.end() :].lstrip("\n")
+            self._flush_page_fragment(state, page_num, body, output_dir)
+            self._flush_page_sidecar(state, page_num, output_dir, terminal=False, record=record)
+        except Exception as exc:
+            logger.warning("p%d: page files not written before assemble: %s", page_num, exc)
 
     def _build_table_cell_adjudicator(self):
         """The blind-cell adjudicator callable, or None when it cannot run.
