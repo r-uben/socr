@@ -31,7 +31,11 @@ import unicodedata
 from dataclasses import dataclass, replace
 from enum import Enum
 
-from socr.tables.native_verifier import _normalize_binding_numeric_token, is_numeric_token
+from socr.tables.native_verifier import (
+    _decoded_numeric_candidate,
+    _normalize_binding_numeric_token,
+    is_numeric_token,
+)
 from socr.tables.reconcile import _is_separator_row, _parse_grid, _split_row, find_table_blocks
 from socr.tables.star_check import StarMismatch, block_star_mismatches, mismatch_dicts
 
@@ -482,29 +486,51 @@ def _options(row: _Row, cands: list[_Cand]) -> list[tuple[_Cand, int]]:
     return out
 
 
-#: How the reason of a row demoted by :func:`_bracket_sign_mismatch` starts.
+#: How the reason of a row whose bracketed sign the layer contradicts starts.
 BRACKET_SIGN_REASON = "minus inside brackets differs from the text layer"
 
 
-def _bracket_sign_mismatch(row: _Row, opts: list[tuple[_Cand, int]]) -> str:
-    """Why *row*'s bracketed values contradict a line they were matched to, "" when none does.
+def _minus_in_brackets(token: str) -> bool | None:
+    """Is a minus printed inside the brackets of numeric *token*?  None when it has no brackets of
+    its own: those of a markdown link or of ``\\(...\\)`` math are stripped as ``_canon_number`` does."""
+    bare = _decoded_numeric_candidate(_MD_DECORATION.sub("", token.translate(_UNICODE_MINUS)))
+    return "-" in bare if bare.startswith("(") else None
+
+
+def _bracket_sign_mismatch(row: _Row, cand: _Cand, first: int) -> str:
+    """The first bracketed value of *row* whose minus differs from the line it matched, or "".
 
     ``_canon_number`` reads brackets as a minus (``(1.5)`` is ``-1.5``), so a t-statistic
     ``(-0.84)`` equals a printed ``(0.84)``.  When BOTH sides write the brackets, the minus inside
     them is the printed sign and must agree.  Brackets on one side only stay notation."""
-
-    def minus_in_brackets(token: str) -> bool | None:
-        token = html.unescape(token).translate(_UNICODE_MINUS)
-        return "-" in token if "(" in token else None
-
     shipped = [t for t in row.cell_texts if _canon_number(t) is not None]
-    for cand, first in opts:
-        printed = [w.text for w in cand.line.words[first : cand.stop] if w.num is not None]
-        for s, p in zip(shipped, printed):
-            read, layer = minus_in_brackets(s), minus_in_brackets(p)
-            if read is not None and layer is not None and read != layer:
-                return f"{BRACKET_SIGN_REASON}: {s} read, {p} printed"
+    printed = [w.text for w in cand.line.words[first : cand.stop] if w.num is not None]
+    for s, p in zip(shipped, printed):
+        read, layer = _minus_in_brackets(s), _minus_in_brackets(p)
+        if read is not None and layer is not None and read != layer:
+            return f"{s} read, {p} printed"
     return ""
+
+
+def _judge_bracket_signs(e: RowEvidence, row: _Row, opts: list[tuple[_Cand, int]]) -> RowEvidence:
+    """*e* with the bracketed signs of *row* taken into account; a conviction is left alone.
+
+    Every line the row matched prints another sign: the row is UNVERIFIABLE for that reason, also
+    when it already was for another one, so a judge's accept cannot lift the mark.  Only some do:
+    a BOUND row becomes ambiguous.  One value does not identify a line (``MIN_VALUES_TO_CONVICT``),
+    so a single-value row is a contradiction only when its label bound it."""
+    if e.verdict in CONVICTING or not opts:
+        return e
+    bound = e.verdict is RowVerdict.BOUND
+    differs = [_bracket_sign_mismatch(row, cand, first) for cand, first in opts]
+    if all(differs) and (bound or len(row.numbers) >= MIN_VALUES_TO_CONVICT):
+        also = "" if bound else f"; {e.reason}"
+        reason = f"{BRACKET_SIGN_REASON}: {differs[0]}{also}"
+    elif bound and any(differs):
+        reason = "ambiguous: the matching lines print different signs inside brackets"
+    else:
+        return e
+    return replace(e, verdict=RowVerdict.UNVERIFIABLE, reason=reason)
 
 
 def _feasible(opts: list[list[tuple[_Cand, int]]]) -> list[list[tuple[_Cand, int]]] | None:
@@ -945,6 +971,7 @@ def check_row_binding(
     chosen: dict[int, list[tuple[_Cand, int]]] = (
         {r.line_index: feas[k] for k, (r, _) in enumerate(optioned)} if feas is not None else {}
     )
+    matched = {r.line_index: o for r, o in optioned} | chosen
     anchors: list[int | None] = []
     for r in rows:
         opts = chosen.get(r.line_index) or []
@@ -1048,8 +1075,6 @@ def check_row_binding(
                 RowVerdict.UNVERIFIABLE,
                 "label not printed exactly before these values, or their line carries another stub",
             )
-        if v is RowVerdict.BOUND and (differs := _bracket_sign_mismatch(r, opts)):
-            v, why = RowVerdict.UNVERIFIABLE, differs
         evidence.append(RowEvidence(r.line_index, v, why, r.label, nat, values, c.line.index))
     # Header-position rows (adversarial pass F1; rounds 3-5). Round 5 (R2, COMPLETE JUDGEMENT): a table
     # is BOUND only if every markdown row was judged by the exact gate, so EVERY header row with a
@@ -1094,7 +1119,7 @@ def check_row_binding(
             and h.values_only
             and (has_decimal or (_has_letter(h.label_tokens) and not all_years))
         )
-        opts = _options(h, cands)
+        opts = matched[h.line_index] = _options(h, cands)
         if not opts:
             v, why, nat, line_no = (
                 RowVerdict.UNVERIFIABLE,
@@ -1126,9 +1151,12 @@ def check_row_binding(
                     RowVerdict.UNVERIFIABLE,
                     "header-position row: label not printed exactly before these cells",
                 )
-            if v is RowVerdict.BOUND and (differs := _bracket_sign_mismatch(h, opts)):
-                v, why = RowVerdict.UNVERIFIABLE, differs
         evidence.insert(0, RowEvidence(h.line_index, v, why, h.label, nat, h.cell_texts, line_no))
+    by_line = {r.line_index: r for r in shipped}
+    evidence = [
+        _judge_bracket_signs(e, by_line[e.line_index], matched.get(e.line_index, []))
+        for e in evidence
+    ]
     if any(e.verdict in CONVICTING for e in evidence):
         outcome = TableOutcome.CONTRADICTED
     # (a table with no data rows has nothing shipped to bind; the empty-table checks own it)
