@@ -482,6 +482,31 @@ def _options(row: _Row, cands: list[_Cand]) -> list[tuple[_Cand, int]]:
     return out
 
 
+#: How the reason of a row demoted by :func:`_bracket_sign_mismatch` starts.
+BRACKET_SIGN_REASON = "minus inside brackets differs from the text layer"
+
+
+def _bracket_sign_mismatch(row: _Row, opts: list[tuple[_Cand, int]]) -> str:
+    """Why *row*'s bracketed values contradict a line they were matched to, "" when none does.
+
+    ``_canon_number`` reads brackets as a minus (``(1.5)`` is ``-1.5``), so a t-statistic
+    ``(-0.84)`` equals a printed ``(0.84)``.  When BOTH sides write the brackets, the minus inside
+    them is the printed sign and must agree.  Brackets on one side only stay notation."""
+
+    def minus_in_brackets(token: str) -> bool | None:
+        token = html.unescape(token).translate(_UNICODE_MINUS)
+        return "-" in token if "(" in token else None
+
+    shipped = [t for t in row.cell_texts if _canon_number(t) is not None]
+    for cand, first in opts:
+        printed = [w.text for w in cand.line.words[first : cand.stop] if w.num is not None]
+        for s, p in zip(shipped, printed):
+            read, layer = minus_in_brackets(s), minus_in_brackets(p)
+            if read is not None and layer is not None and read != layer:
+                return f"{BRACKET_SIGN_REASON}: {s} read, {p} printed"
+    return ""
+
+
 def _feasible(opts: list[list[tuple[_Cand, int]]]) -> list[list[tuple[_Cand, int]]] | None:
     """Options of each optioned row that lie on some strictly increasing, one-to-one assignment of
     ALL optioned rows.  None when no such assignment exists (the markdown order differs from reading order)."""
@@ -1023,6 +1048,8 @@ def check_row_binding(
                 RowVerdict.UNVERIFIABLE,
                 "label not printed exactly before these values, or their line carries another stub",
             )
+        if v is RowVerdict.BOUND and (differs := _bracket_sign_mismatch(r, opts)):
+            v, why = RowVerdict.UNVERIFIABLE, differs
         evidence.append(RowEvidence(r.line_index, v, why, r.label, nat, values, c.line.index))
     # Header-position rows (adversarial pass F1; rounds 3-5). Round 5 (R2, COMPLETE JUDGEMENT): a table
     # is BOUND only if every markdown row was judged by the exact gate, so EVERY header row with a
@@ -1099,6 +1126,8 @@ def check_row_binding(
                     RowVerdict.UNVERIFIABLE,
                     "header-position row: label not printed exactly before these cells",
                 )
+            if v is RowVerdict.BOUND and (differs := _bracket_sign_mismatch(h, opts)):
+                v, why = RowVerdict.UNVERIFIABLE, differs
         evidence.insert(0, RowEvidence(h.line_index, v, why, h.label, nat, h.cell_texts, line_no))
     if any(e.verdict in CONVICTING for e in evidence):
         outcome = TableOutcome.CONTRADICTED

@@ -813,6 +813,7 @@ class TableGateLaneMixin:
         from socr.core.marks import star_mismatch_phrase
         from socr.tables.reconcile import find_table_blocks
         from socr.tables.row_binding_check import (
+            BRACKET_SIGN_REASON,
             TableOutcome,
             check_page_row_binding,
             check_page_stars_only,
@@ -898,8 +899,10 @@ class TableGateLaneMixin:
             # mark, and no TABLE_UNVERIFIED overwrite. CONTRADICTED never
             # takes this exemption (always fail-closed below), and neither does a table whose
             # significance stars the layer contradicts: the ladder's readers misread the same
-            # small glyphs, so their agreement does not settle them.
-            if outcome == TableOutcome.UNVERIFIABLE.value and not stars:
+            # small glyphs, so their agreement does not settle them. A minus the layer
+            # contradicts inside brackets is the same case.
+            _sign_differs = any(r["reason"].startswith(BRACKET_SIGN_REASON) for r in rows)
+            if outcome == TableOutcome.UNVERIFIABLE.value and not stars and not _sign_differs:
                 _accepted_sha = _ladder_accepted_sha.get(table_id, "")
                 _shipped_sha = str(payload.get("table_sha", "") or "")
                 if _accepted_sha and _shipped_sha and _accepted_sha == _shipped_sha:
