@@ -911,6 +911,13 @@ class UnifiedPipeline(
             "table_judge_rung2_binary": (
                 cfg.table_judge_rung2_binary if cfg.table_judge_ladder else None
             ),
+            # Headless HTTPS fallback model for rung 2 when the ``agy`` CLI binary
+            # is absent (e.g. Linux HPC nodes with ``GEMINI_API_KEY``). Only the
+            # public model ID (``SOCR_GEMINI_TABLE_JUDGE_MODEL``) is recorded --
+            # never the API key.
+            "table_judge_rung2_api_model": (
+                self._table_judge_gemini_api_model() if cfg.table_judge_ladder else None
+            ),
             "table_judge_timeout_sec": (
                 cfg.table_judge_timeout_sec if cfg.table_judge_ladder else None
             ),
@@ -6051,6 +6058,41 @@ class UnifiedPipeline(
 
         return UnifiedPipeline._scan_formulas(state, page_num, native_greek_counts, Counter())
 
+    @staticmethod
+    def _table_judge_gemini_api_model() -> str:
+        """Resolved model ID for the direct Gemini HTTPS table-judge fallback."""
+        from socr.judge.table_rung_gemini import gemini_api_model
+
+        return gemini_api_model()
+
+    @staticmethod
+    def _native_tail_text(state: DocumentState, page_num: int) -> str:
+        """Body native text with perpendicular edge-margin publisher watermarks stripped.
+
+        OUP/Wiley PDFs append rotated download disclaimers at the end of the
+        content stream (``... Bank of England user on 07 December 2026``),
+        which #1587 crops out of the rendered page image before OCR. Stripping
+        those margin-stamp words here lets ``_output_reaches_native_tail``
+        compare against the actual bottom-of-page body words.
+        """
+        from socr.core.margin_stamps import strip_margin_stamp_words
+        from socr.core.pdf import open_pdf
+
+        fallback = (state.pages[page_num].native_text or "") if page_num in state.pages else ""
+        try:
+            with open_pdf(state.handle.path) as doc:
+                if not (0 <= page_num - 1 < len(doc)):
+                    return fallback
+                page = doc[page_num - 1]
+                clean_words = strip_margin_stamp_words(page, page.get_text("words"))
+                joined = " ".join(
+                    str(w[4]) for w in clean_words if len(w) > 4 and str(w[4]).strip()
+                )
+                return joined or fallback
+        except Exception as exc:
+            logger.warning("native tail text scan could not read p%s: %s", page_num, exc)
+            return fallback
+
     def _build_page_judge(self, state: DocumentState):
         """Select the page judge: VLM if requested+available, else heuristics.
 
@@ -6103,6 +6145,7 @@ class UnifiedPipeline(
                         native_text_for_page=lambda n: (
                             (state.pages[n].native_text or "") if n in state.pages else ""
                         ),
+                        native_tail_text_for_page=lambda n: self._native_tail_text(state, n),
                         figure_only_greek_for_page=lambda n: self._figure_only_greek(state, n),
                         native_overbars_for_page=lambda n: self._native_overbars(state, n),
                         native_fractions_for_page=lambda n: self._native_fractions(state, n),

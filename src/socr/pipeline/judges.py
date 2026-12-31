@@ -34,6 +34,29 @@ _REAL_DEFECT_ISSUE_RE = re.compile(
     re.IGNORECASE,
 )
 _ALPHA_WORD_RE = re.compile(r"[A-Za-z]{3,}")
+_TAUTOLOGICAL_QUOTE_PAIR_RE = re.compile(
+    r"(['\"`])(?P<lhs>[^'\"`\n]+)\1\s+(?:instead of|rather than|should be)\s+\1(?P<rhs>[^'\"`\n]+)\1",
+    re.IGNORECASE,
+)
+
+
+def _is_tautological_issue(issue: str) -> bool:
+    """True when *issue* complains only of ``'X' instead of 'X'`` with byte-identical *X*."""
+    matches = list(_TAUTOLOGICAL_QUOTE_PAIR_RE.finditer(issue))
+    return bool(matches) and all(m.group("lhs") == m.group("rhs") for m in matches)
+
+
+def _is_tautological_rejection(issues: list[str]) -> bool:
+    """True when every non-empty judge issue is a pure ``'X' instead of 'X'`` self-contradiction.
+
+    Observed on headless vLLM ``Qwen3-VL-30B-A3B-Instruct`` (e.g. GKP 2020 p. 18:
+    17 lines alternating ``transcribed as '-0.83%' instead of '-0.83%'`` and
+    ``'0.53' instead of '0.53'``). Any issue without an identical quoted pair --
+    or any distinct pair such as ``'-0.83%' instead of '0.83%'`` or ``'no' instead
+    of 'no crisis'`` -- disqualifies the override and keeps the normal verdict.
+    """
+    cleaned = [i.strip() for i in issues if i and i.strip()]
+    return bool(cleaned) and all(_is_tautological_issue(issue) for issue in cleaned)
 
 
 def _is_pure_false_truncation(issues: list[str]) -> bool:
@@ -183,6 +206,7 @@ class VLMPageJudge:
         native_overbars_for_page: Callable[[int], Counter[str]] | None = None,
         native_fractions_for_page: Callable[[int], list] | None = None,
         native_greek_counts_for_page: Callable[[int], Counter[str]] | None = None,
+        native_tail_text_for_page: Callable[[int], str] | None = None,
     ) -> None:
         self._judge = judge
         self._render_image = render_image
@@ -194,6 +218,7 @@ class VLMPageJudge:
         self._native_overbars_for_page = native_overbars_for_page
         self._native_fractions_for_page = native_fractions_for_page
         self._native_greek_counts_for_page = native_greek_counts_for_page
+        self._native_tail_text_for_page = native_tail_text_for_page
 
     def _record(self, page_num: int, build_record: Callable[[], dict]) -> None:
         """Hand one call record to the recorder. The record is BUILT in here, inside the same
@@ -250,6 +275,7 @@ class VLMPageJudge:
             JUDGE_CALL_ERROR,
             JUDGE_CALL_TIMEOUT,
             JUDGE_CALL_VERDICT,
+            JudgeReplyUnparseableError,
             judge_call_record,
         )
 
@@ -271,6 +297,22 @@ class VLMPageJudge:
                 ),
             )
             raise
+        if not verdict.faithful and _is_tautological_rejection(verdict.issues):
+            exc = JudgeReplyUnparseableError(
+                f"judge rejected with purely tautological issues: {verdict.issues[0][:160]}",
+                raw=verdict.raw or "",
+            )
+            self._record(
+                output.page_num,
+                lambda exc=exc: judge_call_record(
+                    page_num=output.page_num,
+                    outcome=JUDGE_CALL_ERROR,
+                    judge=self._judge,
+                    reading=output.text,
+                    error=exc,
+                ),
+            )
+            raise exc
         self._record(
             output.page_num,
             lambda: judge_call_record(
@@ -290,7 +332,15 @@ class VLMPageJudge:
             except Exception:
                 native_text = ""
         if not faithful and native_text and _is_pure_false_truncation(verdict.issues):
-            if _output_reaches_native_tail(output.text, native_text):
+            tail_native_text = ""
+            if self._native_tail_text_for_page is not None:
+                try:
+                    tail_native_text = self._native_tail_text_for_page(output.page_num) or ""
+                except Exception:
+                    tail_native_text = ""
+            if not tail_native_text:
+                tail_native_text = native_text
+            if _output_reaches_native_tail(output.text, tail_native_text):
                 logger.info(
                     "p%d (%s): overriding false end-of-page truncation rejection "
                     "(output reaches native text tail)",
