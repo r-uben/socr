@@ -1484,6 +1484,7 @@ class PageArtifactsMixin:
             ]
             if pages_needing_words:
                 from socr.core.margin_stamps import strip_margin_stamp_words
+                from socr.tables.structure_check import words_for_table_truncation
 
                 doc = open_pdf(state.handle.path)
                 try:
@@ -1494,6 +1495,9 @@ class PageArtifactsMixin:
                         page_obj = doc[page_num - 1]
                         ps.native_words = strip_margin_stamp_words(
                             page_obj, page_obj.get_text("words")
+                        )
+                        ps.table_truncation_words = words_for_table_truncation(
+                            page_obj, ps.native_words
                         )
                 finally:
                     doc.close()

@@ -84,6 +84,21 @@ class TableWithholdLaneMixin:
         # escalation call a rung --max-cost-per-page had priced out of routing.
         return ladder, self._resolve_table_escalation_provider(ladder)
 
+    def _resolve_table_escalation_providers(self, ladder: list) -> tuple:
+        """All eligible non-local per-page providers from *ladder*, cheapest first.
+
+        When an earlier $0 or unconfigured rung (e.g. ``gemma-cloud`` returning
+        ``engine='native'`` or CLI error) fails to produce an escalation
+        reading, ``_escalate_table_page`` advances to the next eligible profile
+        in this tuple rather than aborting after the first candidate.
+        """
+        if not getattr(self.config, "escalate_ambiguous_tables", False):
+            return ()
+        from socr.core.providers import TIER_LOCAL
+
+        candidates = [p for p in ladder if p.tier != TIER_LOCAL and p.supports_per_page]
+        return tuple(sorted(candidates, key=lambda p: p.cost_per_page_usd))
+
     def _resolve_table_escalation_provider(self, ladder: list):
         """Cheapest non-local provider from the ALREADY tier- and cost-filtered ladder.
 
@@ -97,14 +112,8 @@ class TableWithholdLaneMixin:
         cannot suppress the lane; ``--strict-local`` and ``--max-cost-per-page``
         both suppress it for free this way.
         """
-        if not getattr(self.config, "escalate_ambiguous_tables", False):
-            return None
-        from socr.core.providers import TIER_LOCAL
-
-        candidates = [p for p in ladder if p.tier != TIER_LOCAL and p.supports_per_page]
-        if not candidates:
-            return None
-        return min(candidates, key=lambda p: p.cost_per_page_usd)
+        providers = self._resolve_table_escalation_providers(ladder)
+        return providers[0] if providers else None
 
     def _table_page_needs_escalation(
         self, state: DocumentState, page_num: int, page, ps, bo

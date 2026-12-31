@@ -733,6 +733,64 @@ def _falls_short(count: int, native_rows: int, corroboration_min: float) -> bool
     return count < math.ceil(native_rows * corroboration_min)
 
 
+def words_for_table_truncation(page, words: list | None = None) -> list:
+    """Prepare native *words* for ``table_truncated`` term (b).
+
+    1. Exclude words whose centre lies inside a vector chart/diagram region
+       (``socr.math.figure_greek.figure_regions``), so multi-panel chart axis
+       ticks and legends on mixed table+figure pages (e.g. Boissay et al.
+       RESTUD rdag042 pp. 44-45) are not counted as missing table rows.
+       ``figure_regions`` already excludes ruled tables and running-text frames.
+    2. Project surviving words into the page's upright reading frame
+       (``upright_rotation_for``), so 90-degree landscape tables group row
+       bands along the reading row axis rather than treating vertical columns
+       as rows.
+
+    Any geometry error leaves the word list unmasked / unrotated (fail-safe).
+    """
+    if words is None:
+        if page is None:
+            return []
+        try:
+            from socr.core.margin_stamps import strip_margin_stamp_words
+
+            words = strip_margin_stamp_words(page, page.get_text("words"))
+        except Exception:
+            return []
+    if not words:
+        return []
+    kept = list(words)
+    if page is not None:
+        try:
+            from socr.math.figure_greek import figure_regions
+
+            f_boxes = figure_regions(page)
+        except Exception:
+            f_boxes = []
+        if f_boxes:
+            kept = [
+                w
+                for w in kept
+                if not any(
+                    r.x0 <= (w[0] + w[2]) / 2.0 <= r.x1 and r.y0 <= (w[1] + w[3]) / 2.0 <= r.y1
+                    for r in f_boxes
+                )
+            ]
+        if not kept:
+            return []
+        try:
+            from socr.core.born_digital import upright_rotation_for
+            from socr.tables.reconstruct import _rotate_word_bbox, _words_center
+
+            rotation = upright_rotation_for(page)
+            if rotation != 0:
+                cx, cy = _words_center(kept)
+                kept = [_rotate_word_bbox(w, cx, cy, rotation) for w in kept]
+        except Exception:
+            pass
+    return kept
+
+
 def table_truncated(output_md: str, words: list | None) -> bool:
     """TICKET-A2 (#645): whether *output_md* looks like it was cut off
     mid-emission rather than being a complete (if otherwise defective)
@@ -762,6 +820,8 @@ def table_output_defect(
     words: list | None,
     rules: list[tuple[float, float, float]] | None = None,
     is_menu_band: Callable[[list], bool] | None = None,
+    *,
+    truncation_words: list | None = None,
 ) -> str:
     """Whether *output_md* (the text about to ship) has a structural defect.
 
@@ -833,7 +893,8 @@ def table_output_defect(
     if content_defect:
         return content_defect
 
-    if table_truncated(output_md, words):
+    t_words = words if truncation_words is None else truncation_words
+    if table_truncated(output_md, t_words):
         return DEFECT_TABLE_TRUNCATED
 
     reports = check_markdown(output_md)

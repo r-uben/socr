@@ -2166,7 +2166,15 @@ class UnifiedPipeline(
         from socr.pipeline.agentic import _provider_call_never_ran
         from socr.tables.escalation_decision import decide_escalation
 
-        def _record_attempt_cost() -> None:
+        profiles = (
+            tuple(profile)
+            if isinstance(profile, (list, tuple))
+            else ((profile,) if profile is not None else ())
+        )
+        if not profiles:
+            return False, bo
+
+        def _record_attempt_cost(active_profile) -> None:
             # GH-160 round 2: `run_provider` was actually invoked on every path
             # below this point -- timeout, wrong-engine, empty/non-success, and
             # accepted/rejected alike -- so all of them are billable. Recording
@@ -2176,11 +2184,11 @@ class UnifiedPipeline(
             state.record_engine_run(
                 EngineResult(
                     document_path=pdf_path,
-                    engine=profile.engine.value,
+                    engine=active_profile.engine.value,
                     status=DocumentStatus.SUCCESS,
                     pages=[],
                     pages_processed=1,
-                    cost=profile.cost_per_page_usd,
+                    cost=active_profile.cost_per_page_usd,
                 ),
                 page_nums=[page_num],
             )
@@ -2188,6 +2196,10 @@ class UnifiedPipeline(
         try:
             from socr.core.pdf import open_pdf
 
+            selected_profile = None
+            out = None
+            decision = None
+            mark_not_received_on_exhaust = False
             with open_pdf(pdf_path) as doc:
                 page = doc[page_num - 1]
                 if needs_escalation is None:
@@ -2197,229 +2209,252 @@ class UnifiedPipeline(
                 if not needs_escalation:
                     return False, bo
 
-                # #1394 / cost audit: never double-call a paid engine on a page
-                # where ``route_page`` already ran a real paid call (measured
-                # 0/61 yield after Gemini won). Keep the incumbent, record
-                # ``table_escalation_refused`` (in ``TABLE_DISTRUST_KINDS``) and
-                # mark escalation not received so the suspect table stays
-                # untrusted in ``tables_trust.json`` rather than silently
-                # going trusted. Skipped $0 paid stubs (judge breaker open,
-                # paid escalation blocked, quota non-run) do NOT count as a
-                # paid call that ran, so the table lane still fires for them.
-                if is_paid_profile(profile) and self._page_had_real_paid_attempt(ps):
-                    logger.info(
-                        "p%d: skipping redundant paid table escalation (%s); "
-                        "page already had a paid reading",
-                        page_num,
-                        profile.engine.value,
-                    )
-                    state.events.append(
-                        AuditEvent(
-                            page_num=page_num,
-                            kind="table_escalation_refused",
-                            engine=profile.engine.value,
-                            detail=(
-                                "paid reading already taken on this page; "
-                                "skipping redundant paid table escalation"
-                            ),
+                for idx, cand_profile in enumerate(profiles):
+                    has_next = idx + 1 < len(profiles)
+                    # #1394 / cost audit: never double-call a paid engine on a page
+                    # where ``route_page`` already ran a real paid call (measured
+                    # 0/61 yield after Gemini won). Keep the incumbent, record
+                    # ``table_escalation_refused`` (in ``TABLE_DISTRUST_KINDS``) and
+                    # mark escalation not received so the suspect table stays
+                    # untrusted in ``tables_trust.json`` rather than silently
+                    # going trusted. Skipped $0 paid stubs (judge breaker open,
+                    # paid escalation blocked, quota non-run) do NOT count as a
+                    # paid call that ran, so the table lane still fires for them.
+                    if is_paid_profile(cand_profile) and self._page_had_real_paid_attempt(ps):
+                        logger.info(
+                            "p%d: skipping redundant paid table escalation (%s); "
+                            "page already had a paid reading",
+                            page_num,
+                            cand_profile.engine.value,
                         )
-                    )
-                    self._mark_escalation_not_received(ps)
-                    return False, bo
-
-                # GH-851: evidence of a wedge, not of one slow page. An earlier
-                # call this document abandoned at the outer deadline is either
-                # still running (a wedge: launching a second call on top of an
-                # unresponsive provider only stacks another stuck worker) or it
-                # has finished (merely slow: the lane is open again). No count
-                # and no duration constant -- ``Future.done()`` is observed
-                # directly. The page that loses its escalation here says so on
-                # the record; it is never silent.
-                if abandoned:
-                    outstanding = [a for a in abandoned if not a.future.done()]
-                    abandoned[:] = outstanding
-                    if outstanding:
-                        first = outstanding[0]
-                        state.events.append(
-                            AuditEvent(
-                                page_num=page_num,
-                                kind="table_escalation_withheld",
-                                engine=profile.engine.value,
-                                detail=(
-                                    f"escalation withheld: the call abandoned on p{first.page_num} "
-                                    f"{time.monotonic() - first.started:.0f}s ago is still "
-                                    "outstanding (provider presumed wedged); this page keeps its "
-                                    "incumbent table"
-                                ),
-                            )
-                        )
-                        self._mark_escalation_not_received(ps)
-                        return True, bo
-
-                # GH-160: the profile itself was already priced under
-                # --max-cost-per-page by ``_resolve_table_escalation_provider``,
-                # but a per-page cap says nothing about what the DOCUMENT has
-                # left under --cost-budget. Same fail-closed rule the generic
-                # OCR branch and the equation lane apply (see
-                # ``_equation_lane_remaining_budget``): an unmetered earlier
-                # call makes the remaining budget unknowable, so it is treated
-                # as zero rather than as unlimited.
-                if self.config.cost_budget > 0:
-                    total_cost = state.total_cost
-                    remaining = (
-                        0.0
-                        if total_cost is None
-                        else max(self.config.cost_budget - total_cost, 0.0)
-                    )
-                    if remaining < profile.cost_per_page_usd:
                         state.events.append(
                             AuditEvent(
                                 page_num=page_num,
                                 kind="table_escalation_refused",
-                                engine=profile.engine.value,
+                                engine=cand_profile.engine.value,
                                 detail=(
-                                    f"remaining budget ${remaining:.4f} < escalation rung "
-                                    f"price ${profile.cost_per_page_usd:.4f}"
+                                    "paid reading already taken on this page; "
+                                    "skipping redundant paid table escalation"
                                 ),
                             )
                         )
+                        if has_next:
+                            mark_not_received_on_exhaust = True
+                            continue
+                        self._mark_escalation_not_received(ps)
                         return False, bo
-                # #1205 round 1 (r-uben M4/M5): the backstop moved ABOVE the
-                # call. ``decide_escalation`` grades the candidate against this page's
-                # own text layer, so on a suspect page there is nothing that could keep
-                # a candidate -- and refusing AFTER ``submit_daemon`` billed a provider
-                # for a reading already decided against is pure waste. Production
-                # reaches this only through the guarded ``_table_page_needs_escalation``
-                # (so ``needs_escalation`` is already False), which is why it is a
-                # backstop; a caller that forces ``needs_escalation=True`` lands here.
-                if not self._table_layer_is_evidence(ps):
-                    state.events.append(
-                        AuditEvent(
-                            page_num=page_num,
-                            kind="table_escalation_refused",
-                            engine=profile.engine.value,
-                            detail=(
-                                "this page's text layer is an earlier OCR run (or a "
-                                "failed detection scan): it is neither ground truth nor "
-                                "a value oracle, so no candidate could be judged; the "
-                                "escalation is not attempted and the incumbent ships"
-                            ),
-                            data={"gate": "none", "delta": None},
+
+                    # GH-851: evidence of a wedge, not of one slow page. An earlier
+                    # call this document abandoned at the outer deadline is either
+                    # still running (a wedge: launching a second call on top of an
+                    # unresponsive provider only stacks another stuck worker) or it
+                    # has finished (merely slow: the lane is open again). No count
+                    # and no duration constant -- ``Future.done()`` is observed
+                    # directly. The page that loses its escalation here says so on
+                    # the record; it is never silent.
+                    if abandoned:
+                        outstanding = [a for a in abandoned if not a.future.done()]
+                        abandoned[:] = outstanding
+                        if outstanding:
+                            first = outstanding[0]
+                            state.events.append(
+                                AuditEvent(
+                                    page_num=page_num,
+                                    kind="table_escalation_withheld",
+                                    engine=cand_profile.engine.value,
+                                    detail=(
+                                        f"escalation withheld: the call abandoned on p{first.page_num} "
+                                        f"{time.monotonic() - first.started:.0f}s ago is still "
+                                        "outstanding (provider presumed wedged); this page keeps its "
+                                        "incumbent table"
+                                    ),
+                                )
+                            )
+                            self._mark_escalation_not_received(ps)
+                            return True, bo
+
+                    # GH-160: the profile itself was already priced under
+                    # --max-cost-per-page by ``_resolve_table_escalation_provider``,
+                    # but a per-page cap says nothing about what the DOCUMENT has
+                    # left under --cost-budget. Same fail-closed rule the generic
+                    # OCR branch and the equation lane apply (see
+                    # ``_equation_lane_remaining_budget``): an unmetered earlier
+                    # call makes the remaining budget unknowable, so it is treated
+                    # as zero rather than as unlimited.
+                    if self.config.cost_budget > 0:
+                        total_cost = state.total_cost
+                        remaining = (
+                            0.0
+                            if total_cost is None
+                            else max(self.config.cost_budget - total_cost, 0.0)
                         )
-                    )
+                        if remaining < cand_profile.cost_per_page_usd:
+                            state.events.append(
+                                AuditEvent(
+                                    page_num=page_num,
+                                    kind="table_escalation_refused",
+                                    engine=cand_profile.engine.value,
+                                    detail=(
+                                        f"remaining budget ${remaining:.4f} < escalation rung "
+                                        f"price ${cand_profile.cost_per_page_usd:.4f}"
+                                    ),
+                                )
+                            )
+                            if has_next:
+                                continue
+                            if mark_not_received_on_exhaust:
+                                self._mark_escalation_not_received(ps)
+                            return False, bo
+                    # #1205 round 1 (r-uben M4/M5): the backstop moved ABOVE the
+                    # call. ``decide_escalation`` grades the candidate against this page's
+                    # own text layer, so on a suspect page there is nothing that could keep
+                    # a candidate -- and refusing AFTER ``submit_daemon`` billed a provider
+                    # for a reading already decided against is pure waste. Production
+                    # reaches this only through the guarded ``_table_page_needs_escalation``
+                    # (so ``needs_escalation`` is already False), which is why it is a
+                    # backstop; a caller that forces ``needs_escalation=True`` lands here.
+                    if not self._table_layer_is_evidence(ps):
+                        state.events.append(
+                            AuditEvent(
+                                page_num=page_num,
+                                kind="table_escalation_refused",
+                                engine=cand_profile.engine.value,
+                                detail=(
+                                    "this page's text layer is an earlier OCR run (or a "
+                                    "failed detection scan): it is neither ground truth nor "
+                                    "a value oracle, so no candidate could be judged; the "
+                                    "escalation is not attempted and the incumbent ships"
+                                ),
+                                data={"gate": "none", "delta": None},
+                            )
+                        )
+                        self._mark_escalation_not_received(ps)
+                        return False, bo
+                    incumbent_text = bo.text or ""
+
+                    # A cloud CLI has no timeout of its own and was observed wedged for
+                    # 97 minutes. Escalation runs inline in the page-major loop, so an
+                    # unbounded call stalls the entire document. The worker is released
+                    # rather than joined: the subprocess may outlive us, but the loop
+                    # must not.
+                    deadline = float(getattr(self.config, "escalation_timeout_sec", 120.0))
+                    started = time.monotonic()
+                    # GH-974: a daemon thread, so an abandoned call cannot hold the
+                    # interpreter open at exit. The Future is what #851 inspects.
+                    future = submit_daemon(run_provider, cand_profile, page_num)
+                    try:
+                        out = future.result(timeout=deadline)
+                    except concurrent.futures.TimeoutError:
+                        # GH-851: ONE slow call is not evidence of a wedge. Remember
+                        # the abandoned future; the next qualifying page decides
+                        # from whether it has finished (see above).
+                        if abandoned is not None:
+                            abandoned.append(_AbandonedEscalation(future, page_num, started))
+                        state.events.append(
+                            AuditEvent(
+                                page_num=page_num,
+                                kind="table_escalation_timeout",
+                                engine=cand_profile.engine.value,
+                                detail=(
+                                    f"escalation exceeded {deadline:.0f}s; call abandoned, this "
+                                    "page keeps its incumbent table. The lane stays open for later "
+                                    "pages unless this call is still outstanding when one needs it"
+                                ),
+                            )
+                        )
+                        _record_attempt_cost(cand_profile)
+                        self._mark_escalation_not_received(ps)
+                        return False, bo
+                    except Exception:
+                        # GH-160 round 3: `run_provider` raised something OTHER than
+                        # a timeout (e.g. an API error surfaced by `.result()`). The
+                        # call was still launched -- and may have partially billed
+                        # before failing -- so it is billable the same way a timeout
+                        # is; only the OUTER function-level handler is left to log
+                        # and keep the incumbent, so record the attempt here before
+                        # re-raising into it.
+                        _record_attempt_cost(cand_profile)
+                        raise
+
+                    # `_run_engine_on_pages` converts a failed engine call into a
+                    # native-text PageOutput. Assigning that would replace a structured
+                    # table with flattened native text - silent content loss - so the
+                    # candidate is only considered when the intended engine actually
+                    # answered.
+                    if out is None or out.engine != cand_profile.engine.value:
+                        state.events.append(
+                            AuditEvent(
+                                page_num=page_num,
+                                kind="table_escalation_refused",
+                                engine=cand_profile.engine.value,
+                                detail=(
+                                    f"provider returned engine={getattr(out, 'engine', None)!r}; "
+                                    "not the escalation engine, candidate discarded"
+                                ),
+                            )
+                        )
+                        call_actually_ran = out is None or (
+                            not _provider_call_never_ran(out)
+                            and not (
+                                out.engine == "native"
+                                and out.failure_mode == FailureMode.MODEL_UNAVAILABLE
+                            )
+                        )
+                        if call_actually_ran:
+                            _record_attempt_cost(cand_profile)
+                        if has_next and not (is_paid_profile(cand_profile) and call_actually_ran):
+                            continue
+                        return False, bo
+                    if out.status is not PageStatus.SUCCESS or not (out.text or "").strip():
+                        state.events.append(
+                            AuditEvent(
+                                page_num=page_num,
+                                kind="table_escalation_refused",
+                                engine=cand_profile.engine.value,
+                                detail=f"candidate status={out.status}, no usable text",
+                            )
+                        )
+                        # A circuit-blocked or cap-blocked non-run (PageStatus.ERROR +
+                        # MODEL_UNAVAILABLE + empty text) never sent an API call; do not
+                        # record phantom page_cost_usd.
+                        call_actually_ran = not _provider_call_never_ran(out)
+                        if call_actually_ran:
+                            _record_attempt_cost(cand_profile)
+                        if has_next and not (is_paid_profile(cand_profile) and call_actually_ran):
+                            continue
+                        return False, bo
+
+                    # #688: the escalation candidate crosses the same boundary
+                    # before ``decide_escalation`` measures it, so the comparison
+                    # and the promoted bytes are the canonical ones. #635 crosses
+                    # with it: a rung that re-emits the empty chart grid must not
+                    # be able to reintroduce it by winning the comparison.
+                    canonicalize_candidate(out)
+                    # #734 Stage B runs FIRST at every seam: it checks what the
+                    # MODEL wrote, before Stage 0 substitutes anything of socr's.
+                    self._reconcile_chart_table_grids(state, page_num, out)
+                    self._suppress_chart_table_skeletons(state, page_num, out)
+
+                    try:
+                        decision = decide_escalation(page, incumbent_text, out.text)
+                    except Exception:
+                        # GH-160 round 3: the provider ALREADY answered successfully
+                        # by this point (the SUCCESS/non-empty checks above passed)
+                        # -- a raise while comparing candidates must not make that
+                        # completed, billable call disappear from the document's
+                        # spend. The outer function-level handler still logs the
+                        # failure and keeps the incumbent text; this only ensures
+                        # the attempt is metered before that happens.
+                        _record_attempt_cost(cand_profile)
+                        raise
+                    selected_profile = cand_profile
+                    break
+
+            if selected_profile is None or out is None or decision is None:
+                if mark_not_received_on_exhaust:
                     self._mark_escalation_not_received(ps)
-                    return False, bo
-                incumbent_text = bo.text or ""
-
-                # A cloud CLI has no timeout of its own and was observed wedged for
-                # 97 minutes. Escalation runs inline in the page-major loop, so an
-                # unbounded call stalls the entire document. The worker is released
-                # rather than joined: the subprocess may outlive us, but the loop
-                # must not.
-                deadline = float(getattr(self.config, "escalation_timeout_sec", 120.0))
-                started = time.monotonic()
-                # GH-974: a daemon thread, so an abandoned call cannot hold the
-                # interpreter open at exit. The Future is what #851 inspects.
-                future = submit_daemon(run_provider, profile, page_num)
-                try:
-                    out = future.result(timeout=deadline)
-                except concurrent.futures.TimeoutError:
-                    # GH-851: ONE slow call is not evidence of a wedge. Remember
-                    # the abandoned future; the next qualifying page decides
-                    # from whether it has finished (see above).
-                    if abandoned is not None:
-                        abandoned.append(_AbandonedEscalation(future, page_num, started))
-                    state.events.append(
-                        AuditEvent(
-                            page_num=page_num,
-                            kind="table_escalation_timeout",
-                            engine=profile.engine.value,
-                            detail=(
-                                f"escalation exceeded {deadline:.0f}s; call abandoned, this "
-                                "page keeps its incumbent table. The lane stays open for later "
-                                "pages unless this call is still outstanding when one needs it"
-                            ),
-                        )
-                    )
-                    _record_attempt_cost()
-                    self._mark_escalation_not_received(ps)
-                    return False, bo
-                except Exception:
-                    # GH-160 round 3: `run_provider` raised something OTHER than
-                    # a timeout (e.g. an API error surfaced by `.result()`). The
-                    # call was still launched -- and may have partially billed
-                    # before failing -- so it is billable the same way a timeout
-                    # is; only the OUTER function-level handler is left to log
-                    # and keep the incumbent, so record the attempt here before
-                    # re-raising into it.
-                    _record_attempt_cost()
-                    raise
-
-                # `_run_engine_on_pages` converts a failed engine call into a
-                # native-text PageOutput. Assigning that would replace a structured
-                # table with flattened native text - silent content loss - so the
-                # candidate is only considered when the intended engine actually
-                # answered.
-                if out is None or out.engine != profile.engine.value:
-                    state.events.append(
-                        AuditEvent(
-                            page_num=page_num,
-                            kind="table_escalation_refused",
-                            engine=profile.engine.value,
-                            detail=(
-                                f"provider returned engine={getattr(out, 'engine', None)!r}; "
-                                "not the escalation engine, candidate discarded"
-                            ),
-                        )
-                    )
-                    if out is None or (
-                        not _provider_call_never_ran(out)
-                        and not (
-                            out.engine == "native"
-                            and out.failure_mode == FailureMode.MODEL_UNAVAILABLE
-                        )
-                    ):
-                        _record_attempt_cost()
-                    return False, bo
-                if out.status is not PageStatus.SUCCESS or not (out.text or "").strip():
-                    state.events.append(
-                        AuditEvent(
-                            page_num=page_num,
-                            kind="table_escalation_refused",
-                            engine=profile.engine.value,
-                            detail=f"candidate status={out.status}, no usable text",
-                        )
-                    )
-                    # A circuit-blocked or cap-blocked non-run (PageStatus.ERROR +
-                    # MODEL_UNAVAILABLE + empty text) never sent an API call; do not
-                    # record phantom page_cost_usd.
-                    if not _provider_call_never_ran(out):
-                        _record_attempt_cost()
-                    return False, bo
-
-                # #688: the escalation candidate crosses the same boundary
-                # before ``decide_escalation`` measures it, so the comparison
-                # and the promoted bytes are the canonical ones. #635 crosses
-                # with it: a rung that re-emits the empty chart grid must not
-                # be able to reintroduce it by winning the comparison.
-                canonicalize_candidate(out)
-                # #734 Stage B runs FIRST at every seam: it checks what the
-                # MODEL wrote, before Stage 0 substitutes anything of socr's.
-                self._reconcile_chart_table_grids(state, page_num, out)
-                self._suppress_chart_table_skeletons(state, page_num, out)
-
-                try:
-                    decision = decide_escalation(page, incumbent_text, out.text)
-                except Exception:
-                    # GH-160 round 3: the provider ALREADY answered successfully
-                    # by this point (the SUCCESS/non-empty checks above passed)
-                    # -- a raise while comparing candidates must not make that
-                    # completed, billable call disappear from the document's
-                    # spend. The outer function-level handler still logs the
-                    # failure and keeps the incumbent text; this only ensures
-                    # the attempt is metered before that happens.
-                    _record_attempt_cost()
-                    raise
+                return False, bo
+            profile = selected_profile
 
             # Cost is recorded by hand: `route_page` does this for ladder calls, and
             # a bare `run_provider` does not, so without it the document
@@ -2429,7 +2464,7 @@ class UnifiedPipeline(
             # (round 5). GH-160 round 2: the timeout/wrong-engine/empty-status
             # early returns above record their own attempt via
             # ``_record_attempt_cost`` since they exit before this line.
-            _record_attempt_cost()
+            _record_attempt_cost(profile)
 
             if not decision.accepted:
                 if not self.config.quiet:
@@ -3981,6 +4016,7 @@ class UnifiedPipeline(
 
             available = [p for p in available if p.tier == TIER_LOCAL]
         ladder, _escalation_profile = self._build_ladder_and_escalation_profile(available)
+        _escalation_profiles = self._resolve_table_escalation_providers(ladder)
         _escalation_abandoned: list[_AbandonedEscalation] = []
 
         no_ocr_provider_pages: set[int] = set()
@@ -5024,7 +5060,7 @@ class UnifiedPipeline(
                             page_num,
                             ps,
                             bo,
-                            _escalation_profile,
+                            _escalation_profiles,
                             run_provider,
                             state.handle.path,
                             needs_escalation=_needs_escalation,

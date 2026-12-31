@@ -815,7 +815,10 @@ def _truncated_grid_reading_ids(p) -> frozenset[int]:
     # (``_final_row_truncated``) reads the candidate's own markdown and nothing else,
     # so it keeps firing. Passing no words is exactly what this scorer sees on a page
     # with no text layer, which it already handles.
-    words = (getattr(p, "native_words", None) or []) if layer_is_admissible_evidence(p) else []
+    raw_trunc_words = getattr(p, "table_truncation_words", None)
+    if raw_trunc_words is None:
+        raw_trunc_words = getattr(p, "native_words", None)
+    words = (raw_trunc_words or []) if layer_is_admissible_evidence(p) else []
     seen: set[int] = set()
     universe: list[PageOutput] = []
     for out in [p.best_output, *p.attempts]:
