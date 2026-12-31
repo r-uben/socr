@@ -5821,7 +5821,9 @@ class UnifiedPipeline(
             if not has_cli_engine(engine_type):
                 unservable.append(engine_type)
                 continue
-            if engine_type is EngineType.QWEN and pinned_cloud_qwen_model(self.config):
+            if engine_type is EngineType.QWEN and (
+                pinned_cloud_qwen_model(self.config) or cloud_pinned_qwen_refusal(self.config)
+            ):
                 # GH-905 (cubic P1): an explicit cloud pin is judged on THAT model,
                 # not on the local build. Policy comes first: a refused pin keeps
                 # the rung in ``available`` so ``_refuse_cloud_pinned_qwen_rung``

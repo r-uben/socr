@@ -80,7 +80,10 @@ The thinking build never terminates — the timeout guard is its only defence.
 - **Hard / scanned / math pages:** local `qwen3-vl:30b-a3b-instruct` (free). A cloud Qwen
   model is reached only by an explicit `--qwen-model <tag>:cloud` pin, which is treated as
   cloud egress: refused (console line plus a `qwen_cloud_pin_refused` audit event) under
-  `--strict-local` or an explicit `--max-cost-per-page 0`.
+  `--strict-local` or an explicit `--max-cost-per-page 0`. `--qwen-backend api`
+  (DashScope/OpenRouter) is refused the same way, and `auto` resolves to `ollama` (or to
+  vLLM when `VLLM_BASE_URL` is set) under those flags instead of being left to `qwen-ocr`,
+  whose own `auto` can fall back to the cloud API.
 - **Escalation:** `marker` (local layout OCR), then `gemma4:31b-cloud` (Ollama Cloud),
   then `gemini-4-hydrogen` (~$0.0207/page) when local Qwen is unavailable or rejected.
 - **Offline verification (`src/socr/refinalize/`):** finished runs can be audited and

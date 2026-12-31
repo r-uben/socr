@@ -254,7 +254,8 @@ def common_options(f):
         "--qwen-backend",
         type=click.Choice(["auto", "ollama", "vllm", "api"]),
         default=None,
-        help="Backend for the qwen engine",
+        help="Backend for the qwen engine. 'api' is a cloud provider (DashScope/OpenRouter) "
+        "and is refused under --strict-local / --max-cost-per-page 0.",
     )(f)
     f = click.option(
         "--qwen-vllm-url",

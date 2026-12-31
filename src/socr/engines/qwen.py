@@ -42,6 +42,8 @@ OLLAMA_MODEL = "qwen3-vl:30b-a3b-instruct"
 _LOCAL_BACKENDS: frozenset[str] = frozenset({"auto", "ollama"})
 #: Public name of the same set, for callers outside this package (#1080).
 LOCAL_BACKENDS = _LOCAL_BACKENDS
+#: The one qwen-ocr backend that is always a cloud provider (DashScope or OpenRouter).
+CLOUD_BACKEND = "api"
 
 
 def _probe_cloud(model: str) -> tuple[bool, str]:
@@ -143,8 +145,12 @@ def resolve_qwen_intent(config: PipelineConfig) -> tuple[str, str]:
     this one answer: ``_build_command`` builds ``--backend``/``--model`` from it,
     ``process_document`` gates availability on it, and ``resolved_provenance`` records it.
     An explicit backend is never rewritten, in either direction.
+
+    When the run forbids cloud calls, any other ``auto`` resolves to ``"ollama"``.
+    qwen-ocr's own ``auto`` tries vLLM, Ollama, then the cloud API, so a stopped Ollama
+    would otherwise send the page to a cloud provider.
     """
-    from socr.core.providers import qwen_auto_resolves_to_openai
+    from socr.core.providers import cloud_forbidden_by, qwen_auto_resolves_to_openai
 
     backend = config.qwen_backend
     model = config.qwen_model
@@ -160,6 +166,8 @@ def resolve_qwen_intent(config: PipelineConfig) -> tuple[str, str]:
     # drift inverted.
     if backend == "auto" and qwen_auto_resolves_to_openai(config):
         backend = "vllm"
+    elif backend == "auto" and cloud_forbidden_by(config):
+        backend = "ollama"
 
     if config.qwen_model_pinned:
         # Explicit user override — honour it verbatim, regardless of backend.
@@ -242,22 +250,27 @@ class QwenEngine(BaseEngine):
         ``resolve_qwen_intent`` already rewrote it -- the third copy of the same
         rule, disagreeing with the other two. An explicit ``ollama`` still
         requires the local model.
-        """
-        resolved_backend, _resolved_model = resolve_qwen_intent(config)
-        if resolved_backend in _LOCAL_BACKENDS:
-            error = _check_ollama_model(OLLAMA_MODEL)
-            if error:
-                from socr.core.result import DocumentStatus, EngineResult, FailureMode
 
-                logger.error(f"[{self.name}] {error}")
-                return EngineResult(
-                    document_path=pdf_path,
-                    engine=self.name,
-                    status=DocumentStatus.ERROR,
-                    failure_mode=FailureMode.MODEL_UNAVAILABLE,
-                    error=error,
-                    processing_time=0.0,
-                )
+        The cloud policy is checked here as well as in the routing ladder, because
+        ``socr benchmark`` calls this method directly.
+        """
+        from socr.core.providers import cloud_pinned_qwen_refusal
+
+        error = cloud_pinned_qwen_refusal(config)
+        if not error and resolve_qwen_intent(config)[0] in _LOCAL_BACKENDS:
+            error = _check_ollama_model(OLLAMA_MODEL)
+        if error:
+            from socr.core.result import DocumentStatus, EngineResult, FailureMode
+
+            logger.error(f"[{self.name}] {error}")
+            return EngineResult(
+                document_path=pdf_path,
+                engine=self.name,
+                status=DocumentStatus.ERROR,
+                failure_mode=FailureMode.MODEL_UNAVAILABLE,
+                error=error,
+                processing_time=0.0,
+            )
         return super().process_document(pdf_path, output_dir, config)
 
     def _build_command(
