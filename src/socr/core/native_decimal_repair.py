@@ -56,6 +56,75 @@ _REFERENCE_LABEL = re.compile(
     re.I,
 )
 _SPACED_DECIMAL_SHAPE = re.compile(r"\d\s+\.\s*\d|\d\.\s+\d")
+_INLINE_SUBSCRIPT_HEAD_RE = re.compile(r"^([A-Za-z0-9+\-,]{1,4})(?=$|[*.),;:\s—–\-])")
+
+
+def _span_str(span: dict, *, raw: bool = False) -> str:
+    if raw and "chars" in span:
+        return "".join(ch.get("c", "") for ch in span.get("chars", ()))
+    return str(span.get("text", ""))
+
+
+def spans_with_inline_subscripts(
+    spans: list[dict], *, line_dir=None, raw: bool = False
+) -> tuple[list[dict], bool]:
+    """Mark lowered script-size subscript spans after an italic variable (``i_t`` vs ``it``).
+
+    Fixes born-digital prose pages (e.g. Bernanke 2010 p. 3 ``"In this equation, i_t is
+    the prescribed value"`` where italic 10.98pt ``i`` + lowered 7.02pt ``t`` flattened
+    to the English pronoun ``"it"``) while leaving raised footnote superscripts
+    (``dy < 0``) and ordinary prose untouched.
+    """
+    if line_dir is not None and (line_dir[0] < 0.99 or abs(line_dir[1]) > 0.01):
+        return spans, False
+    if len(spans) < 2:
+        return spans, False
+    out = [dict(s) for s in spans]
+    changed = False
+    for idx in range(1, len(out)):
+        prev, cur = out[idx - 1], out[idx]
+        if not (int(prev.get("flags", 0)) & 2):
+            continue
+        sa = float(prev.get("size") or 0.0)
+        sb = float(cur.get("size") or 0.0)
+        if sa <= 0.0 or sb <= 0.0:
+            continue
+        ratio = sb / sa
+        if not (0.45 <= ratio <= 0.80):
+            continue
+        p_orig = prev.get("origin")
+        c_orig = cur.get("origin")
+        p_bbox = prev.get("bbox")
+        c_bbox = cur.get("bbox")
+        if not (p_orig and c_orig and p_bbox and c_bbox):
+            continue
+        dy = float(c_orig[1]) - float(p_orig[1])
+        dx = float(c_bbox[0]) - float(p_bbox[2])
+        if not (0.08 * sa <= dy <= 0.45 * sa and -2.0 <= dx <= 0.35 * sa):
+            continue
+        ta = _span_str(prev, raw=raw)
+        tb = _span_str(cur, raw=raw)
+        if not ta or ta[-1].isspace() or not ta[-1].isalpha():
+            continue
+        m = _INLINE_SUBSCRIPT_HEAD_RE.match(tb)
+        if m is None:
+            continue
+        sub = m.group(1)
+        rest = tb[m.end(1) :]
+        formatted = f"_{sub}{rest}" if len(sub) == 1 else f"_{{{sub}}}{rest}"
+        if raw and "chars" in cur:
+            prefix_chars = [
+                {"c": ch, "bbox": c_bbox, "origin": c_orig}
+                for ch in ("_" if len(sub) == 1 else "_{")
+            ]
+            sub_chars = list(cur["chars"][: len(sub)])
+            close_chars = [] if len(sub) == 1 else [{"c": "}", "bbox": c_bbox, "origin": c_orig}]
+            rest_chars = list(cur["chars"][len(sub) :])
+            cur["chars"] = prefix_chars + sub_chars + close_chars + rest_chars
+        else:
+            cur["text"] = formatted
+        changed = True
+    return out, changed
 
 
 def _repair_line_with_candidates(line, inhibited_line, word_spaces, sentence_dot_gaps=None):
@@ -296,6 +365,7 @@ def _native_projection(page, fitz, *, has_tables=None):
     repairs: dict[tuple[int, int], tuple[str, str]] = {}
     unresolved_candidates: list[str] = []
     decimal_changed = False
+    subscript_changed = False
     text_block_index = 0
     for block in blocks:
         if block.get("type", 0) != 0:
@@ -306,6 +376,14 @@ def _native_projection(page, fitz, *, has_tables=None):
         for line_index, line in enumerate(block.get("lines", [])):
             other_lines = other.get("lines", [])
             other_line = other_lines[line_index] if line_index < len(other_lines) else {}
+            sub_spans, line_has_sub = spans_with_inline_subscripts(
+                line.get("spans", []),
+                line_dir=line.get("dir"),
+                raw=textual_candidate,
+            )
+            if line_has_sub:
+                line = {**line, "spans": sub_spans}
+                subscript_changed = True
             original_line = _line_text(line) if textual_candidate else _dict_line_text(line)
             if needs_decimal_check and _has_spaced_decimal_candidate(line):
                 text, unresolved = _repair_line_with_candidates(
@@ -354,7 +432,7 @@ def _native_projection(page, fitz, *, has_tables=None):
     reordered = ordered is not entries
     return NativePageProjection(
         ordered,
-        decimal_changed or reordered,
+        decimal_changed or subscript_changed or reordered,
         repairs,
         reordered,
         tuple(unresolved_candidates),
