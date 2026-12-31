@@ -55,8 +55,10 @@ Issues = "https://github.com/r-uben/socr/issues"
 
 [project.optional-dependencies]
 dev = [
+    "mypy>=1.10.0",
     "pytest>=8.0.0",
     "pytest-cov>=4.0.0",
+    "pytest-xdist>=3.5.0",
     # Pinned exactly, not a floor. CI runs `uv run ruff format --check .`, which
     # resolves the newest matching release rather than uv.lock; ruff 0.16 began
     # formatting Python code blocks inside Markdown by default, so an untouched
