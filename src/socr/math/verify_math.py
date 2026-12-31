@@ -13,9 +13,13 @@ Implements two model-free math integrity helpers motivated by the 14-paper v2 au
 
 from __future__ import annotations
 
+import logging
 import re
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+
+logger = logging.getLogger(__name__)
 
 # Plain-TeX \eqno{(2.19)}, \eqno (2.19), \eqno 2.19 — fails in amsmath/MathJax.
 _EQNO_RE = re.compile(
@@ -397,6 +401,75 @@ def _native_greek_families(native_text: str) -> set[str]:
         if fam:
             found.add(fam)
     return found
+
+
+#: Distinct Greek variants (``\varsigma``, ``\varrho``) and Latin-lookalike Greek symbols
+#: (``\nu``, ``\chi``, ``\iota``, ``\upsilon``) counted per occurrence outside chart labels.
+#: Whole-page family-set checks miss these whenever a base ``\sigma``/``\rho`` or another
+#: instance of the symbol appears elsewhere on the page (e.g. Boissay 2026 p. 32/34 ``ς -> \zeta``,
+#: GKP 2020 p. 39 ``\nu_t -> v_t``, Christiano 2010 p. 19 ``\chi -> x``).
+_COUNTED_GREEK_CHARS: dict[str, str] = {
+    "ς": "varsigma",
+    "ϱ": "varrho",
+    "ν": "nu",
+    "χ": "chi",
+    "ι": "iota",
+    "υ": "upsilon",
+}
+_COUNTED_GREEK_PATTERNS: dict[str, re.Pattern[str]] = {
+    name: re.compile(rf"\\{name}(?![A-Za-z])|{re.escape(char)}")
+    for char, name in _COUNTED_GREEK_CHARS.items()
+}
+
+
+def native_greek_counts(page) -> Counter[str]:
+    """Count printed variant and look-alike Greek glyphs on *page* outside chart labels."""
+    import fitz
+
+    from socr.math.figure_greek import chart_label_areas
+
+    try:
+        figures, running_text = chart_label_areas(page)
+        counts: Counter[str] = Counter()
+        flags = fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES
+        for block in page.get_text("rawdict", flags=flags)["blocks"]:
+            for line in block.get("lines", ()):
+                if line["dir"] != (1.0, 0.0):
+                    continue
+                for span in line["spans"]:
+                    for item in span["chars"]:
+                        name = _COUNTED_GREEK_CHARS.get(item["c"])
+                        if name is None:
+                            continue
+                        if figures:
+                            pt = fitz.Point(item["origin"])
+                            if any(pt in f for f in figures) and not any(
+                                pt in r for r in running_text
+                            ):
+                                continue
+                        counts[name] += 1
+        return counts
+    except Exception as exc:
+        logger.warning("Greek count scan failed; counts are not checked on this page: %s", exc)
+        return Counter()
+
+
+def missing_greek_counts(native: Counter[str], markdown: str) -> Counter[str]:
+    """Shortfall of each symbol in *native* against *markdown*."""
+    if not native:
+        return Counter()
+    md = markdown or ""
+    short: Counter[str] = Counter()
+    for name, expected in native.items():
+        if expected <= 0:
+            continue
+        pattern = _COUNTED_GREEK_PATTERNS.get(name)
+        if pattern is None:
+            continue
+        got = len(pattern.findall(md))
+        if got < expected:
+            short[name] = expected - got
+    return short
 
 
 def rejects_reading(audit: MathGlyphAudit, native_text: str) -> bool:

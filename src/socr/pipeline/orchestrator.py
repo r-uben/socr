@@ -6008,6 +6008,13 @@ class UnifiedPipeline(
 
         return UnifiedPipeline._scan_formulas(state, page_num, native_fractions, [])
 
+    @staticmethod
+    def _native_greek_counts(state: DocumentState, page_num: int) -> Counter[str]:
+        """Counts of printed variant and look-alike Greek letters outside chart labels."""
+        from socr.math.verify_math import native_greek_counts
+
+        return UnifiedPipeline._scan_formulas(state, page_num, native_greek_counts, Counter())
+
     def _build_page_judge(self, state: DocumentState):
         """Select the page judge: VLM if requested+available, else heuristics.
 
@@ -6063,6 +6070,7 @@ class UnifiedPipeline(
                         figure_only_greek_for_page=lambda n: self._figure_only_greek(state, n),
                         native_overbars_for_page=lambda n: self._native_overbars(state, n),
                         native_fractions_for_page=lambda n: self._native_fractions(state, n),
+                        native_greek_counts_for_page=lambda n: self._native_greek_counts(state, n),
                     )
                     judge_identity = resolved_model
                     # #987: breaker target + leaf. An Ollama judge is probed with a

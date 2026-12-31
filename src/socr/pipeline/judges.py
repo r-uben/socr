@@ -182,6 +182,7 @@ class VLMPageJudge:
         figure_only_greek_for_page: Callable[[int], frozenset[str]] | None = None,
         native_overbars_for_page: Callable[[int], Counter[str]] | None = None,
         native_fractions_for_page: Callable[[int], list] | None = None,
+        native_greek_counts_for_page: Callable[[int], Counter[str]] | None = None,
     ) -> None:
         self._judge = judge
         self._render_image = render_image
@@ -192,6 +193,7 @@ class VLMPageJudge:
         self._figure_only_greek_for_page = figure_only_greek_for_page
         self._native_overbars_for_page = native_overbars_for_page
         self._native_fractions_for_page = native_fractions_for_page
+        self._native_greek_counts_for_page = native_greek_counts_for_page
 
     def _record(self, page_num: int, build_record: Callable[[], dict]) -> None:
         """Hand one call record to the recorder. The record is BUILT in here, inside the same
@@ -204,20 +206,35 @@ class VLMPageJudge:
         except Exception as exc:
             logger.warning("page-judge call record failed on p%s: %s", page_num, exc)
 
-    def _formula_errors(self, output: PageOutput) -> str:
-        """The overbars *output* drops and the fractions it gets wrong, as
-        ``overbar over phi x1; fraction (M)/(M t) upside down``, or "".
+    def _formula_errors(
+        self, output: PageOutput, *, already_missing_families: tuple[str, ...] = ()
+    ) -> str:
+        """The overbars/Greek variants *output* drops and the fractions it gets wrong, as
+        ``Greek symbol varsigma x2; overbar over phi x1; fraction (M)/(M t) upside down``, or "".
 
         A reading that draws a table is skipped: refused, it could not ship in place of the
         garbled layer (``glyph_short_model_output``).
         """
         from socr.math.fraction_lines import misplaced_in_fractions
         from socr.math.overbars import missing_overbars
+        from socr.math.verify_math import latex_greek_family, missing_greek_counts
         from socr.tables.reconcile import has_authored_table_grid
 
         if has_authored_table_grid(output.text):
             return ""
         errors = []
+        if self._native_greek_counts_for_page is not None:
+            greek = self._native_greek_counts_for_page(output.page_num)
+            if short := missing_greek_counts(greek, output.text):
+                already = set(already_missing_families)
+                kept = {
+                    s: n
+                    for s, n in short.items()
+                    if s not in already and (latex_greek_family(s) or s) not in already
+                }
+                if kept:
+                    counts = ", ".join(f"{s} x{n}" for s, n in sorted(kept.items()))
+                    errors.append(f"Greek symbol {counts}")
         if self._native_overbars_for_page is not None:
             bars = self._native_overbars_for_page(output.page_num)
             if missing := missing_overbars(bars, output.text):
@@ -299,8 +316,10 @@ class VLMPageJudge:
                     math_audit,
                     missing_greek=tuple(g for g in math_audit.missing_greek if g not in in_figures),
                 )
-            formula_errors = self._formula_errors(output)
             refused = rejects_reading(math_audit, native_text)
+            formula_errors = self._formula_errors(
+                output, already_missing_families=math_audit.missing_greek if refused else ()
+            )
             if refused:
                 logger.info(
                     "p%d (%s): rejecting judge-accepted page on native math glyph mismatch: %s",
