@@ -622,7 +622,7 @@ def d3_no_model_reading(p) -> bool:
 
 def missing_glyph_phrase(missing: str) -> str:
     """``PageOutput.native_glyph_missing`` in words."""
-    is_phrase = missing.startswith(("overbar", "fraction"))
+    is_phrase = missing.startswith(("overbar", "fraction", "Greek symbol"))
     return missing if is_phrase else f"the Greek letter {missing}"
 
 
