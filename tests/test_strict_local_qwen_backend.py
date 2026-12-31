@@ -17,17 +17,24 @@ from pathlib import Path
 import fitz
 import pytest
 
+import socr
 from socr.core.config import EngineType, PipelineConfig
 from socr.core.providers import PROFILE_QWEN_LOCAL, cloud_pinned_qwen_refusal
-from socr.core.result import DocumentStatus
+from socr.core.result import DocumentStatus, FailureMode, PageStatus
 from socr.engines.qwen import QwenEngine
 from socr.pipeline.orchestrator import UnifiedPipeline
 from socr.preflight import check_model_server
+from socr.routing.panel_crops import plan_multipanel_crops
 
 _POLICIES = [
     pytest.param({"strict_local": True}, id="strict-local"),
     pytest.param({"max_cost_per_page": 0.0, "max_cost_per_page_pinned": True}, id="zero-cap"),
 ]
+
+
+def test_loaded_source_is_this_checkout() -> None:
+    root = Path(__file__).resolve().parents[1]
+    assert Path(socr.__file__).resolve().is_relative_to(root / "src"), socr.__file__
 
 
 @pytest.fixture(autouse=True)
@@ -59,10 +66,16 @@ def _cfg(**kwargs) -> PipelineConfig:
     )
 
 
-def _pdf(tmp_path: Path) -> Path:
-    path = tmp_path / "doc.pdf"
+def _pdf(tmp_path: Path, *, multipanel: bool = False) -> Path:
+    path = tmp_path / ("multipanel.pdf" if multipanel else "doc.pdf")
     with fitz.open() as doc:
-        doc.new_page().insert_text((72, 72), "A line of text")
+        page = doc.new_page()
+        if multipanel:
+            page.insert_text((72, 50), "Table 1")
+            page.insert_text((72, 120), "Panel A: Baseline")
+            page.insert_text((72, 320), "Panel B: Robustness")
+        else:
+            page.insert_text((72, 72), "A line of text")
         doc.save(path)
     return path
 
@@ -157,6 +170,31 @@ def test_a_direct_engine_call_is_refused(policy, tmp_path, cli_calls) -> None:
     assert result.status is DocumentStatus.ERROR
     assert "api" in (result.error or "")
     assert cli_calls == []
+
+
+@pytest.mark.parametrize("multipanel", [False, True], ids=["single-page", "multipanel"])
+@pytest.mark.parametrize("policy", _POLICIES)
+def test_process_pages_refuses_api_backend_directly(
+    policy, multipanel, tmp_path, cli_calls
+) -> None:
+    """Direct ``process_pages`` callers (normal and panel-crop paths) must not spawn ``qwen-ocr``."""
+    pdf = _pdf(tmp_path, multipanel=multipanel)
+    with fitz.open(pdf) as doc:
+        assert bool(plan_multipanel_crops(doc[0])) is multipanel
+
+    # No-policy control reaches the CLI (including the multi-panel crop subprocess).
+    QwenEngine().process_pages(pdf, [1], _cfg(qwen_backend="api"))
+    assert "api" in _backends(cli_calls)
+
+    cli_calls.clear()
+    outputs = QwenEngine().process_pages(pdf, [1], _cfg(qwen_backend="api", **policy))
+    assert cli_calls == []
+    assert len(outputs) == 1
+    assert outputs[0].page_num == 1
+    assert outputs[0].status is PageStatus.ERROR
+    assert outputs[0].failure_mode is FailureMode.MODEL_UNAVAILABLE
+    assert outputs[0].audit_passed is False
+    assert "api" in (outputs[0].error or "")
 
 
 @pytest.mark.parametrize("policy", _POLICIES)

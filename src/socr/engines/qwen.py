@@ -558,7 +558,26 @@ class QwenEngine(BaseEngine):
         """OCR pages via qwen-ocr, splitting multi-panel tables into per-panel crops."""
         from socr.core.born_digital import upright_rotation_for
         from socr.core.pdf import open_pdf
+        from socr.core.providers import cloud_pinned_qwen_refusal
         from socr.routing.panel_crops import plan_multipanel_crops
+
+        error = cloud_pinned_qwen_refusal(config)
+        if error:
+            from socr.core.result import FailureMode, PageOutput, PageStatus
+
+            logger.error(f"[{self.name}] {error}")
+            return [
+                PageOutput(
+                    page_num=pn,
+                    status=PageStatus.ERROR,
+                    engine=self.name,
+                    failure_mode=FailureMode.MODEL_UNAVAILABLE,
+                    audit_passed=False,
+                    error=error,
+                    processing_time=0.0,
+                )
+                for pn in page_nums
+            ]
 
         panel_plans: dict[int, tuple[list[tuple[str, object]], int]] = {}
         try:
