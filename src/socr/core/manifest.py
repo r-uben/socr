@@ -156,11 +156,17 @@ from socr.core.structure_selection import (
     D3_SUPERSEDING_REJECTIONS,
     REGION_COVERAGE_MIN_SHARE,
     RowShapeOutcome,
+    _ALPHA_TAIL_WORD_RE,
     _COVERAGE_IMAGE_REF_RE,
     _COVERAGE_PAGE_MARK_RE,
+    _DETERMINISTIC_REJECT_REASON_PREFIXES,
+    _MIN_DAMAGED_FLOOR_ALPHA_CHAR_RATIO,
+    _MIN_DAMAGED_FLOOR_WORD_RECALL,
     _STRIKETHROUGH_MARKUP_RE,
+    _TRAILING_DOWNLOAD_FOOTER_RE,
     _append_row_corroboration_event_if_changed,
     _apply_row_corroboration_disclosure,
+    _candidate_passes_damaged_floor_gates,
     _collapsed,
     _corroborated_table_block_digests,
     _corroborated_tables_digest,
@@ -185,6 +191,7 @@ from socr.core.structure_selection import (
     _truncated_grid_reading_ids,
     _union_bbox,
     coverage_parts,
+    corrupt_math_hybrid_eligible,
     d3_floor_kept_model_output,
     d3_no_model_reading,
     detector_boxes_complete,
@@ -193,7 +200,12 @@ from socr.core.structure_selection import (
     garbled_math_suspect,
     glyph_short_model_output,
     glyph_short_reading_may_ship,
+    damaged_native_reading_may_ship,
+    judge_rejected_model_output,
     missing_glyph_phrase,
+    native_blocks_corrupt_math_hybrid,
+    native_has_positive_glyph_or_byte_damage,
+    strip_trailing_download_footer,
     unrecovered_corrupt_math_suspect,
     kept_table_flag_note,
     kept_table_grid_defect,
@@ -201,6 +213,7 @@ from socr.core.structure_selection import (
     missing_strikethrough_redline_suspect,
     native_prose_layout_suspect,
     output_encodes_strikethrough,
+    output_reaches_native_tail,
     table_not_reconstructed_suspect,
     text_coverage_unknown_suspect,
     text_ink_unread_suspect,
@@ -1428,6 +1441,7 @@ def _select_page_output_tagged(
         # is the safe direction -- the crop is recoverable by re-reading, a wrong number is
         # not.
         and not prior_ocr_layer_found(p)
+        and corrupt_math_hybrid_eligible(p, table_flattened=table_not_reconstructed_suspect(p))
         and math_hybrid in p.attempts
         and (math_hybrid.engine or "") == ENGINE_NATIVE_MATH
     ):
@@ -2383,6 +2397,25 @@ def _select_page_output_tagged(
                     else glyph_short.failure_mode
                 ),
             ), SelectionProvenance.GLYPH_SHORT_MODEL_KEPT
+
+        # A completed VLM-refused non-table reading that passes all deterministic
+        # completeness, heuristic, and math/formula checks beats falling back onto a
+        # native layer carrying positive glyph, sign, or control-byte corruption.
+        # Ships WARNING / audit_passed=False under #1129's unaccepted disclosure.
+        judge_rejected_kept = judge_rejected_model_output(
+            p, table_flattened=table_not_reconstructed_suspect(p)
+        )
+        if judge_rejected_kept is not None:
+            return replace(
+                judge_rejected_kept,
+                status=PageStatus.WARNING,
+                audit_passed=False,
+                failure_mode=(
+                    FailureMode.AUDIT_FAILED
+                    if judge_rejected_kept.failure_mode is FailureMode.NONE
+                    else judge_rejected_kept.failure_mode
+                ),
+            ), SelectionProvenance.JUDGE_REJECTED_MODEL_KEPT
 
         # An enhancement page (native layer known deficient) whose recovery was
         # tried and never passed ships native text

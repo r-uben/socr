@@ -433,6 +433,10 @@ class SelectionProvenance(str, Enum):
     #: every reading was refused, but one lacked a single Greek family and nothing else, and
     #: the native layer it would lose to is garbled: that reading ships WARNING.
     GLYPH_SHORT_MODEL_KEPT = "glyph_short_model_kept"
+    #: every reading was refused by the VLM page judge, one non-table reading passed all
+    #: deterministic completeness/heuristics/math checks, and the native layer it would lose
+    #: to has positive byte/glyph corruption: that reading ships WARNING under #1129 banner.
+    JUDGE_REJECTED_MODEL_KEPT = "judge_rejected_model_kept"
     #: #1004: the SAME native-as-fallback ending for a page whose model read was never
     #: judged (page judge timeout) and whose native layer is known bad. Split from
     #: NATIVE_FALLBACK so it has its own bucket, event and CLI line and is counted once.
@@ -506,6 +510,7 @@ _MODEL_READING_PROVENANCES = frozenset(
         SelectionProvenance.UNVERIFIABLE_TABLE_MODEL_KEPT,
         SelectionProvenance.FLAGGED_MODEL_KEPT,
         SelectionProvenance.GLYPH_SHORT_MODEL_KEPT,
+        SelectionProvenance.JUDGE_REJECTED_MODEL_KEPT,
         SelectionProvenance.STRUCTURE_CLASS_GRID_CORROBORATED,
         SelectionProvenance.STRUCTURE_CLASS_GRID_PASSING,
         SelectionProvenance.STRUCTURE_CLASS_GRID_FLAGGED,

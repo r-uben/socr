@@ -235,6 +235,10 @@ class PageState:
     #: treated as a hit). See ``born_digital.GarbledMathSignals``.
     garbled_math_signals: dict[str, int] = field(default_factory=dict)
     garbled_math_scan_failed: bool = False
+    #: Runtime-only: True if any PDF formula geometry scan (overbars/fractions/Greek) raised.
+    formula_scan_failed: bool = False
+    #: Runtime-only: native text stripped of perpendicular margin stamps & download footers.
+    native_tail_text: str = ""
     #: #1503: vector strikethrough hits, interleaved two-column prose switches, and whether
     #: that scan failed (unknown, treated as a hit). See ``core/native_prose_layout.py``.
     native_strikethrough_hits: int = 0
