@@ -670,6 +670,9 @@ _TRAILING_DOWNLOAD_FOOTER_RE = re.compile(
 #: Minimum share of distinct >=3-letter alphabetic native words a judge-refused model
 #: reading must cover to ship over a positively damaged native floor.
 _MIN_DAMAGED_FLOOR_WORD_RECALL = 0.80
+#: Minimum total alphabetic-character length ratio against native (catches a dropped
+#: middle paragraph on a long page that reuses vocabulary already present elsewhere).
+_MIN_DAMAGED_FLOOR_ALPHA_CHAR_RATIO = 0.85
 
 _DETERMINISTIC_REJECT_REASON_PREFIXES = (
     "native math glyph mismatch:",
@@ -738,6 +741,49 @@ def native_blocks_corrupt_math_hybrid(p, *, table_flattened: bool | None = None)
             native_text and (REPLACEMENT_CHAR in native_text or CONTROL_BYTE_RE.search(native_text))
         )
     )
+
+
+def corrupt_math_hybrid_eligible(p, *, table_flattened: bool | None = None) -> bool:
+    """Whether ``p.corrupt_math_hybrid`` may ship at ``_select_page_output_tagged``.
+
+    * On a pure mojibake page (``not native_blocks_corrupt_math_hybrid``), keeps the
+      pre-existing ``CORRUPT_MATH_HYBRID`` precedence unchanged.
+    * On a control-byte / sign-only page (``corrupt_math_mojibake_count == 0``) or a
+      flattened unreconstructed table, blocks the hybrid outright so no uncropped C0/sign
+      or flattened table ships as ``native+math``.
+    * On a MIXED page (real ``ðÞþ¼½¾`` equation mojibake + a C0 byte / sign defect, no
+      flattened table), keeps the crop-backed hybrid as the floor *below* any whole-page
+      model winner (passing ``best_output``, D3/flagged model table winner,
+      ``glyph_short_model_output``, or ``judge_rejected_model_output``) and *above* bare
+      ``NATIVE_FALLBACK`` so equation crops are never lost when whole-page OCR fails.
+    """
+    flattened = (
+        bool(getattr(p, "table_not_reconstructed", False))
+        if table_flattened is None
+        else bool(table_flattened)
+    )
+    if not native_blocks_corrupt_math_hybrid(p, table_flattened=flattened):
+        return True
+    if flattened:
+        return False
+    native_text = getattr(p, "native_text", None) or ""
+    if corrupt_math_mojibake_count(native_text) <= 0:
+        return False
+    if getattr(p, "invisible_text_over_raster", False) and _model_attempt_ran(p):
+        return False
+    if (
+        p.best_output is not None
+        and p.best_output.audit_passed
+        and not (p.best_output.engine or "").startswith(_NATIVE_TEXT_LANES)
+    ):
+        return False
+    if d3_floor_kept_model_output(p) is not None or flagged_model_page_output(p) is not None:
+        return False
+    if glyph_short_model_output(p) is not None:
+        return False
+    if judge_rejected_model_output(p, table_flattened=False) is not None:
+        return False
+    return True
 
 
 def native_has_positive_glyph_or_byte_damage(p) -> bool:
@@ -850,11 +896,18 @@ def _candidate_passes_damaged_floor_gates(a: PageOutput, p) -> bool:
     tail_source = strip_trailing_download_footer(getattr(p, "native_tail_text", None) or raw_native)
     if not output_reaches_native_tail(cleaned, tail_source):
         return False
-    native_words = set(_ALPHA_TAIL_WORD_RE.findall(tail_source.lower()))
+    native_word_tokens = _ALPHA_TAIL_WORD_RE.findall(tail_source.lower())
+    native_words = set(native_word_tokens)
     if native_words:
-        output_words = set(_ALPHA_TAIL_WORD_RE.findall(cleaned.lower()))
+        output_word_tokens = _ALPHA_TAIL_WORD_RE.findall(cleaned.lower())
+        output_words = set(output_word_tokens)
         if len(native_words & output_words) / len(native_words) < _MIN_DAMAGED_FLOOR_WORD_RECALL:
             return False
+        native_alpha_chars = sum(len(w) for w in native_word_tokens)
+        if native_alpha_chars > 0:
+            output_alpha_chars = sum(len(w) for w in output_word_tokens)
+            if output_alpha_chars / native_alpha_chars < _MIN_DAMAGED_FLOOR_ALPHA_CHAR_RATIO:
+                return False
 
     if not getattr(a, "deterministic_math_checked", False):
         ma = audit_page_math_against_native(cleaned, raw_native)

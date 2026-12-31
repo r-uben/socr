@@ -175,9 +175,10 @@ def test_balke_control_byte_corrupt_math_routes_to_whole_page_ocr_while_mojibake
         with monkeypatch.context() as m:
             m.setattr(orch, "get_engine", lambda _et: eng)
             if not block_enabled:
-                m.setattr(_manifest, "native_blocks_corrupt_math_hybrid", lambda *a, **kw: False)
+                import socr.core.structure_selection as struct_sel
                 import socr.pipeline.lane_equations as lane_eq
 
+                m.setattr(struct_sel, "native_blocks_corrupt_math_hybrid", lambda *a, **kw: False)
                 m.setattr(lane_eq, "native_blocks_corrupt_math_hybrid", lambda *a, **kw: False)
             pipe = UnifiedPipeline(_base_config(judge_backend="heuristic"))
             pipe._resolve_crop_vlm_model = lambda: None
@@ -329,6 +330,7 @@ def test_compound_soft_refusal_keeps_clean_model_reading_warning_over_control_by
         "scan_failed_only",
         "tail_truncated",
         "middle_dropped",
+        "dropped_repeated_vocab_paragraph",
         "missing_greek",
         "missing_overbar_via_vlm_judge",
         "formula_scan_failed",
@@ -380,6 +382,13 @@ def test_damaged_floor_rescue_abstains_on_unsafe_candidates_or_clean_native(
             "without matching the page vocabulary at all here today.\n"
             "subject to the collateral co-"
         )
+    elif case == "dropped_repeated_vocab_paragraph":
+        # Long page where a middle paragraph reuses vocabulary already present in
+        # paragraph 1 (distinct-word recall stays 1.0 and tail words remain intact),
+        # but total alphabetic length drops below 0.85x native:
+        repeated_mid = f"{_PROSE_PARAGRAPH} {_PROSE_PARAGRAPH}"
+        p.native_text = f"{_PROSE_PARAGRAPH}\n{repeated_mid}\n{_TAIL_SENTENCE}\nValue \x020.47"
+        candidate_text = f"{_PROSE_PARAGRAPH}\n\n{_TAIL_SENTENCE}\nValue -0.47"
     elif case == "missing_greek":
         p.native_text += " with parameter ϕ in equilibrium."
     elif case == "missing_overbar_via_vlm_judge":
@@ -520,3 +529,141 @@ def test_vlm_judge_empty_issues_raw_json_refusal_raises_unparseable_error(tmp_pa
         judge.assess(out, PROFILE_QWEN_LOCAL)
     assert len(records) == 1
     assert records[0]["outcome"] == JUDGE_CALL_ERROR
+
+
+def test_mixed_mojibake_and_control_byte_page_tries_whole_page_then_keeps_crop_floor_on_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Through process(): a mixed page (real ``ðÞþ¼`` equation mojibake + a C0 control byte)
+    routes to whole-page OCR first so an accepted VLM reading ships clean (0 U+FFFD), and
+    when the VLM reading is refused and fails damaged-floor gates, retains the crop-backed
+    ``native+math`` floor rather than dropping the equation crop."""
+    import socr.math.recover as math_recover
+
+    mixed_pdf = _make_pdf(
+        tmp_path / "mixed.pdf",
+        [
+            _PROSE_PARAGRAPH[:95],
+            _PROSE_PARAGRAPH[95:],
+            "PðA or BÞ ¼ PðAÞ þ PðBÞ",
+            "Estimated slope \x020.47 in equilibrium.",
+            _TAIL_SENTENCE,
+        ],
+    )
+    monkeypatch.setattr(
+        math_recover,
+        "latex_for_image",
+        lambda *a, **kw: r"P(A \text{ or } B) = P(A) + P(B)",
+    )
+
+    # 1. Whole-page VLM reading is truncated & refused -> must keep CORRUPT_MATH_HYBRID crop!
+    truncated_qwen = _StubQwenEngine("Truncated opening sentence only.")
+    monkeypatch.setattr(orch, "get_engine", lambda _et: truncated_qwen)
+    refusal_verdict = JudgeVerdict(
+        faithful=False,
+        issues=["The page is truncated and omits the equation and final paragraph."],
+        confidence=0.9,
+        raw='{"faithful": false, "issues": ["truncated"]}',
+    )
+    pipe_refused = UnifiedPipeline(_base_config())
+    pipe_refused._resolve_crop_vlm_model = lambda: None
+    pipe_refused._build_page_judge = lambda state: VLMPageJudge(
+        _FixedVLMBackend(refusal_verdict),
+        render_image=lambda _n: tmp_path / "dummy.png",
+        native_text_for_page=lambda n: state.pages[n].native_text or "",
+        native_tail_text_for_page=lambda n: UnifiedPipeline._native_tail_text(state, n),
+    )
+    out_refused = tmp_path / "out_mixed_refused"
+    res_refused = pipe_refused.process(mixed_pdf, output_dir=out_refused)
+    sc_refused = json.loads(next(out_refused.rglob("pages/00001.json")).read_text())
+    md_refused = next(out_refused.rglob("pages/00001.md")).read_text()
+
+    assert truncated_qwen.calls == 1, "whole-page OCR tried first"
+    assert sc_refused["engine"] == "native+math"
+    assert sc_refused["disposition"] == {
+        "ending": "model_output",
+        "primary_reason": "corrupt_math_hybrid",
+    }
+    assert "![Corrupt equation crop](equations/corrupt_math_p00001_r001.png)" in md_refused
+    assert (
+        "![Corrupt equation crop](equations/corrupt_math_p00001_r001.png)" in res_refused.markdown
+    )
+
+    # 2. Whole-page VLM reading succeeds -> clean whole-page reading wins with 0 U+FFFD!
+    clean_full = (
+        f"{_PROSE_PARAGRAPH}\n\n"
+        r"$$P(A \text{ or } B) = P(A) + P(B)$$"
+        "\n\nEstimated slope -0.47 in equilibrium.\n\n"
+        f"{_TAIL_SENTENCE}"
+    )
+    clean_qwen = _StubQwenEngine(clean_full)
+    monkeypatch.setattr(orch, "get_engine", lambda _et: clean_qwen)
+    pipe_ok = UnifiedPipeline(_base_config(judge_backend="heuristic"))
+    pipe_ok._resolve_crop_vlm_model = lambda: None
+    out_ok = tmp_path / "out_mixed_ok"
+    res_ok = pipe_ok.process(mixed_pdf, output_dir=out_ok)
+    sc_ok = json.loads(next(out_ok.rglob("pages/00001.json")).read_text())
+    md_ok = next(out_ok.rglob("pages/00001.md")).read_text()
+
+    assert clean_qwen.calls == 1
+    assert sc_ok["engine"] == "qwen"
+    assert REPLACEMENT_CHAR not in md_ok
+    assert REPLACEMENT_CHAR not in res_ok.markdown
+
+
+def test_formula_scan_failure_abstention_survives_to_dict_from_dict_resume(
+    tmp_path: Path,
+) -> None:
+    """If a formula geometry scan fails during VLMPageJudge.assess, the abstention must be
+    persisted on PageOutput (to_dict -> from_dict) so a fresh PageState on resume still
+    abstains rather than shipping JUDGE_REJECTED_MODEL_KEPT."""
+    native_text = f"{_PROSE_PARAGRAPH}\n{_TAIL_SENTENCE}\nValue \x020.47"
+    reading_text = f"{_PROSE_PARAGRAPH}\n{_TAIL_SENTENCE}\nValue -0.47"
+
+    def _raising_overbars(_page_num: int):
+        raise RuntimeError("corrupt PDF drawing stream")
+
+    judge = VLMPageJudge(
+        _FixedVLMBackend(
+            JudgeVerdict(
+                faithful=False,
+                issues=["minor line-wrap complaint"],
+                confidence=0.7,
+                raw='{"faithful": false, "issues": ["minor line-wrap complaint"]}',
+            )
+        ),
+        render_image=lambda _n: tmp_path / "img.png",
+        native_text_for_page=lambda _n: native_text,
+        native_overbars_for_page=_raising_overbars,
+    )
+    out = PageOutput(
+        page_num=1,
+        text=reading_text,
+        status=PageStatus.SUCCESS,
+        engine="qwen",
+        audit_passed=False,
+        judge_accepted=False,
+        judge_outcome=JUDGE_OUTCOME_COMPLETED,
+        judge_reason="minor line-wrap complaint",
+    )
+    decision = judge.assess(out, PROFILE_QWEN_LOCAL)
+    assert not decision.accept
+    assert out.deterministic_math_checked is True
+    assert out.deterministic_math_failed is True
+
+    restored = PageOutput.from_dict(out.to_dict())
+    assert restored.deterministic_math_checked is True
+    assert restored.deterministic_math_failed is True
+
+    pdf = _make_pdf(tmp_path / "resume_scan_fail.pdf", [_PROSE_PARAGRAPH, _TAIL_SENTENCE])
+    fresh_state = DocumentState(handle=DocumentHandle.from_path(pdf))
+    ps = fresh_state.pages[1]
+    ps.is_born_digital = True
+    ps.native_text = native_text
+    ps.needs_ocr_enhancement = True
+    ps.control_byte_digit_hits = 1
+    assert ps.formula_scan_failed is False
+    ps.attempts.append(restored)
+
+    _selected, tag = _select_page_output_tagged(fresh_state, 1)
+    assert tag is SelectionProvenance.NATIVE_FALLBACK

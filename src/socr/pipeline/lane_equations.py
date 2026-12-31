@@ -12,8 +12,11 @@ from typing import TYPE_CHECKING
 from socr.core.audit_log import VISUAL_VALUES_NOT_TRANSCRIBED_KIND
 from socr.core.config import EngineType
 from socr.core import manifest as _manifest
+from socr.core.born_digital import corrupt_math_mojibake_count
 from socr.core.manifest import (
     garbled_math_suspect,
+    glyph_short_model_output,
+    judge_rejected_model_output,
     native_blocks_corrupt_math_hybrid,
     native_prose_layout_suspect,
 )
@@ -1312,6 +1315,56 @@ class EquationLaneMixin:
         ps.attempts.append(math_out)
         ps.best_output = math_out
         ps.corrupt_math_hybrid = math_out
+
+    def _maybe_build_mixed_corrupt_math_floor(
+        self,
+        state: DocumentState,
+        page_num: int,
+        ps: PageState,
+        output_dir: Path,
+        chart_winner_pages: set[int],
+        chart_figures_dir: Path | None,
+    ) -> None:
+        """Build the crop-backed ``native+math`` floor after whole-page OCR fails to win
+        on a mixed page (real ``ðÞþ¼½¾`` equation mojibake + C0 control byte / sign defect).
+
+        Whole-page OCR gets first shot so a clean VLM reading can replace both the C0 bytes
+        and the mojibake with 0 U+FFFD; when no whole-page model reading can ship, retaining
+        the equation crops beats falling back to bare mojibake native text.
+        """
+        flattened = _manifest.table_not_reconstructed_suspect(ps)
+        if not (
+            self._corrupt_math_recovery_enabled()
+            and not self.config.native_only
+            and ps.corrupt_math_hybrid is None
+            and ps.is_born_digital
+            and ps.native_text
+            and ps.has_corrupt_math
+            and not flattened
+            and corrupt_math_mojibake_count(ps.native_text or "") > 0
+            and not ps.invisible_text_over_raster
+            and not ps.invisible_text_scan_failed
+            and not getattr(ps, "prior_ocr_layer_suspect", False)
+            and not garbled_math_suspect(ps)
+            and not native_prose_layout_suspect(ps)
+            and not has_unresolved_native_numeric_defect(ps)
+            and not ps.native_rotated_text_shredded
+            and not self._page_has_tables(page_num, ps)
+        ):
+            return
+        if ps.best_output is not None and ps.best_output.audit_passed:
+            return
+        if (
+            glyph_short_model_output(ps) is not None
+            or judge_rejected_model_output(ps, table_flattened=False) is not None
+        ):
+            return
+        prev_best = ps.best_output
+        self._agentic_math_recovery_page(
+            state, page_num, ps, output_dir, chart_winner_pages, chart_figures_dir
+        )
+        if prev_best is not None and not (prev_best.engine or "").startswith("native"):
+            ps.best_output = prev_best
 
     def _detect_and_crop_equations(
         self,

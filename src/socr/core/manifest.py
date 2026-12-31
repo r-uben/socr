@@ -160,6 +160,7 @@ from socr.core.structure_selection import (
     _COVERAGE_IMAGE_REF_RE,
     _COVERAGE_PAGE_MARK_RE,
     _DETERMINISTIC_REJECT_REASON_PREFIXES,
+    _MIN_DAMAGED_FLOOR_ALPHA_CHAR_RATIO,
     _MIN_DAMAGED_FLOOR_WORD_RECALL,
     _STRIKETHROUGH_MARKUP_RE,
     _TRAILING_DOWNLOAD_FOOTER_RE,
@@ -190,6 +191,7 @@ from socr.core.structure_selection import (
     _truncated_grid_reading_ids,
     _union_bbox,
     coverage_parts,
+    corrupt_math_hybrid_eligible,
     d3_floor_kept_model_output,
     d3_no_model_reading,
     detector_boxes_complete,
@@ -1439,9 +1441,7 @@ def _select_page_output_tagged(
         # is the safe direction -- the crop is recoverable by re-reading, a wrong number is
         # not.
         and not prior_ocr_layer_found(p)
-        and not native_blocks_corrupt_math_hybrid(
-            p, table_flattened=table_not_reconstructed_suspect(p)
-        )
+        and corrupt_math_hybrid_eligible(p, table_flattened=table_not_reconstructed_suspect(p))
         and math_hybrid in p.attempts
         and (math_hybrid.engine or "") == ENGINE_NATIVE_MATH
     ):

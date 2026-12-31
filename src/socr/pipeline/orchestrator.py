@@ -4494,6 +4494,10 @@ class UnifiedPipeline(
                 elif page_num in no_ocr_provider_pages:
                     with clock.span("route"):
                         self._agentic_no_provider_page(page_num, ps)
+                    with clock.span("equations"):
+                        self._maybe_build_mixed_corrupt_math_floor(
+                            state, page_num, ps, output_dir, chart_winner_pages, _chart_figures_dir
+                        )
                 elif is_native:
                     with clock.span("extract"):
                         self._agentic_native_page(state, page_num, ps)
@@ -4878,6 +4882,16 @@ class UnifiedPipeline(
                             console.print(
                                 f"  p{page_num}: {decision.winning_engine} "
                                 f"[{tag}, {len(decision.attempts)} tr, ${decision.total_cost_usd:.4f}]"
+                            )
+
+                        if not decision.accepted:
+                            self._maybe_build_mixed_corrupt_math_floor(
+                                state,
+                                page_num,
+                                ps,
+                                output_dir,
+                                chart_winner_pages,
+                                _chart_figures_dir,
                             )
 
                         # Cascade-halt check: did any attempt time out, and is the
@@ -6169,6 +6183,9 @@ class UnifiedPipeline(
                         native_overbars_for_page=lambda n: self._native_overbars(state, n),
                         native_fractions_for_page=lambda n: self._native_fractions(state, n),
                         native_greek_counts_for_page=lambda n: self._native_greek_counts(state, n),
+                        formula_scan_failed_for_page=lambda n: bool(
+                            getattr(state.pages.get(n), "formula_scan_failed", False)
+                        ),
                     )
                     judge_identity = resolved_model
                     # #987: breaker target + leaf. An Ollama judge is probed with a

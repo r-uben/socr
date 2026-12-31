@@ -193,6 +193,7 @@ class VLMPageJudge:
         native_fractions_for_page: Callable[[int], list] | None = None,
         native_greek_counts_for_page: Callable[[int], Counter[str]] | None = None,
         native_tail_text_for_page: Callable[[int], str] | None = None,
+        formula_scan_failed_for_page: Callable[[int], bool] | None = None,
     ) -> None:
         self._judge = judge
         self._render_image = render_image
@@ -205,6 +206,7 @@ class VLMPageJudge:
         self._native_fractions_for_page = native_fractions_for_page
         self._native_greek_counts_for_page = native_greek_counts_for_page
         self._native_tail_text_for_page = native_tail_text_for_page
+        self._formula_scan_failed_for_page = formula_scan_failed_for_page
 
     def _record(self, page_num: int, build_record: Callable[[], dict]) -> None:
         """Hand one call record to the recorder. The record is BUILT in here, inside the same
@@ -217,25 +219,26 @@ class VLMPageJudge:
         except Exception as exc:
             logger.warning("page-judge call record failed on p%s: %s", page_num, exc)
 
-    def _formula_errors(
+    def _formula_errors_and_scan_status(
         self, output: PageOutput, *, already_missing_families: tuple[str, ...] = ()
-    ) -> str:
-        """The overbars/Greek variants *output* drops and the fractions it gets wrong, as
-        ``Greek symbol varsigma x2; overbar over phi x1; fraction (M)/(M t) upside down``, or "".
-
-        A reading that draws a table is skipped: refused, it could not ship in place of the
-        garbled layer (``glyph_short_model_output``).
-        """
+    ) -> tuple[str, bool]:
+        """Return ``(formula_errors, scan_failed)`` for *output*."""
         from socr.math.fraction_lines import misplaced_in_fractions
         from socr.math.overbars import missing_overbars
         from socr.math.verify_math import latex_greek_family, missing_greek_counts
         from socr.tables.reconcile import has_authored_table_grid
 
         if has_authored_table_grid(output.text):
-            return ""
-        errors = []
+            return "", False
+        errors: list[str] = []
+        scan_failed = False
         if self._native_greek_counts_for_page is not None:
-            greek = self._native_greek_counts_for_page(output.page_num)
+            try:
+                greek = self._native_greek_counts_for_page(output.page_num)
+            except Exception as exc:
+                logger.warning("native Greek scan failed on p%s: %s", output.page_num, exc)
+                greek = Counter()
+                scan_failed = True
             if short := missing_greek_counts(greek, output.text):
                 already = set(already_missing_families)
                 kept = {
@@ -247,14 +250,44 @@ class VLMPageJudge:
                     counts = ", ".join(f"{s} x{n}" for s, n in sorted(kept.items()))
                     errors.append(f"Greek symbol {counts}")
         if self._native_overbars_for_page is not None:
-            bars = self._native_overbars_for_page(output.page_num)
+            try:
+                bars = self._native_overbars_for_page(output.page_num)
+            except Exception as exc:
+                logger.warning("native overbar scan failed on p%s: %s", output.page_num, exc)
+                bars = Counter()
+                scan_failed = True
             if missing := missing_overbars(bars, output.text):
                 counts = ", ".join(f"{s} x{n}" for s, n in sorted(missing.items()))
                 errors.append(f"overbar over {counts}")
         if self._native_fractions_for_page is not None:
-            fractions = self._native_fractions_for_page(output.page_num)
+            try:
+                fractions = self._native_fractions_for_page(output.page_num)
+            except Exception as exc:
+                logger.warning("native fraction scan failed on p%s: %s", output.page_num, exc)
+                fractions = []
+                scan_failed = True
             errors += misplaced_in_fractions(fractions, output.text)
-        return "; ".join(errors)
+        if self._formula_scan_failed_for_page is not None:
+            try:
+                if self._formula_scan_failed_for_page(output.page_num):
+                    scan_failed = True
+            except Exception:
+                scan_failed = True
+        return "; ".join(errors), scan_failed
+
+    def _formula_errors(
+        self, output: PageOutput, *, already_missing_families: tuple[str, ...] = ()
+    ) -> str:
+        """The overbars/Greek variants *output* drops and the fractions it gets wrong, as
+        ``Greek symbol varsigma x2; overbar over phi x1; fraction (M)/(M t) upside down``, or "".
+
+        A reading that draws a table is skipped: refused, it could not ship in place of the
+        garbled layer (``glyph_short_model_output``).
+        """
+        errors, _failed = self._formula_errors_and_scan_status(
+            output, already_missing_families=already_missing_families
+        )
+        return errors
 
     def assess(self, output: PageOutput, provider: ProviderProfile) -> AcceptDecision:
         from socr.judge.judge import (
@@ -372,7 +405,7 @@ class VLMPageJudge:
                     missing_greek=tuple(g for g in math_audit.missing_greek if g not in in_figures),
                 )
             refused = rejects_reading(math_audit, native_text)
-            formula_errors = self._formula_errors(
+            formula_errors, scan_failed = self._formula_errors_and_scan_status(
                 output, already_missing_families=math_audit.missing_greek if refused else ()
             )
             if refused:
@@ -402,7 +435,7 @@ class VLMPageJudge:
                     output.native_glyph_missing += f" and {formula_errors}"
             output.deterministic_math_checked = True
             output.deterministic_math_failed = bool(
-                refused or math_audit.has_issues or formula_errors
+                refused or math_audit.has_issues or formula_errors or scan_failed
             )
         elif not faithful and native_text:
             from socr.math.verify_math import (
@@ -411,19 +444,25 @@ class VLMPageJudge:
             )
 
             math_audit = audit_page_math_against_native(output.text, native_text)
+            fig_scan_failed = False
             if math_audit.missing_greek and self._figure_only_greek_for_page is not None:
-                in_figures = self._figure_only_greek_for_page(output.page_num)
+                try:
+                    in_figures = self._figure_only_greek_for_page(output.page_num)
+                except Exception as exc:
+                    logger.warning("figure Greek scan failed on p%s: %s", output.page_num, exc)
+                    in_figures = frozenset()
+                    fig_scan_failed = True
                 math_audit = replace(
                     math_audit,
                     missing_greek=tuple(g for g in math_audit.missing_greek if g not in in_figures),
                 )
             refused = rejects_reading(math_audit, native_text)
-            formula_errors = self._formula_errors(
+            formula_errors, scan_failed = self._formula_errors_and_scan_status(
                 output, already_missing_families=math_audit.missing_greek if refused else ()
             )
             output.deterministic_math_checked = True
             output.deterministic_math_failed = bool(
-                refused or math_audit.has_issues or formula_errors
+                refused or math_audit.has_issues or formula_errors or scan_failed or fig_scan_failed
             )
         return AcceptDecision(
             accept=faithful,
