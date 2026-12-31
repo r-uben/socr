@@ -697,11 +697,20 @@ def garbled_math_suspect(p) -> bool:
 
 def unrecovered_corrupt_math_suspect(p) -> bool:
     """Native text still carries delimiter/operator font-map mojibake (``ð``, ``Þ``,
-    ``þ``, ``Ð``, or operator-position ``¼``/``½``/``¾``) without having been replaced
-    by OCR/LaTeX recovery. Excludes C0 control bytes (owned by GH-990 / GH-1306).
+    ``þ``, ``Ð``, or operator-position ``¼``/``½``/``¾``) or unresolved TeX ligature
+    slot glyphs without having been replaced by OCR/LaTeX recovery. Excludes C0 control
+    bytes (owned by GH-990 / GH-1306).
     """
+    from socr.core.glyph_recovery import count_unresolved_tex_ligatures
+
     native_text = getattr(p, "native_text", None) or ""
-    return bool(native_text and corrupt_math_mojibake_count(native_text) > 0)
+    return bool(
+        native_text
+        and (
+            corrupt_math_mojibake_count(native_text) > 0
+            or count_unresolved_tex_ligatures(native_text) > 0
+        )
+    )
 
 
 def native_prose_layout_suspect(p) -> bool:
