@@ -418,6 +418,13 @@ class PageState:
     #: a resumed page's fallback simply has no native-words evidence to
     #: consult, which only ever makes the fallback abstain, never mis-fire.
     native_words: list[tuple] = field(default_factory=list)
+    #: Chart-masked, upright-projected copy of ``native_words`` used ONLY by
+    #: ``table_truncated`` term (b) so chart ticks and 90-degree landscape
+    #: columns do not count as missing table rows while ``native_words`` keeps
+    #: its unrotated page-space coordinates for every other consumer.
+    #: ``None`` when not populated (synthetic unit-test ``PageState``), in which
+    #: case ``_truncated_grid_reading_ids`` falls back to ``native_words``.
+    table_truncation_words: list[tuple] | None = None
     #: #1266 merge gate: ``page.get_text("words")`` for a born-digital page the lane
     #: heuristic flags as table-bearing but with no complete detector box. Read ONLY by
     #: ``manifest.boxless_failed_table_text``; kept apart from ``native_words`` so no other

@@ -659,10 +659,13 @@ class NativeTableVerifierJudge(_UnverifiedTableRejection):
             fitz_page = self._get_fitz_page(page_num)
             if fitz_page is not None:
                 from socr.core.margin_stamps import strip_margin_stamp_words
+                from socr.tables.structure_check import words_for_table_truncation
 
                 words = strip_margin_stamp_words(fitz_page, fitz_page.get_text("words"))
+                truncation_words = words_for_table_truncation(fitz_page, words)
             else:
                 words = None
+                truncation_words = None
             # GH-212: the header term needs the page's drawn rules. Precompute
             # them here so structure_check stays pure and never sees a page.
             from socr.tables.locate import _horizontal_rules
@@ -810,7 +813,13 @@ class NativeTableVerifierJudge(_UnverifiedTableRejection):
             if not decision.accept:
                 output.rejection_class = REJECTION_AMBIGUOUS_DEFERRED
             return self._apply_structural_gate(
-                decision, output, page_num, words, rules, furniture=furniture
+                decision,
+                output,
+                page_num,
+                words,
+                rules,
+                furniture=furniture,
+                truncation_words=truncation_words,
             )
 
         if vr.state == VerifierState.EXACT_PASS and exact_pass_needs_a_judge:
@@ -833,7 +842,13 @@ class NativeTableVerifierJudge(_UnverifiedTableRejection):
             )
             decision = self._inner.assess(output, provider)
             return self._apply_structural_gate(
-                decision, output, page_num, words, rules, furniture=furniture
+                decision,
+                output,
+                page_num,
+                words,
+                rules,
+                furniture=furniture,
+                truncation_words=truncation_words,
             )
 
         if vr.state == VerifierState.EXACT_PASS:
@@ -872,6 +887,7 @@ class NativeTableVerifierJudge(_UnverifiedTableRejection):
                 provider=provider,
                 inner_consulted=False,
                 furniture=furniture,
+                truncation_words=truncation_words,
             )
 
         # No issue detected → delegate to inner judge
@@ -888,7 +904,13 @@ class NativeTableVerifierJudge(_UnverifiedTableRejection):
         if not decision.accept:
             output.rejection_class = REJECTION_JUDGE_ONLY
         return self._apply_structural_gate(
-            decision, output, page_num, words, rules, furniture=furniture
+            decision,
+            output,
+            page_num,
+            words,
+            rules,
+            furniture=furniture,
+            truncation_words=truncation_words,
         )
 
     def _apply_structural_gate(
@@ -902,6 +924,7 @@ class NativeTableVerifierJudge(_UnverifiedTableRejection):
         provider: ProviderProfile | None = None,
         inner_consulted: bool = True,
         furniture: DocumentFurniture | None = None,
+        truncation_words: list | None = None,
     ) -> AcceptDecision:
         """GH-200: the winner-side structural/header check on whatever is ABOUT TO SHIP.
 
@@ -948,7 +971,13 @@ class NativeTableVerifierJudge(_UnverifiedTableRejection):
             furniture = DocumentFurniture()
         page_furniture = furniture.page_words(words)
         gated, _ = strip_furniture_runs(output.text, page_furniture)
-        defect = table_output_defect(gated, words, rules, furniture.is_menu_band)
+        defect = table_output_defect(
+            gated,
+            words,
+            rules,
+            furniture.is_menu_band,
+            truncation_words=truncation_words,
+        )
         if not defect and words:
             verdicts = table_header_verdicts(gated, words)
             if HeaderVerdict.UNVERIFIABLE in verdicts:
