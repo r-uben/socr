@@ -251,7 +251,7 @@ def test_a_reading_short_of_a_bar_ships_with_the_bar_named(tmp_path) -> None:
     result = pipeline._phase_assemble(state, tmp_path / "out_bar")
     (event,) = [e for e in state.events if e.kind == "glyph_short_model_kept"]
     assert event.data == {"missing": missing}
-    assert f"lacks only {missing} against" in event.detail
+    assert f"differs only in {missing} from" in event.detail
     assert _READING in result.markdown and missing in result.markdown
     kept, tag = _select_page_output_tagged(state, 1)
     assert (kept.status, tag) == (PageStatus.WARNING, SelectionProvenance.GLYPH_SHORT_MODEL_KEPT)
