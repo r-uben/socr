@@ -34,7 +34,7 @@ jobs:
       - name: Format check
         run: uv run ruff format --check .
       - name: Run tests
-        run: uv run pytest -m "not integration" -q
+        run: uv run pytest -n auto --dist loadfile -m "not integration" -q
 
   typecheck:
     runs-on: ubuntu-latest
