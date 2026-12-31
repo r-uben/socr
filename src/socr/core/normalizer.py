@@ -419,6 +419,12 @@ class OutputNormalizer:
         # can be salvaged rather than discarded entirely.
         text = self._RE_LINE_REPEAT.sub(r"\1\n", text)
 
+        # Compose TeX OT1 spacing accents (Gal´ı -> Galí, Jord`a -> Jordà) outside
+        # code and math spans BEFORE NFKC turns ´ (U+00B4) into " \u0301" (space + accent).
+        from socr.core.tex_accents import compose_tex_spacing_accents
+
+        text = compose_tex_spacing_accents(text, markdown=True)
+
         # Unicode NFKC normalization (handles compatibility chars), but
         # math-preserving: blanket NFKC folds superscripts (x² -> x2),
         # vulgar fractions (½ -> 1/2) and math-alphanumeric symbols into

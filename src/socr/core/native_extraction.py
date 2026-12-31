@@ -381,12 +381,15 @@ def clean_native_text(text: str) -> tuple[str, int, int]:
 
     Returns ``(cleaned, n_stripped, n_spaces_normalized)``. Lossless for content:
     removes zero-width chars (ZWSP, soft hyphen), collapses typographic spaces to
-    U+0020, and expands Latin typographic ligatures (U+FB00..U+FB06) to ASCII.
+    U+0020, expands Latin typographic ligatures (U+FB00..U+FB06) to ASCII, and
+    composes TeX OT1 spacing accents (``Gal´ı`` -> ``Galí``).
     Does NOT touch Private Use Area glyphs — those are a content signal (see
     :func:`count_pua_chars`) and are flagged, never silently altered.
     Deliberately not NFKC: that would fold math alphanumerics (𝒯, superscripts)
     into ASCII and create a NEW silent math corruption.
     """
+    from socr.core.tex_accents import compose_tex_spacing_accents
+
     stripped = 0
     spaced = 0
     out: list[str] = []
@@ -400,7 +403,7 @@ def clean_native_text(text: str) -> tuple[str, int, int]:
             out.append(_UNICODE_LIGATURES[ch])
         else:
             out.append(ch)
-    return "".join(out), stripped, spaced
+    return compose_tex_spacing_accents("".join(out)), stripped, spaced
 
 
 #: Glyphs a PDF uses to draw an unordered list marker (shared with
@@ -529,6 +532,11 @@ class _NativeExtractionMixin:
                 rendered.append(entry[0])
                 continue
             spans = block_lines[line_index].get("spans", [])
+            from socr.core.native_decimal_repair import spans_with_inline_subscripts
+
+            spans, _sub = spans_with_inline_subscripts(
+                spans, line_dir=block_lines[line_index].get("dir")
+            )
             repair = projection.repairs.get((block_index, line_index))
             expected_source = repair[0] if repair else entry[0]
             actual_source = "".join(span.get("text", "") for span in spans)
