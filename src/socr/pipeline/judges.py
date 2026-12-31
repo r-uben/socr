@@ -15,6 +15,7 @@ from dataclasses import replace
 
 from socr.core.providers import ProviderProfile
 from socr.core.result import PageOutput, PageStatus
+from socr.core.structure_selection import output_reaches_native_tail
 from socr.judge.judge import PageJudgeCircuitOpenError, is_page_judge_timeout
 
 # The records keep the logger name they had before the split.
@@ -71,23 +72,8 @@ def _is_pure_false_truncation(issues: list[str]) -> bool:
 
 
 def _output_reaches_native_tail(output_text: str, native_text: str) -> bool:
-    """True when *output_text*'s ending reaches the tail words of *native_text*.
-
-    Proves a judge's "truncated at end of page" rejection was a false alarm on a
-    normal cross-page sentence continuation. Requires >= 5 alphabetic words in
-    ``native_text`` so scanned/empty native layers never trigger an override.
-    """
-    if not output_text or not native_text:
-        return False
-    native_words = _ALPHA_WORD_RE.findall(native_text.lower())
-    if len(native_words) < 5:
-        return False
-    output_words = _ALPHA_WORD_RE.findall(output_text.lower())
-    if len(output_words) < 3:
-        return False
-    native_tail = native_words[-3:]
-    output_tail_set = set(output_words[-35:])
-    return sum(1 for w in native_tail if w in output_tail_set) >= 2
+    """Backward-compatible alias for :func:`socr.core.structure_selection.output_reaches_native_tail`."""
+    return output_reaches_native_tail(output_text, native_text)
 
 
 class HeuristicPageJudge:
@@ -280,6 +266,8 @@ class VLMPageJudge:
         )
 
         output.native_glyph_missing = ""
+        output.deterministic_math_checked = False
+        output.deterministic_math_failed = False
         if output.status != PageStatus.SUCCESS or not output.text.strip():
             return AcceptDecision(accept=False, reason="empty/error output")
         image_path = self._render_image(output.page_num)
@@ -297,6 +285,23 @@ class VLMPageJudge:
                 ),
             )
             raise
+        cleaned_issues = [i.strip() for i in (verdict.issues or []) if i and i.strip()]
+        if not verdict.faithful and not cleaned_issues and (verdict.raw or "").strip():
+            exc = JudgeReplyUnparseableError(
+                "judge rejected with empty issues list",
+                raw=verdict.raw or "",
+            )
+            self._record(
+                output.page_num,
+                lambda exc=exc: judge_call_record(
+                    page_num=output.page_num,
+                    outcome=JUDGE_CALL_ERROR,
+                    judge=self._judge,
+                    reading=output.text,
+                    error=exc,
+                ),
+            )
+            raise exc
         if not verdict.faithful and _is_tautological_rejection(verdict.issues):
             exc = JudgeReplyUnparseableError(
                 f"judge rejected with purely tautological issues: {verdict.issues[0][:160]}",
@@ -395,6 +400,31 @@ class VLMPageJudge:
                     output.native_glyph_missing = formula_errors
                 elif output.native_glyph_missing:
                     output.native_glyph_missing += f" and {formula_errors}"
+            output.deterministic_math_checked = True
+            output.deterministic_math_failed = bool(
+                refused or math_audit.has_issues or formula_errors
+            )
+        elif not faithful and native_text:
+            from socr.math.verify_math import (
+                audit_page_math_against_native,
+                rejects_reading,
+            )
+
+            math_audit = audit_page_math_against_native(output.text, native_text)
+            if math_audit.missing_greek and self._figure_only_greek_for_page is not None:
+                in_figures = self._figure_only_greek_for_page(output.page_num)
+                math_audit = replace(
+                    math_audit,
+                    missing_greek=tuple(g for g in math_audit.missing_greek if g not in in_figures),
+                )
+            refused = rejects_reading(math_audit, native_text)
+            formula_errors = self._formula_errors(
+                output, already_missing_families=math_audit.missing_greek if refused else ()
+            )
+            output.deterministic_math_checked = True
+            output.deterministic_math_failed = bool(
+                refused or math_audit.has_issues or formula_errors
+            )
         return AcceptDecision(
             accept=faithful,
             reason=reason,

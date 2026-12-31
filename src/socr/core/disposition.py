@@ -173,6 +173,9 @@ _PROVENANCE_TO_DISPOSITION: dict[SelectionProvenance, PageDisposition] = {
     SelectionProvenance.GLYPH_SHORT_MODEL_KEPT: PageDisposition(
         PageEnding.MODEL_OUTPUT, PagePrimaryReason.UNACCEPTED_OUTPUT_KEPT
     ),
+    SelectionProvenance.JUDGE_REJECTED_MODEL_KEPT: PageDisposition(
+        PageEnding.MODEL_OUTPUT, PagePrimaryReason.UNACCEPTED_OUTPUT_KEPT
+    ),
     SelectionProvenance.NATIVE_FALLBACK: PageDisposition(
         PageEnding.DEMOTED_NATIVE, PagePrimaryReason.DEMOTED_NATIVE_RECOVERY_EXHAUSTION
     ),

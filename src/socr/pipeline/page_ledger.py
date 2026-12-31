@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from socr.core.manifest import (
     FinalizedPageRecord,
+    SelectionProvenance,
     coerce_page_timings,
     garbled_math_suspect,
     judge_timeout_candidate,
@@ -663,7 +664,17 @@ class PageLedgerMixin:
         # keeps its bytes. Identity (engine/provider/model) rides inside ``candidate``;
         # the fingerprint and input checksum are the sidecar's own top-level fields.
         _timed_out = (
-            judge_timeout_candidate(ps) if ps and native_untrusted_judge_timeout(ps) else None
+            judge_timeout_candidate(ps)
+            if (
+                ps
+                and native_untrusted_judge_timeout(ps)
+                and (
+                    record is None
+                    or record.selection_provenance
+                    is SelectionProvenance.NATIVE_UNTRUSTED_JUDGE_TIMEOUT
+                )
+            )
+            else None
         )
         if _timed_out is not None:
             from socr.core.page_credential import sha256_text

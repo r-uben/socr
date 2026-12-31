@@ -378,7 +378,11 @@ _HTML_TAG_IN_REASON_RE = re.compile(r"<(?:/[A-Za-z]|[A-Za-z])[A-Za-z0-9:-]*[^>]*
 
 def _neutralise_unaccepted_mark_reason(reason: str) -> str:
     """Render judge reason as inert inline code inside the blockquote (#1129 r3)."""
+    from socr.core.damaged_layer import CONTROL_BYTE_RE, REPLACEMENT_CHAR
+
     text = _HTML_TAG_IN_REASON_RE.sub("", reason or "")
+    text = CONTROL_BYTE_RE.sub(lambda m: f"U+{ord(m.group()):04X}", text)
+    text = text.replace(REPLACEMENT_CHAR, "U+FFFD")
     collapsed = " ".join(text.split())
     if not collapsed:
         collapsed = "judge did not accept this reading"

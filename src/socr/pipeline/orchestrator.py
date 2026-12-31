@@ -6024,16 +6024,26 @@ class UnifiedPipeline(
     @staticmethod
     def _scan_formulas(state: DocumentState, page_num: int, scan: Callable, empty):
         """*scan* of the printed page, or *empty* where a refused reading could not ship."""
+        from socr.core import manifest as _manifest
         from socr.core.pdf import open_pdf
-        from socr.core.structure_selection import glyph_short_reading_may_ship
+        from socr.core.structure_selection import (
+            damaged_native_reading_may_ship,
+            glyph_short_reading_may_ship,
+        )
 
         ps = state.pages.get(page_num)
-        if ps is None or not glyph_short_reading_may_ship(ps):
+        if ps is None or not (
+            glyph_short_reading_may_ship(ps)
+            or damaged_native_reading_may_ship(
+                ps, table_flattened=_manifest.table_not_reconstructed_suspect(ps)
+            )
+        ):
             return empty
         try:
             with open_pdf(state.handle.path) as doc:
                 return scan(doc[page_num - 1])
         except Exception as exc:
+            ps.formula_scan_failed = True
             logger.warning("%s could not read p%s: %s", scan.__name__, page_num, exc)
             return empty
 
@@ -6077,20 +6087,29 @@ class UnifiedPipeline(
         """
         from socr.core.margin_stamps import strip_margin_stamp_words
         from socr.core.pdf import open_pdf
+        from socr.core.structure_selection import strip_trailing_download_footer
 
-        fallback = (state.pages[page_num].native_text or "") if page_num in state.pages else ""
+        ps = state.pages.get(page_num)
+        fallback = strip_trailing_download_footer((ps.native_text or "") if ps is not None else "")
         try:
             with open_pdf(state.handle.path) as doc:
                 if not (0 <= page_num - 1 < len(doc)):
+                    if ps is not None:
+                        ps.native_tail_text = fallback
                     return fallback
                 page = doc[page_num - 1]
                 clean_words = strip_margin_stamp_words(page, page.get_text("words"))
-                joined = " ".join(
-                    str(w[4]) for w in clean_words if len(w) > 4 and str(w[4]).strip()
+                joined = strip_trailing_download_footer(
+                    " ".join(str(w[4]) for w in clean_words if len(w) > 4 and str(w[4]).strip())
                 )
-                return joined or fallback
+                resolved = joined or fallback
+                if ps is not None:
+                    ps.native_tail_text = resolved
+                return resolved
         except Exception as exc:
             logger.warning("native tail text scan could not read p%s: %s", page_num, exc)
+            if ps is not None:
+                ps.native_tail_text = fallback
             return fallback
 
     def _build_page_judge(self, state: DocumentState):
@@ -6872,6 +6891,27 @@ class UnifiedPipeline(
             and not (p.best_output and p.best_output.audit_passed)
         ]
 
+        # The model's reading ships on these, short of one Greek family or kept over a
+        # positively damaged native floor; native did not. Partition BOTH out BEFORE
+        # ``judge_timeout_native_pages`` (#1647) so a page with a kept model reading and an
+        # unrelated timed-out rung never emits a false ``native_untrusted_judge_timeout``.
+        glyph_short_pages = [
+            r.output.page_num
+            for r in pre_records
+            if r.selection_provenance is SelectionProvenance.GLYPH_SHORT_MODEL_KEPT
+            and r.output.page_num not in failed_pages
+        ]
+        judge_rejected_kept_pages = [
+            r.output.page_num
+            for r in pre_records
+            if r.selection_provenance is SelectionProvenance.JUDGE_REJECTED_MODEL_KEPT
+            and r.output.page_num not in failed_pages
+        ]
+        _kept_over_damaged_native = set(glyph_short_pages) | set(judge_rejected_kept_pages)
+        native_fallback_pages = [
+            n for n in native_fallback_pages if n not in _kept_over_damaged_native
+        ]
+
         # #1004: a page whose model read was never judged (page judge TIMEOUT) and whose
         # native layer is known bad ships native WARNING under its OWN failure mode. It
         # is PARTITIONED out of ``native_fallback_pages`` so it is counted once, with its
@@ -6882,14 +6922,6 @@ class UnifiedPipeline(
         native_fallback_pages = [
             n for n in native_fallback_pages if n not in judge_timeout_native_pages
         ]
-        # The model's reading ships on these, short of one Greek family; native did not.
-        glyph_short_pages = [
-            r.output.page_num
-            for r in pre_records
-            if r.selection_provenance is SelectionProvenance.GLYPH_SHORT_MODEL_KEPT
-            and r.output.page_num not in failed_pages
-        ]
-        native_fallback_pages = [n for n in native_fallback_pages if n not in glyph_short_pages]
 
         # #913: a page whose native text layer reads a minus as the digit "2" (or whose
         # scan failed) but whose NATIVE text is what ships anyway, with no OCR attempt
@@ -7297,6 +7329,7 @@ class UnifiedPipeline(
         # ships the better of the two readings, nothing was lost.
         pages_ok = pages_ok and not flagged_model_pages
         pages_ok = pages_ok and not glyph_short_pages
+        pages_ok = pages_ok and not judge_rejected_kept_pages
         # S1: the general structure-class case (C2). Same reasoning as #259 --
         # the page ships the kept model reading over native, so it is not a
         # page failure, but the document cannot report a clean SUCCESS either.
@@ -7626,6 +7659,7 @@ class UnifiedPipeline(
             failed_pages
             or native_fallback_pages
             or glyph_short_pages
+            or judge_rejected_kept_pages
             or judge_timeout_native_pages
             or d3_floor_pages
             or native_only_distrust_pages
@@ -7737,6 +7771,21 @@ class UnifiedPipeline(
                         "page's text layer, and that layer is garbled, so the reading shipped "
                         "WARNING instead",
                         data={"missing": r.output.native_glyph_missing},
+                    )
+                )
+            for r in pre_records:
+                if r.output.page_num not in judge_rejected_kept_pages:
+                    continue
+                state.events.append(
+                    AuditEvent(
+                        page_num=r.output.page_num,
+                        kind="judge_rejected_model_kept",
+                        engine=r.output.engine or "",
+                        detail="no reading was accepted by the page judge; this reading passed "
+                        "deterministic completeness, heuristic, and math checks while the "
+                        "native text layer is byte/glyph-damaged, so the model reading shipped "
+                        "WARNING under an unaccepted-page mark instead",
+                        data={"judge_reason": r.output.judge_reason or ""},
                     )
                 )
             for n in judge_timeout_native_pages:
@@ -8337,6 +8386,13 @@ class UnifiedPipeline(
                         f"  [yellow]{len(glyph_short_pages)} page(s) shipped a model reading "
                         "with a symbol missing or misplaced (the native text is garbled): "
                         f"{glyph_short_pages}[/yellow]"
+                    )
+                if judge_rejected_kept_pages:
+                    console.print(
+                        f"  [yellow]{len(judge_rejected_kept_pages)} page(s) shipped a "
+                        "deterministic-audit-clean model reading marked WARNING (page judge "
+                        "refused it, and the native text layer is byte/glyph-damaged): "
+                        f"{judge_rejected_kept_pages}[/yellow]"
                     )
                 if judge_timeout_native_pages:
                     console.print(
@@ -9098,6 +9154,16 @@ class UnifiedPipeline(
                 final_result.error = f"{final_result.error}; {_redline_note}"
             else:
                 final_result.error = _redline_note
+        if judge_rejected_kept_pages:
+            _kept_note = (
+                "page judge refused model reading kept over damaged native layer on page(s) "
+                + ", ".join(str(n) for n in judge_rejected_kept_pages)
+                + " (marked WARNING; see judge_rejected_model_kept in audit_log.json)"
+            )
+            if final_result.error:
+                final_result.error = f"{final_result.error}; {_kept_note}"
+            else:
+                final_result.error = _kept_note
 
         # Save markdown + metadata BEFORE the figure phase: the describe loop
         # makes long paid API calls, and any exception there used to lose the

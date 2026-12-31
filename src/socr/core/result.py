@@ -662,6 +662,10 @@ class PageOutput:
     #: that is the ONLY reason the page judge's acceptance was overturned (``VLMPageJudge``). Such a
     #: reading beats a native layer known to be garbled; "" means no such finding.
     native_glyph_missing: str = ""
+    #: Whether VLMPageJudge evaluated deterministic math/formula checks on this attempt, and
+    #: whether any deterministic math/formula check failed on a judge-refused attempt.
+    deterministic_math_checked: bool = False
+    deterministic_math_failed: bool = False
     #: TICKET-A1c (#641): the row-corroboration record behind a
     #: ``HEADER_BINDING_UNVERIFIED`` winner, so a consumer of the sidecar
     #: (``pages/NNN.json``'s ``winning_output``) can see the doubt without
@@ -813,6 +817,10 @@ class PageOutput:
             d["judge_accepted"] = self.judge_accepted
         if self.native_glyph_missing:
             d["native_glyph_missing"] = self.native_glyph_missing
+        if self.deterministic_math_checked:
+            d["deterministic_math_checked"] = True
+        if self.deterministic_math_failed:
+            d["deterministic_math_failed"] = True
         if self.table_corroboration is not None:
             d["table_corroboration"] = self.table_corroboration
         # #649: same omit-when-unset convention, same reason -- this field
@@ -910,6 +918,8 @@ class PageOutput:
             judge_reason=d.get("judge_reason", ""),
             rejection_class=d.get("rejection_class", ""),
             native_glyph_missing=d.get("native_glyph_missing", ""),
+            deterministic_math_checked=bool(d.get("deterministic_math_checked", False)),
+            deterministic_math_failed=bool(d.get("deterministic_math_failed", False)),
             judge_accepted=(
                 d.get("judge_accepted") if type(d.get("judge_accepted")) is bool else None
             ),

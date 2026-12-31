@@ -11,7 +11,12 @@ from typing import TYPE_CHECKING
 
 from socr.core.audit_log import VISUAL_VALUES_NOT_TRANSCRIBED_KIND
 from socr.core.config import EngineType
-from socr.core.manifest import garbled_math_suspect, native_prose_layout_suspect
+from socr.core import manifest as _manifest
+from socr.core.manifest import (
+    garbled_math_suspect,
+    native_blocks_corrupt_math_hybrid,
+    native_prose_layout_suspect,
+)
 from socr.core.native_numeric_defects import has_unresolved_native_numeric_defect
 from socr.core.ollama_utils import DEFAULT_OLLAMA_HOST
 from socr.core.providers import is_cloud_model
@@ -171,6 +176,9 @@ class EquationLaneMixin:
             and not garbled_math_suspect(ps)
             and not native_prose_layout_suspect(ps)
             and not has_unresolved_native_numeric_defect(ps)
+            and not native_blocks_corrupt_math_hybrid(
+                ps, table_flattened=_manifest.table_not_reconstructed_suspect(ps)
+            )
             and not ps.native_rotated_text_shredded
             and not self._page_has_tables(page_num, ps)
         )

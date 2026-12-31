@@ -121,7 +121,12 @@ def _native_text_with_appends(p) -> str:
         return base
     for attempt in reversed(p.attempts or ()):
         text = attempt.text or ""
-        if not (attempt.engine or "").startswith("native") or len(text) <= len(base):
+        engine_name = attempt.engine or ""
+        if (
+            not engine_name.startswith("native")
+            or engine_name == "native+math"
+            or len(text) <= len(base)
+        ):
             continue
         # #1050 step 2 round 5, item 2: a recovered block is inserted INTO the
         # prose, at its reading-order position, so the decorated attempt no
@@ -654,6 +659,219 @@ def glyph_short_reading_may_ship(p) -> bool:
             or text_coverage_unknown_suspect(p)
         )
     )
+
+
+_TRAILING_DOWNLOAD_FOOTER_RE = re.compile(
+    r"(?:\s*(?:Electronic\s+copy\s+available\s+at:\s*https?://\S+"
+    r"|Downloaded\s+from\s+https?://\S+(?:\s+by\s+[^\n]+)?)\s*)+$",
+    re.IGNORECASE,
+)
+
+#: Minimum share of distinct >=3-letter alphabetic native words a judge-refused model
+#: reading must cover to ship over a positively damaged native floor.
+_MIN_DAMAGED_FLOOR_WORD_RECALL = 0.80
+
+_DETERMINISTIC_REJECT_REASON_PREFIXES = (
+    "native math glyph mismatch:",
+    "differs from the printed page in ",
+    "native_table_verifier",
+    "source_evidence_table",
+)
+
+
+_ALPHA_TAIL_WORD_RE = re.compile(r"[A-Za-z]{3,}")
+
+
+def output_reaches_native_tail(output_text: str, native_text: str) -> bool:
+    """True when *output_text*'s ending reaches the tail words of *native_text*.
+
+    Proves a judge's "truncated at end of page" rejection was a false alarm on a
+    normal cross-page sentence continuation. Requires >= 5 alphabetic words in
+    ``native_text`` so scanned/empty native layers never trigger an override.
+    """
+    if not output_text or not native_text:
+        return False
+    native_words = _ALPHA_TAIL_WORD_RE.findall(native_text.lower())
+    if len(native_words) < 5:
+        return False
+    output_words = _ALPHA_TAIL_WORD_RE.findall(output_text.lower())
+    if len(output_words) < 3:
+        return False
+    native_tail = native_words[-3:]
+    output_tail_set = set(output_words[-35:])
+    return sum(1 for w in native_tail if w in output_tail_set) >= 2
+
+
+def strip_trailing_download_footer(text: str) -> str:
+    """Remove trailing horizontal repository download stamps (e.g. SSRN URLs) from *text*."""
+    if not text:
+        return ""
+    stripped = _TRAILING_DOWNLOAD_FOOTER_RE.sub("", text).rstrip()
+    return stripped or text
+
+
+def native_blocks_corrupt_math_hybrid(p, *, table_flattened: bool | None = None) -> bool:
+    """True when ``native+math`` would retain damaged native signs, control bytes,
+    replacement characters, or an unreconstructed table instead of routing whole-page.
+
+    ``splice_math`` (#1305) preserves native slices verbatim and only appends equation
+    crops beside matched corrupt-math lines; ``replace_control_bytes`` (#1306) then turns
+    every C0 control byte into U+FFFD. Pages carrying C0 control bytes, literal U+FFFD,
+    minus-as-digit / control-byte-before-digit signals (#913/#990), or a flattened
+    unreconstructed table (#994) must therefore route through whole-page OCR rather than
+    the crop-only ``native+math`` hybrid. Genuine delimiter/fraction mojibake pages
+    (``ðÞþÐ¼½¾``) without control bytes or U+FFFD remain in ``native+math``.
+    """
+    from socr.core.damaged_layer import CONTROL_BYTE_RE, REPLACEMENT_CHAR
+
+    native_text = getattr(p, "native_text", None) or ""
+    flattened = (
+        bool(getattr(p, "table_not_reconstructed", False))
+        if table_flattened is None
+        else bool(table_flattened)
+    )
+    return bool(
+        minus_as_digit_suspect(p)
+        or flattened
+        or getattr(p, "control_bytes_replaced", None)
+        or (
+            native_text and (REPLACEMENT_CHAR in native_text or CONTROL_BYTE_RE.search(native_text))
+        )
+    )
+
+
+def native_has_positive_glyph_or_byte_damage(p) -> bool:
+    """True when *p*'s native layer carries positive glyph, sign, or control-byte corruption.
+
+    Excludes ``*_scan_failed``-only states (unknown is not positive evidence that native
+    text is worse than a judge-refused model reading) and bullet-only PUA.
+    """
+    from socr.core.damaged_layer import CONTROL_BYTE_RE, REPLACEMENT_CHAR
+
+    native_text = getattr(p, "native_text", None) or ""
+    has_positive_numeric_defect = any(
+        (d.get("disposition") if isinstance(d, dict) else getattr(d, "disposition", None))
+        == "unresolved"
+        for d in (getattr(p, "native_numeric_defects", ()) or ())
+    )
+    return bool(
+        getattr(p, "garbled_math_signals", None)
+        or unrecovered_corrupt_math_suspect(p)
+        or getattr(p, "minus_as_digit_hits", 0)
+        or getattr(p, "control_byte_digit_hits", 0)
+        or has_positive_numeric_defect
+        or getattr(p, "control_bytes_replaced", None)
+        or (
+            native_text and (REPLACEMENT_CHAR in native_text or CONTROL_BYTE_RE.search(native_text))
+        )
+    )
+
+
+def damaged_native_reading_may_ship(p, *, table_flattened: bool | None = None) -> bool:
+    """Whether page *p* may ship a deterministic-audit-clean model reading over a positively
+    byte/glyph-damaged native floor."""
+    flattened = (
+        bool(getattr(p, "table_not_reconstructed", False))
+        if table_flattened is None
+        else bool(table_flattened)
+    )
+    return bool(
+        p.is_born_digital
+        and p.native_text
+        and native_has_positive_glyph_or_byte_damage(p)
+        and not (
+            p.is_structure_class()
+            or flattened
+            or getattr(p, "native_table_unverifiable", False)
+            or getattr(p, "native_table_structure_defective", False)
+            or getattr(p, "native_table_header_unattributed", False)
+            or getattr(p, "scanned_table_evidence_failed", False)
+            or getattr(p, "native_rotated_text_shredded", False)
+            or getattr(p, "prior_ocr_layer", False)
+            or getattr(p, "prior_ocr_layer_suspect", False)
+            or getattr(p, "invisible_text_over_raster", False)
+            or getattr(p, "invisible_text_scan_failed", False)
+            or native_prose_layout_suspect(p)
+            or p.chart_asset_render_failed
+            or text_ink_unread_suspect(p)
+            or text_coverage_unknown_suspect(p)
+            or getattr(p, "formula_scan_failed", False)
+        )
+    )
+
+
+def _candidate_passes_damaged_floor_gates(a: PageOutput, p) -> bool:
+    """Strict deterministic completeness, quality, and math checks for keeping a VLM-refused
+    non-table reading over a positively damaged native floor under WARNING."""
+    from socr.audit.boilerplate import strip_leading_ocr_boilerplate
+    from socr.audit.heuristics import HeuristicsChecker
+    from socr.core.born_digital import count_pua_chars
+    from socr.core.damaged_layer import CONTROL_BYTE_RE, REPLACEMENT_CHAR
+    from socr.core.result import JUDGE_OUTCOME_COMPLETED
+    from socr.core.text_recovery import has_runaway_repetition
+    from socr.math.verify_math import audit_page_math_against_native, rejects_reading
+    from socr.tables.reconcile import has_authored_table_grid
+
+    if a.judge_accepted is not False or a.judge_outcome != JUDGE_OUTCOME_COMPLETED:
+        return False
+    if a.audit_passed or getattr(a, "paid_after_witness_dispute", False):
+        return False
+    if a.status is not PageStatus.SUCCESS or a.failure_mode is not FailureMode.NONE:
+        return False
+    if not (a.engine or "") or engine_ships_native_text(a.engine or ""):
+        return False
+    if a.native_glyph_missing or getattr(a, "deterministic_math_failed", False):
+        return False
+    reason = (a.judge_reason or "").strip()
+    if reason.startswith(_DETERMINISTIC_REJECT_REASON_PREFIXES):
+        return False
+
+    txt = (a.text or "").strip()
+    if not txt:
+        return False
+    if (
+        REPLACEMENT_CHAR in txt
+        or CONTROL_BYTE_RE.search(txt)
+        or count_pua_chars(txt) > 0
+        or has_runaway_repetition(txt)
+    ):
+        return False
+    if (
+        has_authored_table_grid(txt)
+        or HeuristicsChecker._HTML_TABLE_RE.search(txt)
+        or any(HeuristicsChecker._MARKDOWN_TABLE_ROW_RE.match(ln) for ln in txt.splitlines())
+    ):
+        return False
+    cleaned = strip_leading_ocr_boilerplate(txt)
+    if not cleaned.strip() or not HeuristicsChecker().check(cleaned, sparse_ok=True).passed:
+        return False
+
+    raw_native = getattr(p, "native_text", None) or ""
+    tail_source = strip_trailing_download_footer(getattr(p, "native_tail_text", None) or raw_native)
+    if not output_reaches_native_tail(cleaned, tail_source):
+        return False
+    native_words = set(_ALPHA_TAIL_WORD_RE.findall(tail_source.lower()))
+    if native_words:
+        output_words = set(_ALPHA_TAIL_WORD_RE.findall(cleaned.lower()))
+        if len(native_words & output_words) / len(native_words) < _MIN_DAMAGED_FLOOR_WORD_RECALL:
+            return False
+
+    if not getattr(a, "deterministic_math_checked", False):
+        ma = audit_page_math_against_native(cleaned, raw_native)
+        if rejects_reading(ma, raw_native) or ma.has_issues:
+            return False
+    return True
+
+
+def judge_rejected_model_output(p, *, table_flattened: bool | None = None) -> PageOutput | None:
+    """The deterministic-audit-clean VLM-refused reading to ship WARNING over a positively
+    byte/glyph-damaged native floor, or None."""
+    if not damaged_native_reading_may_ship(p, table_flattened=table_flattened):
+        return None
+    if p.best_output is not None and p.best_output.audit_passed:
+        return None
+    candidates = [a for a in p.attempts if _candidate_passes_damaged_floor_gates(a, p)]
+    return max(candidates, key=lambda a: (a.confidence, a.word_count), default=None)
 
 
 def glyph_short_model_output(p) -> PageOutput | None:
