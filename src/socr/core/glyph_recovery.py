@@ -546,7 +546,162 @@ def repair_symbol_font_text(doc: fitz.Document) -> GlyphRepairReport:
     report.unmapped_glyphs = sorted(unmapped)
     # Last, so a map built above counts as the font's own and is completed, not replaced.
     _decode_differences_greek(doc, report)
+    _decode_attested_tex_ligatures(doc, report)
     return report
+
+
+_TEX_LIGATURE_CANDIDATES = ("ffi", "ffl", "fi", "fl", "ff")
+_TEX_LIGATURE_SLOT_CHARS = frozenset(
+    "\u00a2\u00a3\u00a4\u00a5\u00a6\u00a7\u00ab\u00bb\u00b6\u00b7\u00bf"
+    "\u2020\u2021\u2026\u2039\u203a"
+) | frozenset(chr(c) for c in range(0x0B, 0x10))
+_TEX_LIGATURE_SLOT_CLASS = "".join(re.escape(c) for c in sorted(_TEX_LIGATURE_SLOT_CHARS))
+_UNRESOLVED_TEX_LIGATURE_RE = re.compile(
+    rf"[A-Za-z]+[{_TEX_LIGATURE_SLOT_CLASS}]\s?[a-z]+|(?<!\S)[{_TEX_LIGATURE_SLOT_CLASS}][a-z]{{2,}}"
+)
+_ATTESTABLE_LIGATURE_TOKEN_RE = re.compile(
+    rf"[A-Za-z]+[{_TEX_LIGATURE_SLOT_CLASS}][a-z]+|(?<!\S)[{_TEX_LIGATURE_SLOT_CLASS}][a-z]{{1,}}"
+)
+
+
+def count_unresolved_tex_ligatures(text: str) -> int:
+    """Count intra-word or word-initial TeX ligature slot glyphs remaining in *text*."""
+    if not text or not any(ch in text for ch in _TEX_LIGATURE_SLOT_CHARS):
+        return 0
+    return len(_UNRESOLVED_TEX_LIGATURE_RE.findall(text))
+
+
+def _char_to_single_byte_code(ch: str) -> int | None:
+    try:
+        raw = ch.encode("cp1252")
+        return raw[0] if len(raw) == 1 else None
+    except UnicodeEncodeError:
+        return ord(ch) if ord(ch) < 0x100 else None
+
+
+def _decode_attested_tex_ligatures(doc: fitz.Document, report: GlyphRepairReport) -> None:
+    """Decode TeX ligature slots on ``ToUnicode``-free fonts when uniquely attested by the PDF.
+
+    Embedded TrueType TeX fonts such as ``TTdcr10``/``TTdcbx10`` (Aoki, Munakata and Sudo 2019)
+    omit ``/ToUnicode``, carry a format-3.0 ``post`` table with zero glyph names, and map
+    ``fi``/``fl``/``ff`` to WinAnsi symbol bytes (``0x85`` ``…``, ``0x87`` ``‡``, ``0xA4`` ``¤``).
+    When another font in the same PDF (title, abstract, headings, references) prints clean
+    ASCII words that uniquely witness a 1-to-1 ``(font, byte) -> ligature`` mapping with zero
+    competing candidates and zero standalone punctuation uses, attach a ``/ToUnicode`` CMap so
+    every reader opened via ``open_pdf`` sees identical repaired words.
+    """
+    cand_xrefs: dict[int, str] = {}
+    for page_num in range(doc.page_count):
+        try:
+            page_fonts = doc.get_page_fonts(page_num, full=True)
+        except Exception:
+            continue
+        for entry in page_fonts:
+            xref, basefont = entry[0], str(entry[3])
+            if xref not in cand_xrefs and not _font_has_tounicode(doc, xref):
+                cand_xrefs[xref] = basefont
+    if not cand_xrefs:
+        return
+
+    page_texts: list[str] = []
+    for page_num in range(doc.page_count):
+        try:
+            page_texts.append(doc[page_num].get_text())
+        except Exception:
+            page_texts.append("")
+    full_text = "\n".join(page_texts)
+    if not any(ch in full_text for ch in _TEX_LIGATURE_SLOT_CHARS):
+        return
+    if not _ATTESTABLE_LIGATURE_TOKEN_RE.search(full_text):
+        return
+
+    clean_words = {w.lower() for w in re.findall(r"[A-Za-z]{4,}", full_text)}
+    if not clean_words:
+        return
+
+    unique_bases = sorted(set(cand_xrefs.values()))
+    tokens_by_base: dict[str, set[str]] = {b: set() for b in unique_bases}
+    standalone_chars_by_base: dict[str, set[str]] = {b: set() for b in unique_bases}
+    flags = fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES
+    for page_num, ptxt in enumerate(page_texts):
+        if not any(ch in ptxt for ch in _TEX_LIGATURE_SLOT_CHARS):
+            continue
+        try:
+            blocks = doc[page_num].get_text("dict", flags=flags).get("blocks", ())
+        except Exception:
+            continue
+        for block in blocks:
+            for line in block.get("lines", ()):
+                for span in line.get("spans", ()):
+                    stxt = str(span.get("text") or "")
+                    if not any(ch in stxt for ch in _TEX_LIGATURE_SLOT_CHARS):
+                        continue
+                    sfont = str(span.get("font") or "")
+                    for base in unique_bases:
+                        if not _matches_font(base, sfont):
+                            continue
+                        for m in _ATTESTABLE_LIGATURE_TOKEN_RE.finditer(stxt):
+                            tokens_by_base[base].add(m.group(0))
+                        for raw_tok in stxt.split():
+                            stripped_tok = raw_tok.strip(".,;:!?()[]\"'")
+                            if stripped_tok in _TEX_LIGATURE_SLOT_CHARS:
+                                standalone_chars_by_base[base].add(stripped_tok)
+
+    mapping_by_base: dict[str, dict[int, str]] = {}
+    for base, toks in tokens_by_base.items():
+        if not toks:
+            continue
+        by_char: dict[str, set[str]] = {}
+        for tok in toks:
+            present = [ch for ch in _TEX_LIGATURE_SLOT_CHARS if ch in tok]
+            if len(present) == 1:
+                by_char.setdefault(present[0], set()).add(tok)
+        claimed_ligs: set[str] = set()
+        solved_codes: dict[int, str] = {}
+        for ch, ch_toks in sorted(by_char.items()):
+            if ch in standalone_chars_by_base[base]:
+                continue
+            code = _char_to_single_byte_code(ch)
+            if code is None:
+                continue
+            hits_by_lig: dict[str, set[str]] = {}
+            for lig in _TEX_LIGATURE_CANDIDATES:
+                matched = {
+                    tok.replace(ch, lig).lower()
+                    for tok in ch_toks
+                    if tok.replace(ch, lig).lower() in clean_words
+                }
+                if matched:
+                    hits_by_lig[lig] = matched
+            if len(hits_by_lig) != 1:
+                continue
+            lig, matched_words = next(iter(hits_by_lig.items()))
+            if lig in claimed_ligs:
+                continue
+            if len(matched_words) >= 2 or any(len(w) >= 6 for w in matched_words):
+                claimed_ligs.add(lig)
+                solved_codes[code] = lig
+        if solved_codes:
+            mapping_by_base[base] = solved_codes
+
+    for xref, basefont in cand_xrefs.items():
+        mapping = mapping_by_base.get(basefont)
+        if not mapping or _font_has_tounicode(doc, xref):
+            continue
+        try:
+            cmap = _build_tounicode_cmap(mapping)
+            _attach_cmap(doc, xref, cmap)
+        except Exception as exc:
+            logger.warning("[glyph] %s: could not attach TeX ligature CMap (%s)", basefont, exc)
+            continue
+        report.repaired_fonts.append(basefont)
+        report.mapped_glyph_count += len(mapping)
+        report.cmaps[xref] = cmap
+        logger.info(
+            "[glyph] %s: decoded %d document-attested TeX ligature(s)",
+            basefont,
+            len(mapping),
+        )
 
 
 #: #913: two spans count as the same size when their font sizes differ by at most this

@@ -2381,6 +2381,13 @@ class BornDigitalDetector(_PriorOcrLayerMixin, _NativeExtractionMixin, _MathSign
         encoding_hygiene_suspect = encoding_corruption > self.ENCODING_CORRUPTION_FLAG
         if encoding_hygiene_suspect:
             notes.append(f"text-layer encoding suspect ({encoding_corruption:.1%})")
+        from socr.core.glyph_recovery import count_unresolved_tex_ligatures
+
+        unresolved_tex_ligatures = count_unresolved_tex_ligatures(raw_text)
+        if unresolved_tex_ligatures > 0:
+            needs_ocr_enhancement = True
+            encoding_hygiene_suspect = True
+            notes.append(f"unresolved TeX ligature glyph(s) ({unresolved_tex_ligatures}) -> OCR")
 
         # GH-64: this page fell to native (no table lane reused across data
         # rows -- ``has_tables`` is False) but the pre-PP-6 heuristic still
