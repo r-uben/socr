@@ -5,23 +5,18 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import patch
 
-import pytest
-
 from socr.core.config import EngineType, PipelineConfig
 from socr.core.providers import is_cloud_model
 from socr.engines.gemma_cloud import GemmaCloudEngine, gemma_cloud_model_available
 from socr.pipeline.orchestrator import UnifiedPipeline
 
-
-@pytest.fixture(autouse=True)
-def _no_qwen_host_probe(monkeypatch):
-    """CH-12: qwen-ocr on PATH makes the QWEN rung probe the Ollama host (the
-    GH-984 guard then fails the test); CI has no qwen-ocr. The gemma gate under
-    test is patched inside each test, so only the QWEN probe is stubbed here."""
-    import socr.engines.qwen as qwen
-
-    monkeypatch.setattr(qwen.QwenEngine, "is_available", lambda self: False)
-    monkeypatch.setattr(qwen, "cloud_model_available", lambda: False)
+#: The ladder probes every enabled engine, and an installed local one (qwen-ocr, glm-ocr)
+#: then contacts the Ollama host, which the GH-984 guard refuses. Only gemma is under test.
+_GEMMA_ONLY = {
+    "primary_engine": EngineType.GEMMA,
+    "local_engine": EngineType.GEMMA,
+    "enabled_engines": [EngineType.GEMMA],
+}
 
 
 def test_gemma_cloud_enabled_by_default_in_config() -> None:
@@ -30,6 +25,7 @@ def test_gemma_cloud_enabled_by_default_in_config() -> None:
 
 def test_no_gemma_cloud_skips_ladder_probe() -> None:
     config = PipelineConfig(
+        **_GEMMA_ONLY,
         agentic=True,
         enable_gemma_cloud=False,
         gemma_cloud_model_pinned=True,
@@ -78,7 +74,7 @@ def test_is_available_for_config_honors_disable_flag() -> None:
 
 
 def test_gemma_probe_when_default_on_and_model_missing() -> None:
-    config = PipelineConfig(agentic=True, enable_gemma_cloud=True)
+    config = PipelineConfig(**_GEMMA_ONLY, agentic=True, enable_gemma_cloud=True)
     pipe = UnifiedPipeline(config)
     with patch(
         "socr.engines.gemma_cloud.GemmaCloudEngine.is_available_for_config",
