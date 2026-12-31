@@ -27,6 +27,7 @@ from dataclasses import dataclass, field, replace
 
 from socr.tables.image_locate import DETECT_DPI as _TEXT_LAYER_INK_DPI
 from socr.tables.native_verifier import (
+    _decoded_numeric_candidate,
     _normalize_cell,
     _numeric_multiset_from_tokens,
     _unwrap_markdown_link,
@@ -935,12 +936,42 @@ def _strip_word_edges(word: str) -> str:
     return word
 
 
+def _bracketed_numeric_word(raw_word: str) -> str | None:
+    """Keep a balanced ``[...]`` wrapper on a numeric evidence token.
+
+    ``collect_table_tokens`` preserves ``[...]`` on numeric table cells
+    (``[0.9]``, ``[1.9]**``, ``[−0.2]``, ``[.45]``) via
+    ``_normalize_numeric_token``, whereas ``_strip_word_edges`` strips square
+    brackets unconditionally for prose tokens. Preserving balanced numeric
+    ``[...]`` words before ``_strip_word_edges`` keeps both sides symmetric so
+    bracketed t-statistics / intervals match their own page evidence without
+    collapsing ``[0.9]`` into bare ``0.9``.
+
+    Sentence-final footnote citations after a period (``.[45]``, #1085) keep a
+    leading dot outside ``[`` and deliberately fall through to
+    ``_strip_word_edges``.
+    """
+    trimmed = raw_word.lstrip(",;:!?()\"'").rstrip(".,;:!?()\"'")
+    if "[" not in trimmed or "]" not in trimmed:
+        return None
+    normalized = _normalize_cell(trimmed)
+    cleaned = _decoded_numeric_candidate(normalized)
+    if (
+        cleaned.startswith("[")
+        and cleaned.endswith("]")
+        and len(cleaned) > 2
+        and is_numeric_token(normalized)
+    ):
+        return trimmed
+    return None
+
+
 #: En/em dash: ``strip_presentation`` folds them to a minus, but on a printed page
 #: they are as often an "n/a" or range dash as a sign.
 _AMBIGUOUS_DASHES: str = "\N{EN DASH}\N{EM DASH}"
 
 
-_C0_BEFORE_DIGIT_HEAD = re.compile(r"^[\x00-\x08\x0b\x0c\x0e-\x1f] ?")
+_C0_BEFORE_DIGIT_HEAD = re.compile(r"^[\(\[]?[\x00-\x08\x0b\x0c\x0e-\x1f] ?")
 
 
 def _is_control_byte_led(word: str) -> bool:
@@ -1008,8 +1039,10 @@ def _tokens_and_dash_led(text: str) -> tuple[Counter, set[str], int]:
     raw_numeric: list[str] = []
     content: set[str] = set()
     decoded_text = html.unescape(text)
-    for word in re.findall(r"\S+", decoded_text):
-        word = _strip_word_edges(word)
+    for raw_word in re.findall(r"\S+", decoded_text):
+        word = _bracketed_numeric_word(raw_word)
+        if word is None:
+            word = _strip_word_edges(raw_word)
         if not word:
             continue
         # #679: same normalizer as the candidate side (``collect_table_tokens``)
