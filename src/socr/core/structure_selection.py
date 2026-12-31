@@ -622,7 +622,8 @@ def d3_no_model_reading(p) -> bool:
 
 def missing_glyph_phrase(missing: str) -> str:
     """``PageOutput.native_glyph_missing`` in words."""
-    return missing if missing.startswith("overbar") else f"the Greek letter {missing}"
+    is_phrase = missing.startswith(("overbar", "fraction"))
+    return missing if is_phrase else f"the Greek letter {missing}"
 
 
 def glyph_short_reading_may_ship(p) -> bool:
@@ -660,7 +661,8 @@ def glyph_short_model_output(p) -> PageOutput | None:
 
     A page whose every reading was refused falls back to its native text. When that text is
     known to be garbled and a reading was refused ONLY for lacking one Greek family or some
-    overbars (``native_glyph_missing``), the fallback is the worse of the two. Pages with a table
+    overbars, or for a fraction it gets wrong (``native_glyph_missing``), the fallback is the
+    worse of the two. Pages with a table
     defect, a structure-class grid, an earlier-OCR layer or uncovered ink keep their own
     endings, and so does a reading that authors a grid: the structural gate does not run on a
     reading the page judge refused, so nothing has checked that grid.

@@ -1,8 +1,9 @@
 """One model's refused table must not cost the page another model's reading.
 
 On a page where no table was detected, the first reading authors a broken grid and is refused
-for it. The second is plain text, refused only for an overbar the page prints. The first refusal used to
-close the ending that ships the second, and the garbled native layer shipped instead.
+for it. The second is plain text, refused only for an overbar the page prints. The first
+refusal used to close the ending that ships the second, and the garbled native layer shipped
+instead.
 
 The whole page loop, the real judge chain and assembly run; the engines, the vision model and
 the born-digital assessment are stubs. Each pin compares two runs that differ in one thing.
@@ -15,7 +16,6 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import fitz
-import pytest
 
 import socr
 from socr.core.born_digital import DocumentAssessment, PageAssessment
@@ -46,14 +46,13 @@ class _FaithfulJudge:
         return JudgeVerdict(faithful=True, issues=[], confidence=1.0)
 
 
-def _run(tmp_path, monkeypatch, tag, *, first, bar=True, **assessment):
+def _run(tmp_path, monkeypatch, tag, *, first, **assessment):
     pdf = tmp_path / f"{tag}.pdf"
     doc = fitz.open()
     page = doc.new_page()
     page.insert_text((72, 100), "The average return falls in recessions as the spread widens.")
     page.insert_text((100, 200), "R", fontsize=10)
-    if bar:
-        page.draw_line((100, 191.7), (107, 191.7), width=0.5)
+    page.draw_line((100, 191.7), (107, 191.7), width=0.5)
     doc.save(pdf)
     doc.close()
 

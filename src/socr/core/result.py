@@ -657,8 +657,9 @@ class PageOutput:
     #: #259: how this output was refused, when socr can say. Empty means
     #: unknown -- see ``REJECTION_AMBIGUOUS_DEFERRED``, the only value written.
     rejection_class: str = ""
-    #: What this reading lacks against the page: one Greek family, or overbars
-    #: (``overbar over phi x1``). Set when that is the ONLY reason the page judge's acceptance was overturned (``VLMPageJudge``). Such a
+    #: What this reading gets wrong against the page: one missing Greek family, missing overbars
+    #: (``overbar over phi x1``) or a fraction (``fraction (M)/(M t) upside down``). Set when
+    #: that is the ONLY reason the page judge's acceptance was overturned (``VLMPageJudge``). Such a
     #: reading beats a native layer known to be garbled; "" means no such finding.
     native_glyph_missing: str = ""
     #: TICKET-A1c (#641): the row-corroboration record behind a

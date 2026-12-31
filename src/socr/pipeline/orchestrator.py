@@ -5979,21 +5979,34 @@ class UnifiedPipeline(
             return frozenset()
 
     @staticmethod
-    def _native_overbars(state: DocumentState, page_num: int) -> Counter[str]:
-        """Overbars the page prints, or none where a short reading could not ship anyway."""
+    def _scan_formulas(state: DocumentState, page_num: int, scan: Callable, empty):
+        """*scan* of the printed page, or *empty* where a refused reading could not ship."""
         from socr.core.pdf import open_pdf
         from socr.core.structure_selection import glyph_short_reading_may_ship
-        from socr.math.overbars import native_overbars
 
         ps = state.pages.get(page_num)
         if ps is None or not glyph_short_reading_may_ship(ps):
-            return Counter()
+            return empty
         try:
             with open_pdf(state.handle.path) as doc:
-                return native_overbars(doc[page_num - 1])
+                return scan(doc[page_num - 1])
         except Exception as exc:
-            logger.warning("overbar scan could not read p%s: %s", page_num, exc)
-            return Counter()
+            logger.warning("%s could not read p%s: %s", scan.__name__, page_num, exc)
+            return empty
+
+    @staticmethod
+    def _native_overbars(state: DocumentState, page_num: int) -> Counter[str]:
+        """How many times the page prints each letter with a bar over it."""
+        from socr.math.overbars import native_overbars
+
+        return UnifiedPipeline._scan_formulas(state, page_num, native_overbars, Counter())
+
+    @staticmethod
+    def _native_fractions(state: DocumentState, page_num: int) -> list:
+        """The symbols above and below each fraction line of the page."""
+        from socr.math.fraction_lines import native_fractions
+
+        return UnifiedPipeline._scan_formulas(state, page_num, native_fractions, [])
 
     def _build_page_judge(self, state: DocumentState):
         """Select the page judge: VLM if requested+available, else heuristics.
@@ -6049,6 +6062,7 @@ class UnifiedPipeline(
                         ),
                         figure_only_greek_for_page=lambda n: self._figure_only_greek(state, n),
                         native_overbars_for_page=lambda n: self._native_overbars(state, n),
+                        native_fractions_for_page=lambda n: self._native_fractions(state, n),
                     )
                     judge_identity = resolved_model
                     # #987: breaker target + leaf. An Ollama judge is probed with a
@@ -7631,8 +7645,8 @@ class UnifiedPipeline(
                         page_num=r.output.page_num,
                         kind="glyph_short_model_kept",
                         engine=r.output.engine or "",
-                        detail="no reading was accepted; this one lacks only "
-                        f"{missing_glyph_phrase(r.output.native_glyph_missing)} against the "
+                        detail="no reading was accepted; this one differs only in "
+                        f"{missing_glyph_phrase(r.output.native_glyph_missing)} from the "
                         "page's text layer, and that layer is garbled, so the reading shipped "
                         "WARNING instead",
                         data={"missing": r.output.native_glyph_missing},
@@ -8234,7 +8248,7 @@ class UnifiedPipeline(
                 if glyph_short_pages:
                     console.print(
                         f"  [yellow]{len(glyph_short_pages)} page(s) shipped a model reading "
-                        "short of a Greek letter or overbars (the native text is garbled): "
+                        "with a symbol missing or misplaced (the native text is garbled): "
                         f"{glyph_short_pages}[/yellow]"
                     )
                 if judge_timeout_native_pages:
