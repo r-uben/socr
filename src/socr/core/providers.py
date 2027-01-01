@@ -556,6 +556,9 @@ def resolved_provenance(profile: ProviderProfile, config: object) -> tuple[str, 
         return "ollama", profile.model
     if profile.engine is EngineType.GEMMA:
         return profile.backend, getattr(config, "gemma_cloud_model", None) or profile.model
+    if profile.engine is EngineType.GEMINI:
+        configured = (getattr(config, "gemini_model", None) or "").strip()
+        return profile.backend, configured or profile.model
     if profile.engine is EngineType.QWEN:
         # Local import: ``core`` must not import ``engines`` at module scope.
         from socr.engines.qwen import resolve_qwen_intent
