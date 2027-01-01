@@ -557,7 +557,8 @@ def resolved_provenance(profile: ProviderProfile, config: object) -> tuple[str, 
     if profile.engine is EngineType.GEMMA:
         return profile.backend, getattr(config, "gemma_cloud_model", None) or profile.model
     if profile.engine is EngineType.GEMINI:
-        configured = (getattr(config, "gemini_model", None) or "").strip()
+        raw_model = getattr(config, "gemini_model", None)
+        configured = raw_model.strip() if isinstance(raw_model, str) else ""
         return profile.backend, configured or profile.model
     if profile.engine is EngineType.QWEN:
         # Local import: ``core`` must not import ``engines`` at module scope.

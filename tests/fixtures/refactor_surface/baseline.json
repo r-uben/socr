@@ -580,7 +580,7 @@
       "paid_reading_keeps_disputed_table_tokens": "function:e44dfc3c6efe51ffd08e37ebe773073e08343476142bdeba961136036b603167",
       "promote_unchecked_table_attempt": "function:4d6ad0c52d75cd7b768818236c4d68c39ff37e079cf8c51cbd019613027a6381",
       "rejudge_candidate": "function:53b028d165c6c7b2351535537f77ffeab0c9bfbe9f3ce8f56aa2dabcfabd9b5c",
-      "route_page": "function:08a53aa553332b969803e7bd553a647b4ec5ec9d0867ac1cffac396eec30689a",
+      "route_page": "function:f69e6658461dfa81521312a73d0c3a50215eafc996a759649807acd7e70de72e",
       "settle_scanned_table_decision": "function:ecb31147dff8a89d0a815f96c89083ecae16fe40f9db6f44075ec44106351ccb",
       "winner_accounts_for_marked_tables": "function:1ba22e0e61249137b5f089db672cc868cd703efdc58d38226ca2ea813cd3ea5d"
     },

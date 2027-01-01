@@ -542,8 +542,24 @@ def route_page(
             continue
 
         # A call that never went out (the paid-page cap, the quota circuit) returns an
-        # ERROR with no text; it costs nothing and spends none of the budget.
-        charge = 0.0 if _provider_call_never_ran(output) else prof.cost_per_page_usd
+        # ERROR with no text; it costs nothing and spends none of the budget. When a
+        # real call reports positive token-metered spend on ``output.cost_usd`` (e.g.
+        # direct Gemini HTTPS ``usageMetadata``), record that exact spend; otherwise use
+        # the profile's measured per-page rate.
+        import math
+
+        metered = getattr(output, "cost_usd", 0.0)
+        if _provider_call_never_ran(output):
+            charge = 0.0
+        elif (
+            isinstance(metered, (int, float))
+            and not isinstance(metered, bool)
+            and math.isfinite(metered)
+            and metered > 0.0
+        ):
+            charge = float(metered)
+        else:
+            charge = prof.cost_per_page_usd
         after_dispute = witness_disputed and is_paid_profile(prof)
         if after_dispute:
             # #1346: the flag travels with the bytes, so the verdict can mark the page

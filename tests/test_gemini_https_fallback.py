@@ -12,6 +12,7 @@ import pytest
 
 from socr.core.config import DEFAULT_GEMINI_MODEL, EngineType, PipelineConfig
 from socr.core.providers import (
+    GEMINI_COST_PER_PAGE_USD,
     PROFILE_GEMINI,
     PROFILE_QWEN_LOCAL,
     gemini_tokens_to_usd,
@@ -92,9 +93,13 @@ def test_is_available_handles_missing_and_broken_cli_and_whitespace_key(
         PermissionError("permission denied"),
         OSError(8, "Exec format error"),
     ):
-        with patch("socr.engines.base.subprocess.run", side_effect=exc):
-            assert eng._cli_available() is False
-            assert eng.is_available() is True
+        fresh = GeminiEngine()
+        with patch("socr.engines.base.subprocess.run", side_effect=exc) as mock_probe:
+            assert fresh._cli_available() is False
+            # Second call on the same instance must reuse the cached probe result.
+            assert fresh._cli_available() is False
+            assert mock_probe.call_count == 1
+            assert fresh.is_available() is True
 
 
 def test_cli_transport_stays_primary_and_never_double_bills_on_cli_failure(
@@ -169,6 +174,45 @@ def test_https_fallback_strips_thoughts_sends_low_thinking_and_meters_tokens(
     prompt_parts = captured["payload"]["contents"][0]["parts"]
     prompt_text = next(p["text"] for p in prompt_parts if "text" in p)
     assert "transcribe only numbers that are printed on the page" in prompt_text
+
+    # Negative token metadata must never yield negative spend; post-dispatch timeout
+    # must meter GEMINI_COST_PER_PAGE_USD so abandoned in-flight calls are accounted.
+    neg_usage = httpx.Response(
+        200,
+        json={
+            "candidates": [
+                {
+                    "finishReason": "STOP",
+                    "content": {"parts": [{"text": "Clean text with malformed usage."}]},
+                }
+            ],
+            "usageMetadata": {
+                "promptTokenCount": -5000,
+                "candidatesTokenCount": -1000,
+                "thoughtsTokenCount": -200,
+            },
+        },
+    )
+    with (
+        patch("socr.engines.base.subprocess.run", side_effect=FileNotFoundError("no cli")),
+        patch("socr.engines.gemini._post_gemini_api", return_value=neg_usage),
+    ):
+        neg_out = GeminiEngine().process_pages(pdf, [1], cfg, dpi=150)[0]
+    assert neg_out.status == PageStatus.SUCCESS
+    assert neg_out.cost_usd == pytest.approx(GEMINI_COST_PER_PAGE_USD)
+    assert neg_out.cost_usd > 0.0
+
+    with (
+        patch("socr.engines.base.subprocess.run", side_effect=FileNotFoundError("no cli")),
+        patch(
+            "socr.engines.gemini._post_gemini_api",
+            side_effect=httpx.ReadTimeout("timed out after dispatch"),
+        ),
+    ):
+        timed_out = GeminiEngine().process_pages(pdf, [1], cfg, dpi=150)[0]
+    assert timed_out.status == PageStatus.ERROR
+    assert timed_out.failure_mode == FailureMode.TIMEOUT
+    assert timed_out.cost_usd == pytest.approx(GEMINI_COST_PER_PAGE_USD)
 
 
 def test_https_completion_guards_reject_truncation_refusals_thoughts_only_and_placeholders(
@@ -418,41 +462,77 @@ def test_https_refuses_strict_local_pinned_zero_cap_and_zero_paid_pages(
 def test_process_document_https_parity_and_resolved_provenance(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    pdf = _make_pdf(tmp_path / "doc.pdf", ["First page prose", "Second page prose"])
+    pdf = _make_pdf(
+        tmp_path / "doc.pdf",
+        ["First page prose", "Second page prose", "Third page prose"],
+    )
     monkeypatch.setenv("GEMINI_API_KEY", "secret-key")
-    eng = GeminiEngine()
     cfg = PipelineConfig(gemini_model="gemini-custom-test", timeout=30)
 
     assert resolved_provenance(PROFILE_GEMINI, cfg) == ("gemini-api", "gemini-custom-test")
+    # Non-string gemini_model (e.g. malformed YAML object) must fall back safely without crashing.
+    bad_type_cfg = PipelineConfig()
+    bad_type_cfg.gemini_model = 12345  # type: ignore[assignment]
+    assert resolved_provenance(PROFILE_GEMINI, bad_type_cfg) == (
+        "gemini-api",
+        DEFAULT_GEMINI_MODEL,
+    )
 
     responses = [
         _gemini_ok_response("First page prose transcribed cleanly."),
         _gemini_ok_response("Second page prose transcribed cleanly."),
+        _gemini_ok_response("Third page prose transcribed cleanly."),
     ]
     with (
         patch("socr.engines.base.subprocess.run", side_effect=FileNotFoundError("no cli")),
         patch("socr.engines.gemini._post_gemini_api", side_effect=responses),
     ):
-        res = eng.process_document(pdf, tmp_path / "out", cfg)
+        res = GeminiEngine().process_document(pdf, tmp_path / "out", cfg)
 
     assert res.status == DocumentStatus.SUCCESS
     assert res.model_version == "gemini-custom-test"
     assert len(res.pages) == 1 and res.pages[0].page_num == 0
     assert "## Page 1" in res.markdown
     assert "## Page 2" in res.markdown
+    assert "## Page 3" in res.markdown
 
-    # Partial failure across pages must NOT report DocumentStatus.SUCCESS.
+    # Partial failure on middle page 2 MUST keep an explicit [page 2 failed: ...] marker
+    # under ## Page 2 rather than silently dropping page 2 from the assembled markdown.
     partial_responses = [
         _gemini_ok_response("First page prose transcribed cleanly."),
-        httpx.Response(503, text="service unavailable"),
+        httpx.Response(503, text="service unavailable on page two"),
+        _gemini_ok_response("Third page prose transcribed cleanly."),
     ]
     with (
         patch("socr.engines.base.subprocess.run", side_effect=FileNotFoundError("no cli")),
         patch("socr.engines.gemini._post_gemini_api", side_effect=partial_responses),
     ):
-        partial_res = eng.process_document(pdf, tmp_path / "out2", cfg)
+        partial_res = GeminiEngine().process_document(pdf, tmp_path / "out2", cfg)
     assert partial_res.status == DocumentStatus.AUDIT_FAILED
     assert partial_res.audit_passed is False
+    assert "## Page 1" in partial_res.markdown
+    assert "## Page 2" in partial_res.markdown
+    assert "[page 2 failed:" in partial_res.markdown
+    assert "## Page 3" in partial_res.markdown
+
+    # When gemini-ocr CLI is healthy and page_count <= max_paid_pages, whole-PDF CLI
+    # execution (BaseEngine.process_document) stays unchanged.
+    capped_ok_cfg = PipelineConfig(max_paid_pages=5, max_paid_pages_pinned=True, timeout=30)
+    with (
+        patch(
+            "socr.engines.base.subprocess.run",
+            return_value=subprocess.CompletedProcess(["gemini-ocr", "--version"], 0, "0.3.4", ""),
+        ),
+        patch.object(
+            GeminiEngine.__bases__[0],
+            "process_document",
+            return_value=DocumentStatus.SUCCESS,
+        ) as mock_super_doc,
+        patch("socr.engines.gemini._post_gemini_api") as mock_http,
+    ):
+        GeminiEngine().process_document(pdf, tmp_path / "out3", capped_ok_cfg)
+    mock_super_doc.assert_called_once()
+    mock_http.assert_not_called()
 
 
 def test_process_shipping_boundary_escalates_qwen_reject_to_gemini_https_without_cli(
@@ -576,11 +656,15 @@ def test_process_shipping_boundary_escalates_qwen_reject_to_gemini_https_without
     assert sidecar["engine"] == "gemini"
     assert sidecar["status"] == "success"
     assert sidecar["audit_passed"] is True
+    expected_metered_cost = gemini_tokens_to_usd(1100, 1200)
+    assert res_with_key.cost == pytest.approx(expected_metered_cost)
+    assert sidecar["cost_usd"] == pytest.approx(expected_metered_cost)
     manifest = json.loads((dir_with_key / "paper" / "manifest.json").read_text())
     p1_entries = manifest.get("entries") or manifest.get("pages") or {}
     p1 = p1_entries.get("1") or p1_entries.get(1)
     journal = p1["journal"]
     assert [row["engine"] for row in journal] == ["qwen", "gemini"]
     assert journal[1]["accepted"] is True
+    assert journal[1]["cost_usd"] == pytest.approx(expected_metered_cost)
     assert journal[1]["llm_input_tokens"] == 1100
     assert journal[1]["llm_output_tokens"] == 1200

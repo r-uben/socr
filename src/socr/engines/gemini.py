@@ -203,7 +203,7 @@ def _finish_reason_name(raw_finish: Any) -> str:
 
 
 def _int_or_none(val: Any) -> int | None:
-    return val if isinstance(val, int) and not isinstance(val, bool) else None
+    return val if isinstance(val, int) and not isinstance(val, bool) and val >= 0 else None
 
 
 def _extract_usage_tokens(data: dict[str, Any]) -> tuple[int | None, int | None, float]:
@@ -274,6 +274,10 @@ def _format_http_error(status_code: int, body_text: str) -> str:
 class GeminiEngine(BaseEngine):
     """Adapter for ``gemini-ocr`` CLI with direct HTTPS ``generateContent`` fallback."""
 
+    def __init__(self) -> None:
+        super().__init__()
+        self._cli_usable_cache: bool | None = None
+
     @property
     def name(self) -> str:
         return "gemini"
@@ -287,7 +291,14 @@ class GeminiEngine(BaseEngine):
         return DEFAULT_GEMINI_MODEL
 
     def _cli_available(self, *, timeout_sec: float = 10.0) -> bool:
-        """True when ``gemini-ocr`` is installed on ``PATH`` and ``--version`` succeeds."""
+        """True when ``gemini-ocr`` is installed on ``PATH`` and ``--version`` succeeds.
+
+        Memoized per ``GeminiEngine`` instance so per-page agentic calls and
+        ``process_document`` -> ``process_pages`` delegation probe ``--version``
+        at most once rather than paying a subprocess probe on every page.
+        """
+        if self._cli_usable_cache is not None:
+            return self._cli_usable_cache
         if timeout_sec <= 0:
             return False
         from socr.engines import base as _base_mod
@@ -299,9 +310,11 @@ class GeminiEngine(BaseEngine):
                 text=True,
                 timeout=min(10.0, timeout_sec),
             )
-            return res.returncode == 0
+            usable = res.returncode == 0
         except (subprocess.SubprocessError, OSError):
-            return False
+            usable = False
+        self._cli_usable_cache = usable
+        return usable
 
     def is_available(self) -> bool:
         """Available whenever a non-empty Gemini API key is configured (CLI or HTTPS)."""
@@ -554,6 +567,10 @@ class GeminiEngine(BaseEngine):
                     label=f"gemini HTTPS ({model}) p{page_num}",
                 )
             except (TotalDeadlineExceeded, httpx.TimeoutException, TimeoutError, socket.timeout):
+                # The HTTP POST was already dispatched (and abandoned by the deadline
+                # wrapper if still in flight), so Google may bill the request. Charge
+                # the measured per-page floor so budget gates and spend rollups never
+                # undercount timed-out in-flight requests.
                 outputs.append(
                     PageOutput(
                         page_num=page_num,
@@ -563,6 +580,7 @@ class GeminiEngine(BaseEngine):
                         audit_passed=False,
                         error=_safe_err(f"Gemini HTTPS ({model}) timed out after {remaining:.1f}s"),
                         processing_time=time.monotonic() - page_start,
+                        cost_usd=GEMINI_COST_PER_PAGE_USD,
                     )
                 )
                 continue
@@ -852,15 +870,9 @@ class GeminiEngine(BaseEngine):
             )
 
         max_paid = getattr(config, "max_paid_pages", None)
-        if self._cli_available(timeout_sec=deadline - time.monotonic()) and max_paid is None:
+        cli_ok = self._cli_available(timeout_sec=deadline - time.monotonic())
+        if cli_ok and max_paid is None:
             return super().process_document(pdf_path, output_dir, config)
-
-        if config.save_figures:
-            logger.warning(
-                "[%s] HTTPS fallback does not extract embedded PDF images standalone; "
-                "use UnifiedPipeline figure extraction",
-                self.name,
-            )
 
         try:
             with open_pdf(pdf_path) as doc:
@@ -887,6 +899,16 @@ class GeminiEngine(BaseEngine):
                 processing_time=time.monotonic() - start_time,
                 model_version=model,
                 audit_passed=False,
+            )
+
+        if cli_ok and max_paid is not None and page_count <= int(max_paid):
+            return super().process_document(pdf_path, output_dir, config)
+
+        if not cli_ok and config.save_figures:
+            logger.warning(
+                "[%s] HTTPS fallback does not extract embedded PDF images standalone; "
+                "use UnifiedPipeline figure extraction",
+                self.name,
             )
 
         remaining = max(0.001, deadline - time.monotonic())
@@ -919,9 +941,17 @@ class GeminiEngine(BaseEngine):
                 audit_passed=False,
             )
 
+        # Preserve every page slot in the assembled document so a failed middle page
+        # never vanishes silently from the markdown (silent data loss is P0).
+        assembled_bodies = [
+            p.text
+            if p.status == PageStatus.SUCCESS
+            else f"[page {p.page_num} failed: {p.error or p.failure_mode.value}]"
+            for p in pages
+        ]
         assembled = assemble_pages(
-            [p.text for p in ok_pages],
-            page_numbers=[p.page_num for p in ok_pages],
+            assembled_bodies,
+            page_numbers=[p.page_num for p in pages],
         )
         all_ok = len(ok_pages) == page_count
         return EngineResult(
